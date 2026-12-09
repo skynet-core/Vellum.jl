@@ -39,11 +39,29 @@ Cached symbols for the packaged Wayland client, published under `shm_guard`.
 """
 const client_table = Ref{Union{Nothing,ClientSymbols}}(nothing)
 
+"""Core Wayland interface symbols used to match a borrowed proxy to its loaded client runtime."""
+const PROXY_INTERFACES = (:wl_display_interface,:wl_registry_interface,:wl_compositor_interface,
+                          :wl_shm_interface,:wl_shm_pool_interface,:wl_buffer_interface,:wl_surface_interface)
+
+"""Cached entry-point tables keyed by Wayland interface symbol addresses, guarded by `shm_guard`."""
+const proxy_client_tables = Dict{Ptr{Cvoid},ClientSymbols}()
+
+"""Resolve `CLIENT_SYMBOLS` from an already-loaded library handle, or return `nothing`."""
+function load_client_symbols(handle::Ptr{Cvoid})
+    handle == C_NULL && return nothing
+    ptrs = map(name -> Libdl.dlsym_e(handle,name),CLIENT_SYMBOLS)
+    all(!=(C_NULL),ptrs) || return nothing
+    return ClientSymbols(ptrs)
+end
+
 """
     client_symbols()
+    client_symbols(proxy::Ptr{Cvoid})
 
 Load the optional Wayland client and return its symbol table. Cache the table
-after all required symbols resolve. Loading and lookup errors propagate.
+after all required symbols resolve. When given a live Wayland proxy, prefer the
+already-loaded client library that owns the proxy's interface so caller-owned
+host displays (such as system GTK/Wayland) do not mix ABI layouts with `Wayland_jll`.
 """
 function client_symbols()
     lock(shm_guard) do
@@ -57,28 +75,57 @@ function client_symbols()
     end
 end
 
+function client_symbols(proxy::Ptr{Cvoid})
+    proxy == C_NULL && return client_symbols()
+    iface = unsafe_load(Ptr{Ptr{Cvoid}}(proxy))
+    iface == C_NULL && return client_symbols()
+    matched = lock(shm_guard) do
+        cached = get(proxy_client_tables,iface,nothing)
+        isnothing(cached) || return cached
+        for path in Libdl.dllist()
+            startswith(basename(path),"libwayland-client") || continue
+            handle = Libdl.dlopen(path,Libdl.RTLD_NOLOAD | Libdl.RTLD_LAZY;throw_error=false)
+            handle == C_NULL && continue
+            matched_iface = any(sym -> Libdl.dlsym_e(handle,sym) == iface,PROXY_INTERFACES)
+            if matched_iface
+                table = load_client_symbols(handle)
+                if !isnothing(table)
+                    for sym in PROXY_INTERFACES
+                        addr = Libdl.dlsym_e(handle,sym)
+                        addr == C_NULL || (proxy_client_tables[addr] = table)
+                    end
+                    return table
+                end
+            end
+            Libdl.dlclose(handle)
+        end
+        return nothing
+    end
+    return isnothing(matched) ? client_symbols() : matched
+end
+
 """
-    wl_version(proxy, client=client_symbols())
+    wl_version(proxy, client=client_symbols(proxy))
 
 Return the protocol version of a live proxy from its owning client.
 """
-wl_version(proxy,client=client_symbols()) = ccall(client.wl_proxy_get_version,UInt32,(Ptr{Cvoid},),proxy)
+wl_version(proxy,client=client_symbols(proxy)) = ccall(client.wl_proxy_get_version,UInt32,(Ptr{Cvoid},),proxy)
 
 """
-    wl_error(display, client=client_symbols())
+    wl_error(display, client=client_symbols(display))
 
 Return the connection error code. Zero means the client's connection is live.
 """
-wl_error(display,client=client_symbols()) = ccall(client.wl_display_get_error,Cint,(Ptr{Cvoid},),display)
+wl_error(display,client=client_symbols(display)) = ccall(client.wl_display_get_error,Cint,(Ptr{Cvoid},),display)
 
 """
-    wl_request(proxy, opcode, args...; interface=C_NULL, destroy=false, client=client_symbols())
+    wl_request(proxy, opcode, args...; interface=C_NULL, destroy=false, client=client_symbols(proxy))
 
 Marshal `args` for a live proxy without dispatching events or flushing the client.
 Pass a non-null `interface` for a constructor and `destroy=true` for a destructor.
 The returned pointer is the newly constructed proxy or null.
 """
-function wl_request(proxy, opcode, args...; interface=C_NULL, destroy=false, client=client_symbols())
+function wl_request(proxy, opcode, args...; interface=C_NULL, destroy=false, client=client_symbols(proxy))
     words = UInt[wl_argument(x) for x in args]
     ccall(client.wl_proxy_marshal_array_flags,Ptr{Cvoid},
           (Ptr{Cvoid},UInt32,Ptr{Cvoid},UInt32,UInt32,Ptr{UInt}),
@@ -171,7 +218,7 @@ queue on the creating thread to retire buffers for reuse. Call `detach!`
 before closing the presenter.
 """
 function Presenter(display::Ptr{Cvoid}, shm::Ptr{Cvoid}, surface::Ptr{Cvoid}; max_size::Tuple{Integer,Integer})
-    return open_shm_presenter(display,shm,surface,max_size,client_symbols)
+    return open_shm_presenter(display,shm,surface,max_size,() -> client_symbols(display))
 end
 
 """
