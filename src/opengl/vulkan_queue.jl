@@ -459,14 +459,20 @@ end
 Query the instance of a live Win32 window. Invalid handles raise `ArgumentError`.
 """
 function Win32Window(handle::Ptr{Cvoid})
-    Sys.iswindows() && handle != C_NULL || throw(ArgumentError("a live Win32 window is required"))
-    # GWLP_HINSTANCE. The 32-bit headers redirect GetWindowLongPtrW to GetWindowLongW.
-    @static if Sys.WORD_SIZE == 64
-        instance = ccall((:GetWindowLongPtrW,"user32"),stdcall,Ptr{Cvoid},(Ptr{Cvoid},Cint),handle,-6)
+    @static if Sys.iswindows()
+        handle != C_NULL || throw(ArgumentError("a live Win32 window is required"))
+        # GWLP_HINSTANCE. The 32-bit headers redirect GetWindowLongPtrW to GetWindowLongW.
+        instance = @static if Sys.WORD_SIZE == 64
+            ccall((:GetWindowLongPtrW,"user32"),Ptr{Cvoid},(Ptr{Cvoid},Cint),handle,-6)
+        elseif Sys.ARCH === :i686
+            ccall((:GetWindowLongW,"user32"),stdcall,Ptr{Cvoid},(Ptr{Cvoid},Cint),handle,-6)
+        else
+            ccall((:GetWindowLongW,"user32"),Ptr{Cvoid},(Ptr{Cvoid},Cint),handle,-6)
+        end
+        return Win32Window(instance,handle)
     else
-        instance = ccall((:GetWindowLongW,"user32"),stdcall,Ptr{Cvoid},(Ptr{Cvoid},Cint),handle,-6)
+        throw(ArgumentError("a live Win32 window is required"))
     end
-    return Win32Window(instance,handle)
 end
 
 """
@@ -493,10 +499,20 @@ Require a live Win32 window and its message thread before invoking Vulkan WSI.
 """
 function check_queue_window(window::Win32Window)
     actual = Win32Window(window.handle)
-    actual.instance == window.instance || throw(ArgumentError("HINSTANCE does not own the Win32 window"))
-    owner = ccall((:GetWindowThreadProcessId,"user32"),stdcall,UInt32,(Ptr{Cvoid},Ptr{UInt32}),window.handle,C_NULL)
-    thread = ccall((:GetCurrentThreadId,"kernel32"),stdcall,UInt32,())
-    owner == thread || throw(ArgumentError("open the Vulkan surface on the Win32 message thread"))
+    @static if Sys.iswindows()
+        actual.instance == window.instance || throw(ArgumentError("HINSTANCE does not own the Win32 window"))
+        owner = @static if Sys.ARCH === :i686
+            ccall((:GetWindowThreadProcessId,"user32"),stdcall,UInt32,(Ptr{Cvoid},Ptr{UInt32}),window.handle,C_NULL)
+        else
+            ccall((:GetWindowThreadProcessId,"user32"),UInt32,(Ptr{Cvoid},Ptr{UInt32}),window.handle,C_NULL)
+        end
+        thread = @static if Sys.ARCH === :i686
+            ccall((:GetCurrentThreadId,"kernel32"),stdcall,UInt32,())
+        else
+            ccall((:GetCurrentThreadId,"kernel32"),UInt32,())
+        end
+        owner == thread || throw(ArgumentError("open the Vulkan surface on the Win32 message thread"))
+    end
     return nothing
 end
 

@@ -139,9 +139,16 @@ function native_surface(instance,w::Backend.Win32Window,resolve=vkGetInstancePro
     create != C_NULL || throw(ArgumentError("the Vulkan instance has no Win32 surface command"))
     info = Win32SurfaceInfo(VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,C_NULL,0,w.instance,w.handle)
     surface = Ref{VkSurfaceKHR}(C_NULL)
-    result = ccall(create,stdcall,VkResult,
-        (VkInstance,Ref{Win32SurfaceInfo},Ptr{VkAllocationCallbacks},Ref{VkSurfaceKHR}),
-        instance,Ref(info),C_NULL,surface)
+    # Only 32-bit x86 Windows uses VKAPI_CALL (__stdcall); 64-bit targets use C ABI and AArch64 LLVM aborts on x86_stdcallcc.
+    result = @static if Sys.iswindows() && Sys.ARCH === :i686
+        ccall(create,stdcall,VkResult,
+            (VkInstance,Ref{Win32SurfaceInfo},Ptr{VkAllocationCallbacks},Ref{VkSurfaceKHR}),
+            instance,Ref(info),C_NULL,surface)
+    else
+        ccall(create,VkResult,
+            (VkInstance,Ref{Win32SurfaceInfo},Ptr{VkAllocationCallbacks},Ref{VkSurfaceKHR}),
+            instance,Ref(info),C_NULL,surface)
+    end
     checked(result,:vkCreateWin32SurfaceKHR)
     return surface[]
 end
