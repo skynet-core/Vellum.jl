@@ -84,22 +84,15 @@ function mount_observatory(height)
     font_path = joinpath(pkgdir(Vellum), "test", "fixtures", "LiberationSans-Regular.ttf")
 
     ids = transaction!(canvas) do edit
-````
-
-Sky gradient in logical coordinates (0, 0) top-left -> (0, 200).
-
-````@example vellum_foundations
+        # Sky gradient in logical coordinates (0, 0) top-left -> (0, 200).
         sky = LinearGradient((0, 0), (0, 200), (
             GradientStop(0.0, Color(0.11, 0.24, 0.44)),
             GradientStop(0.65, Color(0.35, 0.62, 0.78)),
             GradientStop(1.0, Color(0.95, 0.80, 0.58)),
         ))
         sky_id = rectangle!(edit, 0, 0, 440, 210; fill=sky)
-````
 
-Clipped sea band with curved wave highlight inside an isolated clip.
-
-````@example vellum_foundations
+        # Clipped sea band with curved wave highlight inside an isolated clip.
         with_state(edit) do sea
             clip(sea, rectangle_path(0, 198, 440, 82))
             configure!(sea; fill=LinearGradient((0, 198), (0, 280), (
@@ -114,11 +107,8 @@ Clipped sea band with curved wave highlight inside an isolated clip.
                              (:quad, 330, 234, 450, 222)))
             draw(sea, wave; mode=:stroke)
         end
-````
 
-Coastal cliff using quadratic and cubic Bézier curves.
-
-````@example vellum_foundations
+        # Coastal cliff using quadratic and cubic Bézier curves.
         headland = PathData((
             (:move, 0, 208),
             (:line, 0, 178),
@@ -129,11 +119,8 @@ Coastal cliff using quadratic and cubic Bézier curves.
         with_state(edit; fill=Solid(0.13, 0.20, 0.25)) do rocky
             draw(rocky, headland; mode=:fill)
         end
-````
 
-Isolated translucent cloud cluster: overlaps stay uniform!
-
-````@example vellum_foundations
+        # Isolated translucent cloud cluster: overlaps stay uniform!
         with_group(edit; opacity=0.45) do cloud
             for (cx, cy, r) in ((306, 62, 20), (330, 56, 24), (356, 64, 18))
                 with_state(cloud; fill=Solid(1.0, 0.98, 0.94)) do s
@@ -141,11 +128,8 @@ Isolated translucent cloud cluster: overlaps stay uniform!
                 end
             end
         end
-````
 
-Lighthouse tower + hollow even-odd window ring.
-
-````@example vellum_foundations
+        # Lighthouse tower + hollow even-odd window ring.
         tower = PathData(((:move, 94, 160), (:line, 102, 74),
                           (:line, 122, 74), (:line, 130, 160), (:close,)))
         with_state(edit; fill=Solid(0.95, 0.94, 0.90)) do masonry
@@ -168,11 +152,8 @@ Lighthouse tower + hollow even-odd window ring.
         with_state(edit; fill=Solid(0.16, 0.25, 0.36)) do ring
             draw_porthole(ring)
         end
-````
 
-Beacon cone — we keep its node ID so we can swap it in the next revision.
-
-````@example vellum_foundations
+        # Beacon cone — we keep its node ID so we can swap it in the next revision.
         beam_path = PathData(((:move, 122, 68),
                               (:line, 405, height),
                               (:line, 405, height + 54),
@@ -183,20 +164,14 @@ Beacon cone — we keep its node ID so we can swap it in the next revision.
         lamp_id = with_state(edit; fill=Solid(1.0, 0.88, 0.32)) do bulb
             draw(bulb, circle_path(112, 71, 7))
         end
-````
 
-Embed the immediate-mode emblem image as an immutable canvas resource.
-
-````@example vellum_foundations
+        # Embed the immediate-mode emblem image as an immutable canvas resource.
         emblem_ref = resource!(edit, emblem)
         with_state(edit; sampling=:linear) do icon
             draw_image!(icon, emblem_ref, (20, 20, 28, 28))
         end
-````
 
-Action pill button drawn in the bottom-right corner.
-
-````@example vellum_foundations
+        # Action pill button drawn in the bottom-right corner.
         with_state(edit; fill=Solid(0.96, 0.97, 0.99)) do pill
             draw(pill, rounded_rect_path(286, 224, 134, 40, 10))
         end
@@ -204,11 +179,8 @@ Action pill button drawn in the bottom-right corner.
                    stroke_style=StrokeStyle(width=2, join=:round)) do rim
             draw(rim, rounded_rect_path(286, 224, 134, 40, 10); mode=:stroke)
         end
-````
 
-Portable captured text caption (rendered identically across CPU, SVG, PDF, Wasm).
-
-````@example vellum_foundations
+        # Portable captured text caption (rendered identically across CPU, SVG, PDF, Wasm).
         if has_shaper && isfile(font_path)
             font = resource!(edit, :font, FontData("Liberation Sans", read(font_path)))
             with_state(edit; font, font_size=16, fill=Solid(1.0, 1.0, 1.0)) do title

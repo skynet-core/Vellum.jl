@@ -190,8 +190,8 @@ entered_name = "Mira"
 directory = mkpath(get(ENV,"VELLUM_TUTORIAL_OUTPUT",joinpath(pkgdir(Vellum),"tutorials","output")))
 target = Symbol(get(ENV,"VELLUM_TUTORIAL_RENDERER","canvas"))
 if get(ENV,"VELLUM_TUTORIAL_HOST","browser") == "native"
-    # Native counterparts of the browser renderers. The window itself never
-    # loads WebAssembly or a browser preview.
+    ## Native counterparts of the browser renderers. The window itself never
+    ## loads WebAssembly or a browser preview.
     native_target = target === :webgl2 ? :opengl :
                     target === :webgpu ? :vulkan_queue :
                     target === :canvas ? :cpu :

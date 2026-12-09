@@ -36,7 +36,7 @@ Write a temporary kernel specification for the Julia project at `consumer` and r
 """
 function lesson_kernel(directory, consumer; name="vellum-qualification")
     path = mkpath(joinpath(directory,"kernels",name))
-    argv = [Base.julia_cmd().exec; "--startup-file=no"; "--project=$consumer"; "-i"; "-e";
+    argv = [Base.julia_cmd().exec; "--startup-file=no"; "--project=$consumer"; "--color=yes"; "-i"; "-e";
             "import IJulia; IJulia.run_kernel()"; "{connection_file}"]
     write(joinpath(path,"kernel.json"),JSON.json((;argv,display_name="Vellum qualification",language="julia")))
     return name
