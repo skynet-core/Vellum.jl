@@ -1,3 +1,9 @@
+"""
+    Wire
+
+Encode and replay revisioned Vellum frames and their portable resources.
+The internal alias `V` refers to the parent module that owns those types.
+"""
 module Wire
 import Vellum
 using SHA
@@ -7,56 +13,271 @@ export Snapshot, encode_snapshot, decode_snapshot, encode_delta, apply_delta
 export fork_canvas
 export symbol_admission_usage, configure_symbol_admission!
 
+"""
+    MAX_MESSAGE
+
+Maximum encoded packet size in bytes, including the envelope.
+"""
 const MAX_MESSAGE = 32*1024*1024
+"""
+    MAX_BLOB
+
+Maximum byte length of one transmitted resource payload.
+"""
 const MAX_BLOB = 16*1024*1024
+"""
+    MAX_NODES
+
+Maximum number of nodes in an entire reconstructed snapshot tree.
+"""
 const MAX_NODES = 1024
+"""
+    MAX_RESOURCES
+
+Maximum resource count in one frame revision.
+"""
 const MAX_RESOURCES = 128
+"""
+    MAX_HISTORY
+
+Maximum resource revisions retained in a snapshot's identity history.
+"""
 const MAX_HISTORY = 4096
+"""
+    MAX_ITEMS
+
+Work budget shared by packet items, retained content and charged bytes.
+"""
 const MAX_ITEMS = 16384
+"""
+    MAX_PATH
+
+Maximum command count in one encoded path.
+"""
 const MAX_PATH = 4096
+"""
+    MAX_METADATA
+
+Maximum combined byte length of optional metadata values.
+"""
 const MAX_METADATA = 4096
+"""
+    PROFILE
+
+Required capability bit for the baseline portable drawing profile.
+"""
 const PROFILE = UInt32(1)
+"""
+    TEXT_PROFILE
+
+Baseline profile mask with support for text operations.
+"""
 const TEXT_PROFILE = UInt32(3)
+"""
+    GRADIENT
+
+Capability bit for linear gradients and their drawing state tags.
+"""
 const GRADIENT = UInt32(4)
+"""
+    NAME_BYTES
+
+Capability bit for literal script and feature names.
+"""
 const NAME_BYTES = UInt32(8)
+"""
+    GROUP
+
+Capability bit for nested composite layers.
+"""
 const GROUP = UInt32(16)
+"""
+    BLUR
+
+Capability bit for anisotropic box blur on composite layers.
+"""
 const BLUR = UInt32(32)
+"""
+    TYPED
+
+Capability bit for typed payloads and extended resource kinds.
+"""
 const TYPED = UInt32(64)
-"""VTRW 1.6 capability for separately admitted, immutable raster revisions."""
+"""
+    RASTER_ASSETS
+
+Capability bit for separately admitted raster revisions in VTRW 1.6.
+"""
 const RASTER_ASSETS = UInt32(128)
-"""Capability mask available through VTRW 1.5."""
+"""
+    LEGACY_CAPABILITIES
+
+Capability mask understood by VTRW 1.5 readers.
+"""
 const LEGACY_CAPABILITIES = UInt32(127)
+"""
+    CAPABILITIES
+
+Complete capability mask understood by this codec.
+"""
 const CAPABILITIES = LEGACY_CAPABILITIES | RASTER_ASSETS
+"""
+    MAX_DEPTH
+
+Maximum nesting level of a snapshot tree, counting roots as level one.
+"""
 const MAX_DEPTH = 16
+"""
+    MAX_STOPS
+
+Maximum number of stops in an encoded linear gradient.
+"""
 const MAX_STOPS = 256
+"""
+    PAINT_SPACES
+
+Ordered tags for local and canvas gradient coordinates.
+"""
 const PAINT_SPACES = (:local,:canvas)
+"""
+    MAX_TEXT
+
+Maximum UTF-8 byte length of the text in a single run.
+"""
 const MAX_TEXT = 8192
+"""
+    MAX_GLYPHS
+
+Maximum captured glyph count in one text operation.
+"""
 const MAX_GLYPHS = 4096
 # Fixed wire vocabulary: never intern names supplied by an untrusted peer.
+"""
+    SCRIPTS
+
+Indexed script vocabulary available to legacy text readers.
+"""
 const SCRIPTS = (:auto,:Latn,:Arab,:Hebr,:Deva,:Hani,:Cyrl,:Grek,:Zyyy,:Zinh)
+"""
+    FEATURES
+
+Indexed OpenType feature vocabulary available to legacy text readers.
+"""
 const FEATURES = (:kern,:liga,:clig,:calt,:rlig,:mark,:mkmk,:ccmp,:locl,:curs,
                   :dlig,:hlig,:smcp,:c2sc,:onum,:lnum,:tnum,:pnum,:frac,:zero,
                   :noliga,:nokern)
+"""
+    Digest
+
+SHA-256 digest in byte order, with exactly 32 bytes.
+"""
 const Digest = NTuple{32,UInt8}
+"""
+    Address
+
+Content address pairing a payload domain byte with its digest.
+"""
 const Address = Tuple{UInt8,Digest}
+"""
+    ResourceKey
+
+Byte-keyed resource identity with canvas ID, resource ID, revision and kind.
+"""
 const ResourceKey = Tuple{UInt64,UInt64,UInt64,String}
+"""
+    KINDS
+
+Legacy resource kinds in wire tag order.
+"""
 const KINDS = (:image,:font)
+"""
+    PATHS
+
+Path opcodes in wire tag order.
+"""
 const PATHS = (:move,:line,:quad,:cubic,:close)
+"""
+    ARITY
+
+Coordinate count for each opcode at the same index in `PATHS`.
+"""
 const ARITY = (2,2,4,6,0)
+"""
+    BLENDS
+
+Compositing operations in wire tag order.
+"""
 const BLENDS = (:source_over,:multiply)
+"""
+    SPACES
+
+Color spaces in wire tag order.
+"""
 const SPACES = (:srgb,:linear_srgb)
+"""
+    PROFILES
+
+Drawing profiles in wire tag order.
+"""
 const PROFILES = (:portable2d,:linear_light)
+"""
+    SAMPLING
+
+Image sampling modes in wire tag order.
+"""
 const SAMPLING = (:nearest,:linear)
+"""
+    CAPS
+
+Stroke cap styles in wire tag order.
+"""
 const CAPS = (:butt,:round,:square)
+"""
+    JOINS
+
+Stroke join styles in wire tag order.
+"""
 const JOINS = (:miter,:round,:bevel)
+"""
+    BASELINES
+
+Text baseline anchors in wire tag order.
+"""
 const BASELINES = (:top,:hanging,:middle,:alphabetic,:ideographic,:bottom)
+"""
+    ALIGNS
+
+Horizontal text alignment values in wire tag order.
+"""
 const ALIGNS = (:left,:center,:right)
+"""
+    DIRECTIONS
+
+Text directions in wire tag order.
+"""
 const DIRECTIONS = (:ltr,:rtl)
+"""
+    WINDINGS
+
+Path fill rules in wire tag order.
+"""
 const WINDINGS = (:nonzero,:evenodd)
 
+"""
+    check(ok, message)
+
+Raise an `ArgumentError` with wire context when an admission check fails.
+"""
 check(ok, message) = ok || throw(ArgumentError("wire: "*message))
 include("SymbolAdmission.jl")
 
+"""
+    PendingText
+
+Decoded text with script and feature names still in byte strings.
+Position, glyphs and state use portable frame units and identities.
+Materialization admits the names before publishing the run.
+"""
 struct PendingText <: V.SemanticOperation
     text::String
     position::NTuple{2,Float64}
@@ -67,14 +288,45 @@ struct PendingText <: V.SemanticOperation
     features::Tuple
     fallback_fonts::Tuple
 end
+"""
+    namebytes(s::Symbol)
+
+Return an authored symbolic name as a string.
+"""
 namebytes(s::Symbol) = String(s)
+"""
+    namebytes(s::String)
+
+Return the decoded string while its name awaits admission.
+"""
 namebytes(s::String) = s
+"""
+    featuretag(f)
+
+Return the tag of a plain feature or a tag/value pair.
+"""
 featuretag(f) = f isa Tuple ? f[1] : f
+"""
+    istext(op)
+
+Identify published and pending wire text operations.
+"""
 istext(op) = op isa Union{V.TextRun,PendingText}
+"""
+    valid_name(s)
+
+Check the byte limit and the absence of NUL, then return the name.
+"""
 function valid_name(s)
     check(ncodeunits(s) <= 256 && !any(==(0x00),codeunits(s)), "invalid name bytes")
     s
 end
+"""
+    valid_text_names(op)
+
+Validate the script and distinct feature tags. An override pairs a
+four-letter tag with zero or one.
+"""
 function valid_text_names(op)
     valid_name(namebytes(op.script))
     seen = Set{String}()
@@ -92,15 +344,40 @@ function valid_text_names(op)
         push!(seen,name)
     end
 end
+"""
+    namework(op)
+
+Count the literal script and feature bytes charged to the work budget.
+"""
 namework(op) = ncodeunits(namebytes(op.script)) +
     sum(f->ncodeunits(namebytes(featuretag(f))),op.features;init=0)
+"""
+    oldnames(op)
+
+Return whether the script and features fit the indexed vocabularies.
+"""
 oldnames(op) = op.script in SCRIPTS && all(f->featuretag(f) in FEATURES,op.features)
+"""
+    fingerprint(bytes::V.FrozenBytes)
+
+Compute the SHA-256 digest over immutable payload bytes.
+"""
 fingerprint(bytes::V.FrozenBytes) = Tuple(sha256(codeunits(bytes.bytes)))::Digest
+"""
+    raw(payload::V.ImageData)
+
+Return immutable pixels for a dense portable image.
+"""
 raw(payload::V.ImageData) = payload.pixels
+"""
+    raw(payload::V.FontData)
+
+Return the immutable font program bytes.
+"""
 raw(payload::V.FontData) = payload.data
 
 """
-    AssetBinding(descriptor, root)
+    AssetBinding
 
 Identify one complete archival raster revision by its portable descriptor
 and canonical manifest SHA-256 root.
@@ -110,21 +387,34 @@ struct AssetBinding
     root::Digest
 end
 
-"""Private extension point for the owning lease on an external-resource snapshot."""
+"""
+    SnapshotAssetOwnership
+
+Protocol for external-resource leases owned by a snapshot.
+"""
 abstract type SnapshotAssetOwnership end
 
 """
-    snapshot_bindings(previous)
+    snapshot_bindings(::Nothing)
 
-Return the owned exact-binding table, or nothing for an empty or dense base.
-An explicitly closed external snapshot raises ArgumentError.
+An empty base carries no external resource bindings.
 """
 snapshot_bindings(::Nothing) = nothing
+"""
+    descriptor(p::V.ImageData, hash)
+
+Record image identity with its pixel extent and content address.
+"""
 descriptor(p::V.ImageData, hash) = (:image,p.width,p.height,hash)
+"""
+    descriptor(p::V.FontData, hash)
+
+Record font identity with its family name and content address.
+"""
 descriptor(p::V.FontData, hash) = (:font,p.family,hash)
 
 """
-    Snapshot(frame; metadata=(), assets=nothing)
+    Snapshot
 
 Own an immutable Frame and private transport caches. Frames publishing
 external raster revisions require an open RasterAssetResolver through
@@ -142,10 +432,20 @@ struct Snapshot
     assets::Union{Nothing,SnapshotAssetOwnership}
 end
 
-"""Construct a self-contained Snapshot using the legacy cache constructor."""
+"""
+    Snapshot(frame, hashes, blobs, history, nodes, max_node, metadata)
+
+Construct a self-contained snapshot with existing caches.
+"""
 Snapshot(frame,hashes,blobs,history,nodes,max_node,metadata) =
     Snapshot(frame,hashes,blobs,history,nodes,max_node,metadata,nothing)
 
+"""
+    snapshot_bindings(state::Snapshot)
+
+Return the snapshot's leased bindings, or `nothing` for a dense snapshot.
+An explicitly closed external snapshot raises `ArgumentError`.
+"""
 snapshot_bindings(state::Snapshot) = state.assets === nothing ? nothing : owned_bindings(state.assets)
 
 """
@@ -155,6 +455,11 @@ Release this snapshot's external raster leases. Repeated calls and
 self-contained snapshots are harmless. Archive cleanup errors propagate.
 """
 Base.close(snapshot::Snapshot) = close_snapshot_assets(snapshot.assets)
+"""
+    close_snapshot_assets(::Nothing)
+
+Finish closing a self-contained snapshot with no external leases.
+"""
 close_snapshot_assets(::Nothing) = nothing
 
 """
@@ -176,11 +481,23 @@ function with_snapshot_assets(body,ownership)
     end
 end
 
+"""
+    reference(ref, canvas, kind=ref.kind)
+
+Require a positive resource ID and revision in the given canvas with
+the expected image or font kind.
+"""
 function reference(ref, canvas, kind=ref.kind)
     check(ref.canvas == canvas && ref.id > 0 && ref.revision > 0 &&
           ref.kind in KINDS && ref.kind === kind, "invalid resource identity/kind")
 end
 
+"""
+    valid_payload(p)
+
+Check wire bounds and canonical representation for an image, font,
+path or external raster.
+"""
 function valid_payload(p)
     if p isa V.ImageData
         check(p.width > 0 && p.height > 0 && p.width <= MAX_BLOB÷4÷p.height,
@@ -192,7 +509,7 @@ function valid_payload(p)
         check(isvalid(p.family) && ncodeunits(p.family) <= 256, "invalid font family")
         check(length(p.data) <= MAX_BLOB, "font exceeds blob limit")
     elseif p isa V.PathData
-        check(length(p.commands) <= MAX_PATH, "path command limit")
+        check(length(p._commands) <= MAX_PATH, "path command limit")
     elseif p isa V.RasterReference
         asset_shape(p.metadata)
     else
@@ -200,6 +517,12 @@ function valid_payload(p)
     end
 end
 
+"""
+    valid_node(node, records, canvas)
+
+Check an operation's drawing state, bounds and text metadata against
+its canvas's resource records.
+"""
 function valid_node(node, records, canvas)
     check(node.id > 0 && node.revision > 0, "invalid node identity")
     op = node.operation
@@ -207,6 +530,12 @@ function valid_node(node, records, canvas)
         check(isfinite(op.opacity) && 0 <= op.opacity <= 1 && op.blend in BLENDS, "invalid group")
         check(op.effect === nothing || op.effect isa V.BoxBlur &&
               all(x->isfinite(x) && x >= 0,(op.effect.radius_x,op.effect.radius_y)), "invalid group effect")
+        check(all(isfinite, op.offset) && length(op.clips) <= 64, "invalid group offset or clips")
+        for clip in op.clips
+            check(clip isa V.CapturedClip && clip.winding in WINDINGS &&
+                  all(isfinite, clip.transform.coefficients) &&
+                  length(clip.path._commands) <= MAX_PATH, "invalid group clip")
+        end
         return
     end
     check(op isa Union{V.FillPath,V.StrokePath,V.ImageRegion,V.ClearRegion,V.TextRun,PendingText},
@@ -254,21 +583,35 @@ function valid_node(node, records, canvas)
     end
 end
 
+"""
+    rectangle(rect)
+
+Require finite rectangle coordinates and nonnegative logical extents.
+"""
 function rectangle(rect)
     check(all(isfinite,rect) && rect[3] >= 0 && rect[4] >= 0, "invalid rectangle")
     rect
 end
 
+"""
+    nodework(node; names=false)
+
+Count work for a node's paths, state and text. Include literal name bytes
+when the representation is negotiated.
+"""
 function nodework(node; names=false)
     op = node.operation
-    op isa V.CompositeGroup && return 2
+    if op isa V.CompositeGroup
+        isempty(op.clips) && return 2
+        return 2 + length(op.clips) + sum(c -> length(c.path._commands), op.clips; init=0)
+    end
     check(op isa Union{V.FillPath,V.StrokePath,V.ImageRegion,V.ClearRegion,V.TextRun,PendingText},
           "unsupported required operation $(typeof(op))")
     state = op.state
     items = 2+length(state.clips)+length(state.stroke_style.dashes)
-    items += sum(c->length(c.path.commands),state.clips;init=0)
+    items += sum(c->length(c.path._commands),state.clips;init=0)
     items += sum(p->p isa V.LinearGradient ? length(p.stops) : 0,(state.fill,state.stroke))
-    op isa Union{V.FillPath,V.StrokePath} && (items += length(op.path.commands))
+    op isa Union{V.FillPath,V.StrokePath} && (items += length(op.path._commands))
     if istext(op)
         items += ncodeunits(op.text)+ncodeunits(op.language)+length(op.glyphs)+
                   length(op.features)+length(op.fallback_fonts)
@@ -278,6 +621,12 @@ function nodework(node; names=false)
 end
 
 # Identity is canvas-wide; iteration order is semantic, not identifier order.
+"""
+    tree_nodes(roots)
+
+Collect nodes in semantic order, checking depth, count and unique
+canvas-wide IDs across all roots.
+"""
 function tree_nodes(roots)
     result = V.SemanticNode[]
     seen = Set{UInt64}()
@@ -295,6 +644,12 @@ function tree_nodes(roots)
     result
 end
 
+"""
+    optional_metadata(values)
+
+Freeze optional metadata in an ordered tuple. Each tag has its high bit
+set and occurs once. The aggregate byte length is bounded.
+"""
 function optional_metadata(values)
     check(length(values) <= 16, "too many metadata fields")
     seen = Set{UInt16}()
@@ -313,6 +668,12 @@ end
 
 include("Resources.jl")
 
+"""
+    build_snapshot(frame, previous, metadata; assets=nothing)
+
+Validate a frame and revision history, then materialize a snapshot.
+Acquire external raster leases through `assets` and release them on error.
+"""
 function build_snapshot(frame, previous, metadata; assets=nothing)
     check(frame.schema_version == 1 && frame.canvas > 0 &&
           all(x->isfinite(x) && x>0,frame.size), "invalid Frame schema/canvas/size")
@@ -333,38 +694,90 @@ function build_snapshot(frame, previous, metadata; assets=nothing)
         materialize(candidate,refs;frame,ownership)
     end
 end
+"""
+    Snapshot(frame::V.Frame; metadata=(), assets=nothing)
+
+Build a snapshot from a frame. Copy optional metadata to immutable bytes
+and acquire external raster leases through the supplied resolver.
+"""
 Snapshot(frame::V.Frame; metadata=(), assets=nothing) = build_snapshot(frame,nothing,metadata;assets)
 
+"""
+    Writer
+
+Packet buffer, remaining work budget and negotiated typed-resource mode.
+"""
 mutable struct Writer
     io::IOBuffer
     items::Int
     typed::Bool
 end
+"""
+    Writer()
+
+Allocate an empty writer with the full packet and work budgets.
+"""
 Writer() = Writer(IOBuffer(maxsize=MAX_MESSAGE),MAX_ITEMS,false)
+"""
+    charge!(w::Writer, n)
+
+Consume nonnegative work units or raise on exhaustion.
+"""
 function charge!(w::Writer, n)
     check(0 <= n <= w.items, "complexity budget")
     w.items -= n
 end
+"""
+    put(w::Writer, x::Unsigned)
+
+Write an unsigned scalar in little-endian order within the packet limit.
+"""
 function put(w::Writer, x::Unsigned)
     check(sizeof(x) <= MAX_MESSAGE-position(w.io), "message byte limit")
     write(w.io,htol(x))
 end
+"""
+    put(w::Writer, x::Float64)
+
+Write a finite Float64 as its little-endian bit pattern.
+"""
 put(w::Writer, x::Float64) = (check(isfinite(x),"nonfinite number"); put(w,reinterpret(UInt64,x)))
+"""
+    putbytes(w, bytes)
+
+Append a byte range after verifying that it fits the remaining packet size.
+"""
 function putbytes(w, bytes)
     check(length(bytes) <= MAX_MESSAGE-position(w.io), "message byte limit")
     write(w.io,bytes)
 end
+"""
+    enumeration(w, value, table)
+
+Write the one-based wire tag of a value from the fixed table.
+"""
 function enumeration(w, value, table)
     index = findfirst(==(value),table)
     check(index !== nothing, "unknown enum")
     put(w,UInt8(index))
 end
+"""
+    text(w, value, limit=256; charged=false)
+
+Write a bounded UTF-8 string with its byte count. Charge the string bytes
+to the work budget when requested.
+"""
 function text(w, value, limit=256; charged=false)
     check(isvalid(value) && ncodeunits(value) <= limit, "UTF-8 string limit")
     charged && charge!(w,ncodeunits(value))
     put(w,UInt16(ncodeunits(value)))
     putbytes(w,codeunits(value))
 end
+"""
+    refwrite(w, ref)
+
+Encode resource identity with an indexed kind or a literal typed kind.
+"""
 function refwrite(w, ref)
     put(w,ref.canvas); put(w,ref.id); put(w,ref.revision)
     if w.typed
@@ -379,19 +792,55 @@ function refwrite(w, ref)
         enumeration(w,ref.kind,KINDS)
     end
 end
+"""
+    pathwrite(w, path)
+
+Write bounded path commands as indexed opcodes and Float64 coordinates.
+"""
 function pathwrite(w, path)
-    check(length(path.commands) <= MAX_PATH, "path command limit")
-    charge!(w,length(path.commands))
-    put(w,UInt32(length(path.commands)))
-    for command in path.commands
-        enumeration(w,command[1],PATHS)
-        foreach(x->put(w,Float64(x)),Base.tail(command))
+    cmds = path._commands
+    check(length(cmds) <= MAX_PATH, "path command limit")
+    charge!(w,length(cmds))
+    put(w,UInt32(length(cmds)))
+    @inbounds for cmd in cmds
+        op = cmd.opcode
+        put(w,UInt8(op))
+        op == Int32(5) && continue
+        put(w,Float64(cmd.a[1])); put(w,Float64(cmd.a[2]))
+        if op >= Int32(3)
+            put(w,Float64(cmd.b[1])); put(w,Float64(cmd.b[2]))
+            if op == Int32(4)
+                put(w,Float64(cmd.c[1])); put(w,Float64(cmd.c[2]))
+            end
+        end
     end
 end
+"""
+    colorwrite(w, color)
+
+Write four color channels and their color-space tag.
+"""
 function colorwrite(w, color)
     foreach(x->put(w,x),color.channels)
     enumeration(w,color.space,SPACES)
 end
+"""
+    statewrite(w, s, gradients)
+
+Write clips, stroke, font and the rest of the drawing state. Include
+gradient paint tags when negotiated.
+"""
+function clipswrite(w, clips)
+    check(length(clips) <= 64, "clip limit")
+    charge!(w, length(clips))
+    put(w, UInt32(length(clips)))
+    for clip in clips
+        pathwrite(w, clip.path)
+        foreach(x -> put(w, x), clip.transform.coefficients)
+        enumeration(w, clip.winding, WINDINGS)
+    end
+end
+
 function statewrite(w, s, gradients)
     for paint in (s.fill,s.stroke)
         gradients && put(w,UInt8(paint isa V.Solid ? 1 : 2))
@@ -410,14 +859,7 @@ function statewrite(w, s, gradients)
         end
     end
     foreach(x->put(w,x),s.transform.coefficients)
-    check(length(s.clips) <= 64, "clip limit")
-    charge!(w,length(s.clips))
-    put(w,UInt32(length(s.clips)))
-    for clip in s.clips
-        pathwrite(w,clip.path)
-        foreach(x->put(w,x),clip.transform.coefficients)
-        enumeration(w,clip.winding,WINDINGS)
-    end
+    clipswrite(w,s.clips)
     put(w,s.opacity)
     enumeration(w,s.blend,BLENDS); enumeration(w,s.profile,PROFILES); enumeration(w,s.sampling,SAMPLING)
     st = s.stroke_style
@@ -432,22 +874,38 @@ function statewrite(w, s, gradients)
     put(w,s.font_size)
     enumeration(w,s.baseline,BASELINES); enumeration(w,s.alignment,ALIGNS); enumeration(w,s.direction,DIRECTIONS)
 end
+"""
+    namewrite(w, value)
+
+Write a literal name and charge its length to the work budget.
+"""
 function namewrite(w, value)
     bytes = valid_name(namebytes(value))
     charge!(w,ncodeunits(bytes))
     put(w,UInt16(ncodeunits(bytes))); putbytes(w,codeunits(bytes))
 end
+"""
+    nodewrite(w, node, expected, gradients, names, previous=nothing)
+
+Write a changed node and its expected base revision. Layers may refer
+to unchanged subtrees of `previous` and still pay for their work.
+"""
 function nodewrite(w, node, expected, gradients, names, previous=nothing)
     put(w,expected); put(w,node.id); put(w,node.revision)
     op = node.operation
+    group_extra = op isa V.CompositeGroup && (op.offset != (0.0, 0.0) || !isempty(op.clips))
     tag = op isa V.FillPath ? 1 : op isa V.StrokePath ? 2 : op isa V.ImageRegion ? 3 :
-          op isa V.ClearRegion ? 4 : op isa V.CompositeGroup ? 6 : 5
+          op isa V.ClearRegion ? 4 : op isa V.CompositeGroup ? (group_extra ? 7 : 6) : 5
     put(w,UInt8(tag))
     if op isa V.CompositeGroup
         put(w,op.opacity); enumeration(w,op.blend,BLENDS)
         put(w,UInt8(op.effect === nothing ? 0 : 1))
         if op.effect !== nothing
             put(w,op.effect.radius_x); put(w,op.effect.radius_y)
+        end
+        if group_extra
+            put(w,op.offset[1]); put(w,op.offset[2])
+            clipswrite(w,op.clips)
         end
         charge!(w,length(op.nodes))
         put(w,UInt32(length(op.nodes)))
@@ -495,10 +953,25 @@ function nodewrite(w, node, expected, gradients, names, previous=nothing)
     end
 end
 
+"""
+    requirements(s::Snapshot)
+
+Return the capabilities needed by the snapshot's published frame.
+"""
 requirements(s::Snapshot) = requirements(s.frame)
+"""
+    requirements(frame::V.Frame)
+
+Collect the capabilities required by the frame's payloads and tree.
+"""
 function requirements(frame::V.Frame)
     requirements_nodes(frame.nodes) | resource_requirements((resourcekey(r.reference),r.payload) for r in frame.resources)
 end
+"""
+    requirements_nodes(nodes)
+
+Collect operation, paint and literal-name capabilities across the tree.
+"""
 function requirements_nodes(nodes)
     mask = PROFILE
     for node in tree_nodes(nodes)
@@ -520,6 +993,13 @@ function requirements_nodes(nodes)
     end
     mask
 end
+"""
+    encode(previous, next; capabilities=CAPABILITIES)
+
+Write the canonical packet for a full snapshot or delta. Select the
+version from required capabilities, then write new blobs, declarations,
+changed roots, root order and optional metadata.
+"""
 function encode(previous, next; capabilities::UInt32=CAPABILITIES)
     required = requirements(next) | (previous === nothing ? PROFILE : requirements(previous))
     gradients = required & GRADIENT != 0
@@ -569,7 +1049,7 @@ function encode(previous, next; capabilities::UInt32=CAPABILITIES)
             text(w,p.family)
         else
             check(w.typed && p isa V.PathData, "unnegotiated path resource")
-            charge!(w,length(p.commands))
+            charge!(w,length(p._commands))
         end
         addresswrite(w,next.hashes[r.reference])
     end
@@ -608,7 +1088,7 @@ function encode_snapshot(state::Snapshot; capabilities::UInt32=CAPABILITIES, ass
 end
 
 """
-    encode_snapshot(frame::Frame; capabilities=CAPABILITIES, assets=nothing)
+    encode_snapshot(frame::V.Frame; capabilities=CAPABILITIES, assets=nothing)
 
 Encode a Frame with a temporary lease when it refers to external rasters.
 The explicit resolver must already contain every complete revision.
@@ -623,7 +1103,7 @@ function encode_snapshot(frame::V.Frame; capabilities::UInt32=CAPABILITIES, asse
 end
 
 """
-    encode_delta(previous, frame; metadata=(), capabilities=CAPABILITIES, assets=nothing)
+    encode_delta(previous::Snapshot, frame::V.Frame; metadata=(), capabilities=CAPABILITIES, assets=nothing)
 
 Return the encoded delta and its independently owned successor Snapshot.
 Use an explicit resolver for a delta involving external assets. Failure
@@ -637,6 +1117,12 @@ function encode_delta(previous::Snapshot, frame::V.Frame; metadata=(), capabilit
     end
 end
 
+"""
+    Reader
+
+Read-only packet bytes and a mutable cursor with work, tree and
+identity accounting shared across the entire decoded candidate.
+"""
 mutable struct Reader
     bytes::Vector{UInt8}
     position::Int
@@ -645,17 +1131,39 @@ mutable struct Reader
     ids::Set{UInt64}
     typed::Bool
 end
+"""
+    Reader(bytes::Vector{UInt8})
+
+Start a reader at the first byte of a packet within the size limit.
+The caller keeps the input bytes stable through decoding.
+"""
 function Reader(bytes::Vector{UInt8})
     check(length(bytes) <= MAX_MESSAGE, "message byte limit")
     Reader(bytes,1,MAX_ITEMS,0,Set{UInt64}(),false)
 end
+"""
+    remaining(r)
+
+Return the number of unread bytes, including the cursor position.
+"""
 remaining(r) = length(r.bytes)-r.position+1
+"""
+    bytesread(r, n)
+
+Advance the cursor by `n` bytes and return a borrowed view. Raise if the
+requested range falls outside the unread packet.
+"""
 function bytesread(r, n)
     check(0 <= n <= remaining(r), "truncated bytes")
     first = r.position
     r.position += n
     view(r.bytes,first:r.position-1)
 end
+"""
+    number(r, ::Type{T}) where T<:Unsigned
+
+Read one little-endian unsigned scalar with the width of `T`.
+"""
 function number(r, ::Type{T}) where T<:Unsigned
     bytes = bytesread(r,sizeof(T))
     value = zero(T)
@@ -664,22 +1172,44 @@ function number(r, ::Type{T}) where T<:Unsigned
     end
     value
 end
+"""
+    realread(r)
+
+Read a Float64 scalar, raising if its value is nonfinite.
+"""
 function realread(r)
     value = reinterpret(Float64,number(r,UInt64))
     check(isfinite(value), "nonfinite number")
     value
 end
+"""
+    enumread(r, table)
+
+Read a one-based tag and resolve it in the supplied vocabulary.
+"""
 function enumread(r, table)
     index = number(r,UInt8)
     check(1 <= index <= length(table), "unknown required enum/tag")
     table[index]
 end
+"""
+    countread(r, limit, minimum)
+
+Read a counted collection length. Check the local limit, work budget
+and minimum bytes per item before charging its work.
+"""
 function countread(r, limit, minimum)
     n = number(r,UInt32)
     check(n <= limit && n <= r.items && n <= remaining(r)÷minimum, "count/complexity/truncation limit")
     r.items -= Int(n)
     Int(n)
 end
+"""
+    stringread(r, limit=256; charged=false)
+
+Read a length-prefixed UTF-8 string, optionally charging its bytes.
+Invalid UTF-8, truncation and exhausted budgets raise.
+"""
 function stringread(r, limit=256; charged=false)
     n = number(r,UInt16)
     check(n <= limit, "UTF-8 string limit")
@@ -691,13 +1221,29 @@ function stringread(r, limit=256; charged=false)
     check(isvalid(value), "invalid UTF-8")
     value
 end
+"""
+    nameread(r)
+
+Read bounded literal name bytes and charge the reader's work budget.
+Symbol admission happens after candidate validation.
+"""
 function nameread(r)
     n = number(r,UInt16)
     check(n <= 256 && n <= r.items, "name byte budget")
     r.items -= Int(n)
     valid_name(String(bytesread(r,Int(n))))
 end
+"""
+    hashread(r)
+
+Read the next 32 bytes as a SHA-256 digest.
+"""
 hashread(r) = Tuple(bytesread(r,32))::Digest
+"""
+    refread(r, canvas, expected)
+
+Read an image or font reference for this canvas and check its expected kind.
+"""
 function refread(r, canvas, expected)
     key = keyread(r,canvas)
     kind = key[4] == "image" ? :image : key[4] == "font" ? :font : nothing
@@ -706,22 +1252,57 @@ function refread(r, canvas, expected)
     reference(ref,canvas)
     ref
 end
+"""
+    pathread(r)
+
+Read a bounded command stream and reconstruct its immutable path.
+"""
 function pathread(r)
     count = countread(r,MAX_PATH,1)
-    commands = Tuple[]
-    for _ in 1:count
+    commands = Vector{V.PathCommand}(undef,count)
+    zp = V._ZERO_POINT
+    @inbounds for i in 1:count
         index = number(r,UInt8)
         check(1 <= index <= length(PATHS), "unknown path opcode")
-        values = ntuple(_->realread(r),ARITY[index])
-        push!(commands,(PATHS[index],values...))
+        op = Int32(index)
+        if op == Int32(5)
+            commands[i] = V.PathCommand(op,zp,zp,zp)
+        elseif op <= Int32(2)
+            a = (realread(r),realread(r))
+            commands[i] = V.PathCommand(op,a,zp,zp)
+        elseif op == Int32(3)
+            a = (realread(r),realread(r))
+            b = (realread(r),realread(r))
+            commands[i] = V.PathCommand(op,a,b,zp)
+        else
+            a = (realread(r),realread(r))
+            b = (realread(r),realread(r))
+            c = (realread(r),realread(r))
+            commands[i] = V.PathCommand(op,a,b,c)
+        end
     end
-    V.PathData(commands)
+    return V._freeze_path_data(commands; validate=false)
 end
+"""
+    transformread(r)
+
+Read six finite coefficients of an affine transform.
+"""
 transformread(r) = V.Transform2D(ntuple(_->realread(r),6)...)
+"""
+    colorread(r)
+
+Read color channels and the negotiated color-space tag.
+"""
 function colorread(r)
     channels = ntuple(_->realread(r),4)
     V.Color(channels...;space=enumread(r,SPACES))
 end
+"""
+    paintread(r, gradients)
+
+Read a solid paint or a supported linear gradient with bounded stops.
+"""
 function paintread(r, gradients)
     tag = gradients ? number(r,UInt8) : UInt8(1)
     check(tag in (1,2), "unknown paint tag")
@@ -734,11 +1315,18 @@ function paintread(r, gradients)
     stops = ntuple(_->V.GradientStop(realread(r),colorread(r)),count)
     V.LinearGradient(start,stop,stops;space,transform)
 end
+"""
+    stateread(r, canvas, gradients)
+
+Decode the drawing state and validate its canvas-owned font reference.
+"""
+clipsread(r) = Tuple(V.CapturedClip(pathread(r),transformread(r),enumread(r,WINDINGS))
+                  for _ in 1:countread(r,64,53))
+
 function stateread(r, canvas, gradients)
     fill,stroke = paintread(r,gradients),paintread(r,gradients)
     transform = transformread(r)
-    clips = Tuple(V.CapturedClip(pathread(r),transformread(r),enumread(r,WINDINGS))
-                  for _ in 1:countread(r,64,53))
+    clips = clipsread(r)
     opacity = realread(r)
     blend,profile,sampling = enumread(r,BLENDS),enumread(r,PROFILES),enumread(r,SAMPLING)
     width,cap,join,miter = realread(r),enumread(r,CAPS),enumread(r,JOINS),realread(r)
@@ -753,12 +1341,24 @@ function stateread(r, canvas, gradients)
     V.DrawingState(;fill,stroke,transform,clips,opacity,blend,profile,sampling,stroke_style=style,
                    font,font_size=size,baseline,alignment,direction)
 end
+"""
+    read_identity!(r, id, revision, depth)
+
+Charge one node and reserve its identity across all roots and layers.
+Reject duplicate IDs and excessive tree depth or node count.
+"""
 function read_identity!(r,id,revision,depth)
     check(depth <= MAX_DEPTH && r.nodes < MAX_NODES, "tree depth/node limit")
     check(id > 0 && revision > 0 && !(id in r.ids), "duplicate/invalid tree identity")
     r.nodes += 1
     push!(r.ids,id)
 end
+"""
+    retained_tree!(r, node, depth, required)
+
+Reuse an immutable subtree from the base revision and charge every
+retained descendant to the candidate's work and identity budgets.
+"""
 function retained_tree!(r,node,depth,required)
     read_identity!(r,node.id,node.revision,depth)
     work = nodework(node;names=required & NAME_BYTES != 0)
@@ -771,17 +1371,25 @@ function retained_tree!(r,node,depth,required)
     end
     node
 end
+"""
+    noderead(r, canvas, required, previous=nothing, depth=1)
+
+Read a node with its expected base revision. Validate retained child
+references against the base snapshot and charge reconstructed work.
+"""
 function noderead(r, canvas, required, previous=nothing, depth=1)
     expected,id,revision = number(r,UInt64),number(r,UInt64),number(r,UInt64)
     read_identity!(r,id,revision,depth)
     tag = number(r,UInt8)
-    if tag == 6
+    if tag == 6 || tag == 7
         check(required & GROUP != 0, "unnegotiated group")
         opacity,blend = realread(r),enumread(r,BLENDS)
         check(0 <= opacity <= 1, "invalid group opacity")
         effecttag = number(r,UInt8)
         check(effecttag == 0 || effecttag == 1 && required & BLUR != 0, "unsupported/unnegotiated effect")
         effect = effecttag == 0 ? nothing : V.BoxBlur(realread(r),realread(r))
+        offset = tag == 7 ? (realread(r),realread(r)) : (0.0,0.0)
+        clips = tag == 7 ? clipsread(r) : ()
         count = countread(r,MAX_NODES-r.nodes,17)
         check(count == 0 || depth < MAX_DEPTH, "tree depth limit")
         children = V.SemanticNode[]
@@ -801,7 +1409,7 @@ function noderead(r, canvas, required, previous=nothing, depth=1)
                 push!(children,child)
             end
         end
-        return expected,V.SemanticNode(id,revision,V.CompositeGroup(Tuple(children),opacity,blend,effect))
+        return expected,V.SemanticNode(id,revision,V.CompositeGroup(Tuple(children),opacity,blend,effect,offset,clips))
     end
     check(tag in 1:4 || tag == 5 && required & UInt32(2) != 0, "unknown/unnegotiated required operation")
     state = stateread(r,canvas,required & GRADIENT != 0)
@@ -878,7 +1486,7 @@ function decode(previous, bytes; capabilities::UInt32=CAPABILITIES, assets=nothi
     end
 end
 """
-    decode_body(previous, reader, minor; capabilities, assets, required, validate_assets)
+    decode_body(previous, r, minor; capabilities, assets, required, validate_assets)
 
 Validate and reconstruct a candidate from the bounded data after the version
 header. Resolve exact assets, then admit names and return the owning Snapshot.
@@ -1074,6 +1682,12 @@ function admit_candidate_names(candidate,resources,required,ownership)
         finalize_candidate(candidate,resolved,ownership)
     end
 end
+"""
+    finalize_candidate(candidate, resolved, ownership=nothing)
+
+Materialize any pending resource references and replace pending text names
+with admitted symbols. Publish the reconstructed tree and its owned leases.
+"""
 function finalize_candidate(candidate,resolved,ownership=nothing)
     if candidate isa PendingSnapshot
         refs = copy(candidate.known_refs)
@@ -1090,7 +1704,7 @@ function finalize_candidate(candidate,resolved,ownership=nothing)
         if op isa V.CompositeGroup
             children = map(finalize_node,Tuple(op.nodes))
             if !all(pair->pair[1] === pair[2],zip(children,op.nodes))
-                node = V.SemanticNode(node.id,node.revision,V.CompositeGroup(children,op.opacity,op.blend,op.effect))
+                node = V.SemanticNode(node.id,node.revision,V.CompositeGroup(children,op.opacity,op.blend,op.effect,op.offset,op.clips))
             end
         elseif op isa PendingText
             features = map(op.features) do f
@@ -1111,7 +1725,7 @@ function finalize_candidate(candidate,resolved,ownership=nothing)
 end
 
 """
-    decode_snapshot(bytes; capabilities=CAPABILITIES, assets=nothing)
+    decode_snapshot(bytes::Vector{UInt8}; capabilities=CAPABILITIES, assets=nothing)
 
 Validate a snapshot before publication. A minor 1.6 packet requires an open
 resolver that already contains every complete bound revision. Close an
@@ -1121,7 +1735,7 @@ decode_snapshot(bytes::Vector{UInt8}; capabilities::UInt32=CAPABILITIES, assets=
     decode(nothing,bytes;capabilities,assets)
 
 """
-    apply_delta(previous, bytes; capabilities=CAPABILITIES, assets=nothing)
+    apply_delta(previous::Snapshot, bytes::Vector{UInt8}; capabilities=CAPABILITIES, assets=nothing)
 
 Validate a delta and return an independently retained candidate snapshot.
 Failure preserves the previous snapshot. Supply the complete imported

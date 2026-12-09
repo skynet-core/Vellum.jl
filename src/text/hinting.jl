@@ -1,6 +1,6 @@
 """
-Optional FreeType outline preparation for a captured drawing on Linux x86-64.
-This example uses the LP64 provider ABI.
+Optional FreeType outline preparation for captured drawings on Linux amd64 and
+arm64, and FreeBSD amd64. The native records use the LP64 provider ABI.
 """
 module GridFitting
 
@@ -94,7 +94,7 @@ OutlineCache() = OutlineCache(Dict(), Dict(), 0, 0)
 
 Create a reusable session for fitting captured outline text to physical pixels.
 `mode` is `:normal`, `:light`, or `:unhinted`. Invalid modes raise
-`ArgumentError`. On Linux x86-64, pass the session as `hinting` to
+`ArgumentError`. On Linux amd64 and arm64, and FreeBSD amd64, pass the session as `hinting` to
 [`Vellum.rasterize`](@ref), [`Vellum.savepng`](@ref), or
 [`Vellum.hinted_frame`](@ref). Packaged FreeType loads on the first outline miss.
 
@@ -419,13 +419,8 @@ function face!(p::Preparation, ref::Vellum.ResourceRef, bytes::String)
     end
 end
 
-"""Get an owned outline for validated bytes and actual rounded physical sizes."""
-function outline!(p::Preparation, ref::Vellum.ResourceRef, bytes::String, sx, sy, gid)
-    cache = p.cache
-    cache_font!(cache, ref, bytes)
-    key = (ref,Clong(sx),Clong(sy),UInt32(gid))
-    result = get(cache.glyphs, key, nothing)
-    result === nothing || return result
+"""Load a glyph at its rounded physical size and return its borrowed slot."""
+function load_glyph!(p::Preparation, ref, bytes, sx, sy, gid)
     face = face!(p,ref,bytes)
     info = unsafe_load(Ptr{FacePrefix}(face))
     0 < gid < info.num_glyphs || throw(ArgumentError("glyph ID outside face"))
@@ -434,18 +429,36 @@ function outline!(p::Preparation, ref::Vellum.ResourceRef, bytes::String, sx, sy
     check(ccall((:FT_Load_Glyph,FT),Cint,(Ptr{Cvoid},Cuint,Cint),face,gid,p.flags),"FT_Load_Glyph")
     slot = unsafe_load(Ptr{FacePrefix}(face)).glyph
     slot != C_NULL || throw(ArgumentError("null glyph slot"))
+    return slot
+end
+
+"""Borrow a checked outline from an owned glyph and release the glyph after use."""
+function with_outline_glyph(visit,slot)
     glyph = Ref{Ptr{Cvoid}}(C_NULL)
-    check(ccall((:FT_Get_Glyph,FT),Cint,(Ptr{Cvoid},Ref{Ptr{Cvoid}}),slot,glyph),"FT_Get_Glyph")
     try
-        glyph[] != C_NULL || throw(ArgumentError("null glyph"))
-        root = unsafe_load(Ptr{GlyphRec}(glyph[]))
-        root.format == OUTLINE_FORMAT || throw(ArgumentError("glyph is not an outline"))
-        record = unsafe_load(Ptr{OutlineGlyph}(glyph[]))
-        o = record.outline
-        0 <= o.points_count <= MAX_POINTS && 0 <= o.contours_count <= o.points_count ||
+        check(ccall((:FT_Get_Glyph,FT),Cint,(Ptr{Cvoid},Ref{Ptr{Cvoid}}),slot,glyph),"FT_Get_Glyph")
+        glyph[] != C_NULL && unsafe_load(Ptr{GlyphRec}(glyph[])).format == OUTLINE_FORMAT ||
+            throw(ArgumentError("glyph is not an outline"))
+        outline = unsafe_load(Ptr{OutlineGlyph}(glyph[])).outline
+        0 <= outline.points_count <= MAX_POINTS && 0 <= outline.contours_count <= outline.points_count ||
             throw(ArgumentError("outline point budget exceeded"))
-        outline = Ref(o)
-        check(ccall((:FT_Outline_Check,FT),Cint,(Ref{Outline},),outline),"FT_Outline_Check")
+        checked = Ref(outline)
+        check(ccall((:FT_Outline_Check,FT),Cint,(Ref{Outline},),checked),"FT_Outline_Check")
+        return visit(glyph,checked)
+    finally
+        glyph[] != C_NULL && ccall((:FT_Done_Glyph,FT),Cvoid,(Ptr{Cvoid},),glyph[])
+    end
+end
+
+"""Get an owned outline for validated bytes and actual rounded physical sizes."""
+function outline!(p::Preparation, ref::Vellum.ResourceRef, bytes::String, sx, sy, gid)
+    cache = p.cache
+    cache_font!(cache, ref, bytes)
+    key = (ref,Clong(sx),Clong(sy),UInt32(gid))
+    result = get(cache.glyphs, key, nothing)
+    result === nothing || return result
+    slot = load_glyph!(p,ref,bytes,sx,sy,gid)
+    return with_outline_glyph(slot) do _,outline
         b = Builder(Command[],false,nothing,MAX_COMMANDS-p.commands)
         status = GC.@preserve b begin
             ccall((:FT_Outline_Decompose,FT),Cint,(Ref{Outline},Ref{OutlineFuncs},Ptr{Cvoid}),
@@ -462,15 +475,12 @@ function outline!(p::Preparation, ref::Vellum.ResourceRef, bytes::String, sx, sy
         cache.glyphs[key] = b.commands
         cache.commands += length(b.commands)
         return b.commands
-    finally
-        glyph[] != C_NULL && ccall((:FT_Done_Glyph,FT),Cvoid,(Ptr{Cvoid},),glyph[])
     end
 end
 
-"""Convert a captured run into one compound nonzero fill with its original state."""
-function lower(p::Preparation, frame::Vellum.Frame, run::Vellum.TextRun, scale)
+"""Validate a captured run and visit its glyphs with the owning face and physical scale."""
+function visit_glyphs(visit, p::Preparation, frame::Vellum.Frame, run::Vellum.TextRun, scale)
     isempty(run.glyphs) && throw(ArgumentError("deferred text is unsupported"))
-    isempty(run.fallback_fonts) || throw(ArgumentError("expected a single captured face"))
     isvalid(run.text) && ncodeunits(run.text) <= MAX_GLYPHS &&
         all(isfinite,run.position) || throw(ArgumentError("invalid text or position"))
     s = run.state
@@ -482,7 +492,13 @@ function lower(p::Preparation, frame::Vellum.Frame, run::Vellum.TextRun, scale)
     all(x -> isfinite(x) && SUBPIXELS <= x <= MAX_SIZE, sizes) || throw(ArgumentError("font size outside profile"))
     sx,sy = round.(Int,sizes)
     bytes = font_bytes!(p, frame, s.font)
-    commands = Tuple[]
+    length(run.fallback_fonts) < MAX_FONTS || throw(ArgumentError("font count exceeded"))
+    seen = Set((s.font,))
+    for ref in run.fallback_fonts
+        ref in seen && throw(ArgumentError("duplicate text font reference"))
+        font_bytes!(p,frame,ref)
+        push!(seen,ref)
+    end
     for glyph in run.glyphs
         p.glyphs += 1
         p.glyphs <= MAX_GLYPHS || throw(ArgumentError("glyph budget exceeded"))
@@ -495,16 +511,38 @@ function lower(p::Preparation, frame::Vellum.Frame, run::Vellum.TextRun, scale)
             throw(ArgumentError("invalid captured glyph or UTF-8 anchor"))
         ox,oy = run.position[1]+x,run.position[2]+y
         all(isfinite,(ox,oy)) || throw(ArgumentError("invalid glyph position"))
-        path = outline!(p,s.font,bytes,sx,sy,gid)
+        visit(bytes,sx,sy,gid,ox,oy,xscale,yscale)
+    end
+end
+
+"""Convert a captured run into one compound nonzero fill with its original state."""
+function lower(p::Preparation, frame::Vellum.Frame, run::Vellum.TextRun, scale)
+    commands = Vellum.PathCommand[]
+    zp = Vellum._ZERO_POINT
+    visit_glyphs(p,frame,run,scale) do bytes,sx,sy,gid,ox,oy,xscale,yscale
+        path = outline!(p,run.state.font,bytes,sx,sy,gid)
         length(path) <= MAX_COMMANDS-p.commands || throw(ArgumentError("outline command budget exceeded"))
         p.commands += length(path)
         for cmd in path
-            coords = ntuple(i -> isodd(i) ? ox+cmd.coordinates[i]/xscale :
-                oy+cmd.coordinates[i]/yscale, Int(cmd.count))
-            push!(commands,(PATH_TAGS[cmd.tag],coords...))
+            op = Int32(cmd.tag)
+            if op == Int32(5)
+                push!(commands, Vellum.PathCommand(op, zp, zp, zp))
+            elseif op == Int32(1) || op == Int32(2)
+                a = (Vellum.logical(ox + cmd.coordinates[1]/xscale), Vellum.logical(oy + cmd.coordinates[2]/yscale))
+                push!(commands, Vellum.PathCommand(op, a, zp, zp))
+            elseif op == Int32(3)
+                a = (Vellum.logical(ox + cmd.coordinates[1]/xscale), Vellum.logical(oy + cmd.coordinates[2]/yscale))
+                b = (Vellum.logical(ox + cmd.coordinates[3]/xscale), Vellum.logical(oy + cmd.coordinates[4]/yscale))
+                push!(commands, Vellum.PathCommand(op, a, b, zp))
+            else
+                a = (Vellum.logical(ox + cmd.coordinates[1]/xscale), Vellum.logical(oy + cmd.coordinates[2]/yscale))
+                b = (Vellum.logical(ox + cmd.coordinates[3]/xscale), Vellum.logical(oy + cmd.coordinates[4]/yscale))
+                c = (Vellum.logical(ox + cmd.coordinates[5]/xscale), Vellum.logical(oy + cmd.coordinates[6]/yscale))
+                push!(commands, Vellum.PathCommand(op, a, b, c))
+            end
         end
     end
-    Vellum.FillPath(Vellum.PathData(commands),s,:nonzero)
+    Vellum.FillPath(Vellum._freeze_path_data(commands; validate=false),run.state,:nonzero)
 end
 
 """Recursively preserve all group and node identities while replacing text."""
@@ -516,7 +554,7 @@ function nodes(p::Preparation, frame::Vellum.Frame, list, scale, depth=0)
         p.nodes <= MAX_NODES || throw(ArgumentError("node budget exceeded"))
         op = node.operation
         if op isa Vellum.CompositeGroup
-            op = Vellum.CompositeGroup(nodes(p,frame,op.nodes,scale,depth+1),op.opacity,op.blend,op.effect)
+            op = Vellum.CompositeGroup(nodes(p,frame,op.nodes,scale,depth+1),op.opacity,op.blend,op.effect,op.offset,op.clips)
         elseif op isa Vellum.TextRun
             op = lower(p,frame,op,scale)
         end
@@ -525,34 +563,26 @@ function nodes(p::Preparation, frame::Vellum.Frame, list, scale, depth=0)
 end
 
 """
-    hinted_frame(frame::Frame; size=frame.size, hinting=TextHinting()) -> Frame
+    supported_abi()
 
-Derive a one-shot drawing for the physical pixel `size`, retaining the source
-logical extent, resource records, node identities, group effects and state.
-The adapter lowers captured single-face SFNT glyphs to compound nonzero fills.
-All other drawing operations pass through. Only Linux x86-64 FreeType LP64
-and positive axis-aligned text
-transforms in the `:portable2d` profile are supported. Fractional captured
-positions are preserved. The x and y physical font sizes are independently
-rounded to 26.6 units. Refit the source for another physical size. For consumers
-that identify changes by node revision, keep one fitted size per surface.
-
-Invalid references, glyphs, UTF-8 anchors, sizes, deferred runs, unsupported
-profiles/transforms, native errors and exhausted finite preparation limits
-throw an error. The source retains its semantic text. The adapter roots
-font bytes through `FT_Done_Face` and closes native handles on success
-and error. The first admitted text run opens the library.
+Check that the process uses a qualified LP64 FreeType layout.
 """
-function hinted_frame(frame::Vellum.Frame; size=frame.size, hinting::TextHinting=TextHinting())
-    Sys.islinux() && Sys.ARCH === :x86_64 || throw(ArgumentError("requires Linux x86-64"))
+function supported_abi()
+    Sys.WORD_SIZE == 64 && sizeof(Clong) == 8 || return false
+    return (Sys.islinux() && Sys.ARCH in (:x86_64,:aarch64)) || (Sys.isfreebsd() && Sys.ARCH === :x86_64)
+end
+
+"""Run a bounded fitting call with a physical size and always close its native faces."""
+function with_preparation(prepare, frame::Vellum.Frame, size, hinting::TextHinting)
+    supported_abi() || throw(ArgumentError("FreeType fitting requires Linux amd64 or arm64, or FreeBSD amd64, with LP64"))
     size isa Tuple && length(size) == 2 && all(x -> x isa Real && isfinite(x) &&
         isinteger(x) && 0 < x <= 1_000_000,size) || throw(ArgumentError("invalid physical size"))
     all(x -> isfinite(x) && x > 0,frame.size) || throw(ArgumentError("invalid logical size"))
     return lock(hinting.lock) do
         p = Preparation(C_NULL,Dict(),Dict(),hinting.cache,0,0,0,0,hinting.flags,false)
         try
-            result = nodes(p,frame,frame.nodes,(Float64(size[1])/frame.size[1],Float64(size[2])/frame.size[2]))
-            Vellum.Frame(frame.schema_version,frame.canvas,frame.revision,frame.size,result,frame.resources)
+            scale = (Float64(size[1])/frame.size[1],Float64(size[2])/frame.size[2])
+            return prepare(p,scale)
         finally
             try
                 for (ref,face) in p.faces
@@ -566,4 +596,32 @@ function hinted_frame(frame::Vellum.Frame; size=frame.size, hinting::TextHinting
         end
     end
 end
+
+"""
+    hinted_frame(frame::Frame; size=frame.size, hinting=TextHinting()) -> Frame
+
+Derive a one-shot drawing for the physical pixel `size`, retaining the source
+logical extent, resource records, node identities, group effects and state.
+The adapter lowers each captured run using the SFNT face that owns its glyphs.
+All other drawing operations pass through. The adapter supports the FreeType
+LP64 ABI on Linux amd64 and arm64, and FreeBSD amd64. It accepts positive
+axis-aligned text transforms in the `:portable2d` profile. Fractional captured positions are preserved. The x and
+y physical font sizes are independently rounded to 26.6 units. Refit the source
+for another physical size. For consumers that identify changes by node revision,
+keep one fitted size per surface.
+
+Invalid references, glyphs, UTF-8 anchors, sizes, deferred runs, unsupported
+profiles/transforms, native errors and exhausted finite preparation limits
+throw an error. The source retains its semantic text. The adapter roots
+font bytes through `FT_Done_Face` and closes native handles on success
+and error. The first admitted text run opens the library.
+"""
+function hinted_frame(frame::Vellum.Frame; size=frame.size, hinting::TextHinting=TextHinting())
+    return with_preparation(frame,size,hinting) do p,scale
+        result = nodes(p,frame,frame.nodes,scale)
+        Vellum.Frame(frame.schema_version,frame.canvas,frame.revision,frame.size,result,frame.resources)
+    end
+end
+
+include("lcd.jl")
 end

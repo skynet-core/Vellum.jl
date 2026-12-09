@@ -13,9 +13,10 @@ function profile_vulkan(dir)
     b = Vellum.VulkanBackend.QueueBackend()
     surface = make_surface(b,frame.size)
     plan = prepare(b,frame)
+    warmups = 5
     try
         origin = nothing
-        rows = map(1:35) do _
+        rows = map(1:(warmups+30)) do _
             start = time_ns()
             submit = @timed submit!(b,surface,plan)
             stop = time_ns()
@@ -36,9 +37,10 @@ function profile_vulkan(dir)
             (;start,stop,first_gpu,last_gpu,submit_bytes=submit.bytes,read_start,read_stop,read_bytes=transfer.bytes)
         end
         stats = Vellum.VulkanBackend.statistics(surface)
-        vendor = "PCI "*join(string.(stats.pci;base=16),':')*" · driver "*string(stats.driver_version)*
-            " · queue "*string(stats.queue_family)*" · timestamp period "*string(stats.timestamp_period_ns)*" ns"
-        write_device_profile(dir,rows[6:end],(;stats.renderer,vendor),"Vulkan")
+        vendor = "PCI "*join(string.(stats.pci;base=16),':')
+        driver = "Vulkan driver version "*string(stats.driver_version)*" · queue "*string(stats.queue_family)*
+            " · timestamp period "*string(stats.timestamp_period_ns)*" ns"
+        write_device_profile(dir,rows[warmups+1:end],(;stats.renderer,vendor,driver),"Vulkan",expected;warmups)
     finally
         close(plan)
         close(surface)

@@ -6,9 +6,13 @@ Edit a Julia drawing in the left panel and press **Run Julia** or **Ctrl/⌘ + E
 
 WebGPU needs a compatible browser and a secure context, such as HTTPS or localhost.
 
+To open just the floating VellumUI desktop, run `julia tools/cli.jl serve ui` in the checkout root. Open the printed address and use **Backend** to switch renderers in the running desktop. For automatic browser reload after saving a Julia source file, run the same command with `--watch` after the one-time Revise setup. [Local server and Revise setup](../../packages/README.md#run-examples-and-keep-the-output)
+
 Choose a lesson above the editor. Every runnable tutorial in the checkout has an editable Julia source and prebuilt Canvas 2D, WebGL2 and WebGPU previews. Selecting a lesson or changing its backend opens the corresponding export. **Run Julia** executes the editor contents in an isolated worker. The Notebook link downloads the Julia notebook for the selected lesson. Switching lessons keeps edits in memory for the current page session. Link directly to a lesson by appending its filename stem to the URL, for example `/#liquid_glass` or `/#candlesticks`.
 
 The Liquid Glass framework lesson implements its button, switch, slider and event handling in the editor. The live chart preview permits connections to the two official Binance market-data hosts. The Julia worker runs offline for every lesson.
+
+Open `/#ui_demo` to try the floating **Vellum demo desktop**. Drag, resize, collapse or close windows with their title bars; use the Demos list to reopen them. The **Component studio** remains available within the desktop. Choose a shape and weight in **Widget gallery**, toggle snapping, then press **Apply style** to capture the settings. Change the name on **Text editor** and return to see the live style label update. **Color mixer** shows the RGB sliders' combined color and hex value. The same controls keep their values when the page switches or the window narrows. To launch a published preview directly from the checkout, open [Canvas 2D](previews/ui_demo-canvas.html), [WebGL2](previews/ui_demo-webgl2.html), or [WebGPU](previews/ui_demo-webgpu.html).
 
 After instantiating the checkout and playground projects, run `julia --project=. public/playground/build_lessons.jl --check` to compare the committed previews with fresh exports from every lesson. An error names the first missing or outdated file. To regenerate the previews, run the same command without `--check`.
 
@@ -93,4 +97,6 @@ With the playground running and Chromium installed, run:
 julia --project=. public/playground/check.jl http://127.0.0.1:8080
 ```
 
-Set `VELLUM_BROWSER` to the Chromium executable if needed. The check edits and executes real Julia, compares red and blue pixels from browser screenshots, switches WebGL2 to Canvas 2D, and confirms an invalid edit leaves the last valid preview visible.
+Set `VELLUM_BROWSER` to the Chromium executable if needed. The check compares red and blue pixels from a Julia sketch and confirms an invalid edit leaves the last valid preview visible. It then runs a parameter edit in each lesson, switches among Canvas 2D, WebGL2 and WebGPU, and compares displayed pixels with the original lesson on each renderer. It blocks the Binance feed during this check so the candlestick lesson runs offline.
+
+To qualify Component studio in a running local stack, set `VELLUM_PLAYGROUND_LESSON=ui_demo` on the same command. The check opens the stock `Mira` workspace and submits the Julia source edited to use `Zoë`. It checks the page registry, control bindings, renderer and changed pixels on Canvas 2D, WebGL2 and WebGPU. The `--retained-ui` browser suite exercises tab navigation, keyboard and pointer input, applied settings, the color of the rendered swatch and idle scheduling.

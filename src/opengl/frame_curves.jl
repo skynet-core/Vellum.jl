@@ -3,7 +3,7 @@ module FrameCurves
 
 import ...Vellum as V
 import ...Vellum: PortableGeometry as G
-using ...Vellum: Solid, rectangle_path
+using ...Vellum: Solid
 using ..RasterAssets: RasterAssets
 using ..RasterPages: RasterPages
 
@@ -75,8 +75,9 @@ end
 
 Exclusive owner-thread scratch for native packet tables and page resolution.
 One pack at a time can use a workspace. Each pack clears its tables and
-reuses their capacity, including after an error. The result owns its own
-words, resident maps, and shape cache. Admission bounds still apply, including the
+reuses their capacity, including after an error. The result owns its resident
+maps and shape cache; with a workspace the packet's words belong to the
+workspace until the next pack on it. Admission bounds still apply, including the
 512 KiB limit on a complete packet with its page lookups.
 """
 struct Workspace
@@ -98,11 +99,14 @@ struct Workspace
     page_keys::Vector{RasterPages.TileKey}
     """Physical slots in the order of the reusable keys."""
     page_slots::Vector{Int}
+    """Reusable packet output. With a workspace, the packet's words belong to
+    the workspace until the next pack on it; callers consume them first."""
+    words::Vector{Float64}
 end
 
 """Create empty, exclusively owned packet-table scratch."""
 Workspace() = Workspace(Float64[],Float64[],Float64[],Float64[],Float64[],Float64[],
-    RasterPages.PageLookup[],RasterPages.TileKey[],Int[])
+    RasterPages.PageLookup[],RasterPages.TileKey[],Int[],Float64[])
 
 """Growable word tables for a single frame. Offsets are zero-based in the shader."""
 mutable struct Packing{C<:Union{Nothing,ShapeCache}}
@@ -127,8 +131,9 @@ Packing(capacity=RasterPages.CAPACITY,shared=nothing,previous=EMPTY_SHAPES;limit
     Packing(workspace, capacity, shared, previous)
 
 Reset exclusive intermediate tables and page vectors for one pack. The
-candidate slot dictionary and geometry cache have their own storage.
-The next pack can reuse the workspace after an error.
+candidate slot dictionary and geometry cache have their own storage; the
+slot dictionary escapes as the packet's published page map, so it is never
+reused. The next pack can reuse the workspace after an error.
 Normal packet and source admission limits still apply.
 """
 function Packing(workspace::Workspace,capacity,shared,previous;limits=BRIDGE_LIMITS)
@@ -156,7 +161,7 @@ Append contours and their bounds from prepared geometry and return the
 zero-based shape index. Invalid coordinates or exceeded limits raise
 `ArgumentError`. The caller discards the scratch packing after a failure.
 """
-function append_shape!(p, geometry, cached=nothing)
+function append_shape!(p, geometry, cached=nothing, dx::Float64=0.0, dy::Float64=0.0)
     shape = length(p.shapes) ÷ SHAPE
     check(shape < p.limits.shapes, "geometry count exceeds profile")
     first = length(p.contours) ÷ CONTOUR
@@ -168,18 +173,31 @@ function append_shape!(p, geometry, cached=nothing)
         n > 0 || continue
         xmin,ymin,xmax,ymax = Inf,Inf,-Inf,-Inf
         for point in contour.points
-            check(all(x -> isfinite(x) && abs(x) <= COORDINATE_LIMIT, point), "coordinate outside native profile")
-            append!(p.points,point)
-            x,y = point
-            xmin,ymin,xmax,ymax = min(xmin,x),min(ymin,y),max(xmax,x),max(ymax,y)
+            px,py = point[1]+dx,point[2]+dy
+            check(isfinite(px) && abs(px) <= COORDINATE_LIMIT &&
+                  isfinite(py) && abs(py) <= COORDINATE_LIMIT, "coordinate outside native profile")
+            push!(p.points,px,py)
+            xmin,ymin,xmax,ymax = min(xmin,px),min(ymin,py),max(xmax,px),max(ymax,py)
         end
-        append!(p.contours,(start,n,xmin,ymin,xmax,ymax))
+        push!(p.contours,Float64(start),Float64(n),xmin,ymin,xmax,ymax)
     end
-    bounds = geometry.bounds === nothing ? (0,0,0,0) : geometry.bounds
+    b = geometry.bounds
+    bounds = b === nothing ? (0.0,0.0,0.0,0.0) : (b[1]+dx,b[2]+dy,b[3]+dx,b[4]+dy)
     mode = geometry.union_pieces ? 2 : Int(geometry.winding === :evenodd)
-    append!(p.shapes, (first,length(p.contours)÷CONTOUR-first,mode,bounds...,0))
+    push!(p.shapes,Float64(first),Float64(length(p.contours)÷CONTOUR-first),Float64(mode),bounds[1],bounds[2],bounds[3],bounds[4],0.0)
     p.retained_shapes === nothing || push!(p.retained_shapes,cached)
     shape
+end
+
+"""Pack the closed four-point contour of an image or clear rectangle in physical coordinates."""
+function append_rectangle!(p,rectangle,transform,tolerance)
+    x,y,w,h = V.region(rectangle)
+    right,bottom = V.logical(x+w),V.logical(y+h)
+    G.tolerance_value(tolerance)
+    points = map(point -> G.mapped(transform,point),((x,y),(right,y),(right,bottom),(x,bottom)))
+    contour = G.Contour(points,true)
+    geometry = G.PreparedGeometry((contour,),:nonzero,false,GEOMETRY_PAINT,V.Transform2D(),contour.bounds)
+    return append_shape!(p,geometry),geometry.bounds,geometry.canvas_to_paint
 end
 
 """
@@ -212,16 +230,23 @@ function append_path!(p::Packing{ShapeCache},path,paint,transform,tolerance,wind
     mapping = G.paint_mapping(paint,transform)
     slot = length(p.retained_shapes)+1
     previous = slot <= length(p.previous_shapes) ? p.previous_shapes[slot] : nothing
-    geometry = if previous !== nothing && previous.path === path &&
-                  previous.transform === transform && previous.tolerance === tolerance &&
-                  previous.winding === winding && previous.stroke === stroke
-        previous.geometry
-    else
-        lower_path(path,GEOMETRY_PAINT,transform,tolerance,winding,stroke)
+    if previous !== nothing && previous.path === path &&
+       previous.tolerance === tolerance && previous.winding === winding &&
+       previous.stroke === stroke
+        pa,pb,pc,pd,pe,pf = previous.transform.coefficients
+        a,b,c,d,e,f = transform.coefficients
+        if pa == a && pb == b && pc == c && pd == d
+            dx,dy = e-pe,f-pf
+            index = append_shape!(p,previous.geometry,previous,dx,dy)
+            gb = previous.geometry.bounds
+            bounds = gb === nothing ? nothing : (gb[1]+dx,gb[2]+dy,gb[3]+dx,gb[4]+dy)
+            return index,bounds,mapping
+        end
     end
+    geometry = lower_path(path,GEOMETRY_PAINT,transform,tolerance,winding,stroke)
     # Oversized sources can still lower within the render budgets, but need
     # not extend the lifetime of their inputs as cache keys.
-    keep = length(path.commands) <= MAX_POINTS && (stroke === nothing || length(stroke.dashes) <= MAX_POINTS)
+    keep = length(path._commands) <= MAX_POINTS && (stroke === nothing || length(stroke.dashes) <= MAX_POINTS)
     cached = keep ? CachedShape(path,transform,tolerance,winding,stroke,geometry) : nothing
     index = append_shape!(p,geometry,cached)
     return index,geometry.bounds,mapping
@@ -312,6 +337,38 @@ function pack_clip_span!(p, clips, viewport, tolerance)
     return span
 end
 
+function _pack_all_clips!(p, outer_clips, state_clips, viewport, tolerance)
+    isempty(outer_clips) && return pack_clip_span!(p, state_clips, viewport, tolerance)
+    spans = p.clip_spans
+    if spans === nothing
+        spans = ClipSpan[]
+        p.clip_spans = spans
+    end
+    if isempty(state_clips)
+        for span in spans
+            if span.clips === outer_clips && span.tolerance === tolerance
+                return span
+            end
+        end
+    end
+    first = length(p.shapes) ÷ SHAPE
+    clip0, vp0 = outer_clips[1]
+    _, bounds, _ = append_path!(p, clip0.path, GEOMETRY_PAINT, vp0 * clip0.transform, tolerance, clip0.winding)
+    for i in 2:length(outer_clips)
+        c, cvp = outer_clips[i]
+        _, mask_bounds, _ = append_path!(p, c.path, GEOMETRY_PAINT, cvp * c.transform, tolerance, c.winding)
+        bounds = intersect_bounds(bounds, mask_bounds)
+    end
+    for i in 1:length(state_clips)
+        c = state_clips[i]
+        _, mask_bounds, _ = append_path!(p, c.path, GEOMETRY_PAINT, viewport * c.transform, tolerance, c.winding)
+        bounds = intersect_bounds(bounds, mask_bounds)
+    end
+    span = ClipSpan(isempty(state_clips) ? outer_clips : (), viewport, tolerance, first, bounds)
+    isempty(state_clips) && push!(spans, span)
+    return span
+end
+
 """
     encode_nodes!(p, nodes, viewport, frame, assets, size, halo, depth=0)
 
@@ -321,17 +378,31 @@ and bracket isolated groups.
 Unsupported operations and profile limit violations raise before submission.
 """
 function encode_nodes!(p, nodes, viewport, frame, assets, size, halo, depth=0)
-    for node in nodes
+    return _encode_nodes!(p, nodes, viewport, frame, assets, size, halo, depth, (), viewport)
+end
+
+function _encode_nodes!(p, nodes, viewport, frame, assets, size, halo, depth, outer_clips, root_viewport)
+    Base.@nospecialize nodes
+    V.foreach_node(nodes) do node
         op = node.operation
         if op isa V.CompositeGroup
             check(depth < p.limits.depth && op.effect === nothing, "unsupported group depth or effect")
+            next_clips = if isempty(op.clips)
+                outer_clips
+            else
+                check(length(outer_clips) + length(op.clips) <= 4, "unsupported profile or too many clips")
+                (outer_clips..., ntuple(i -> (op.clips[i], viewport), length(op.clips))...)
+            end
+            child_viewport = (op.offset[1] == 0.0 && op.offset[2] == 0.0) ? viewport :
+                viewport * V.Transform2D(1.0, 0.0, 0.0, 1.0, op.offset[1], op.offset[2])
             add_command!(p,1,node)
-            encode_nodes!(p,op.nodes,viewport,frame,assets,size,halo,depth+1)
+            _encode_nodes!(p,op.nodes,child_viewport,frame,assets,size,halo,depth+1,next_clips,root_viewport)
             add_command!(p,2,node,(0,0,0,op.opacity,Int(op.blend===:multiply),0,0,0,0,0,0))
-            continue
+        else
+            check(op isa Union{V.FillPath,V.StrokePath,V.ClearRegion,V.ImageRegion}, "unsupported Frame operation")
+            _encode_draw!(p,node,op,viewport,frame,assets,size,halo,outer_clips,root_viewport)
         end
-        check(op isa Union{V.FillPath,V.StrokePath,V.ClearRegion,V.ImageRegion}, "unsupported Frame operation")
-        encode_draw!(p,node,op,viewport,frame,assets,size,halo)
+        return nothing
     end
 end
 
@@ -342,13 +413,17 @@ Encode one previously admitted non-group operation with concrete operation
 type dispatch. Mutate the current pack's scratch and return `nothing`.
 Geometry, source and packet-limit errors propagate before publication.
 """
-function encode_draw!(p,node,op::T,viewport,frame,assets,size,halo) where T
+encode_draw!(p,node,op::T,viewport,frame,assets,size,halo) where T =
+    _encode_draw!(p,node,op,viewport,frame,assets,size,halo,(),viewport)
+
+function _encode_draw!(p,node,op::T,viewport,frame,assets,size,halo,outer_clips,root_viewport) where T
     image = op isa V.ImageRegion
     image && !RasterAssets.drawable(op) && return nothing
     source = image ? V.resource(frame,op.image) : nothing
     paged = source isa V.RasterReference
     state = op.state
-    check(state.profile === :portable2d && length(state.clips) <= 4, "unsupported profile or too many clips")
+    total_clips = length(outer_clips) + length(state.clips)
+    check(state.profile === :portable2d && total_clips <= 4, "unsupported profile or too many clips")
     transform = viewport * state.transform
     a,b,c,d,_,_ = transform.coefficients
     tolerance = 1/(256*max(hypot(a,b)+hypot(c,d),1.0))
@@ -358,14 +433,11 @@ function encode_draw!(p,node,op::T,viewport,frame,assets,size,halo) where T
     elseif op isa V.StrokePath
         append_path!(p,op.path,paint,transform,tolerance,:nonzero,state.stroke_style)
     else
-        rectangle = image ? op.destination : op.rectangle
-        geometry = G.lower_fill(rectangle_path(rectangle...),GEOMETRY_PAINT;
-            transform,tolerance,max_vertices=MAX_POINTS)
-        append_shape!(p,geometry),geometry.bounds,geometry.canvas_to_paint
+        append_rectangle!(p,image ? op.destination : op.rectangle,transform,tolerance)
     end
     clip_start = length(p.shapes) ÷ SHAPE
-    if !isempty(state.clips)
-        span = pack_clip_span!(p,state.clips,viewport,tolerance)
+    if total_clips > 0
+        span = _pack_all_clips!(p,outer_clips,state.clips,viewport,tolerance)
         clip_start = span.first
         paged && (bounds = intersect_bounds(bounds,span.bounds))
     end
@@ -378,10 +450,10 @@ function encode_draw!(p,node,op::T,viewport,frame,assets,size,halo) where T
     elseif clear
         (0,0,0,0,0)
     else
-        add_paint!(p,paint,mapping,viewport)
+        add_paint!(p,paint,mapping,root_viewport)
     end
     opcode = paged ? 5 : image ? 4 : clear ? 3 : 0
-    add_command!(p,opcode,node,(shape,clip_start,length(state.clips),state.opacity,
+    add_command!(p,opcode,node,(shape,clip_start,total_clips,state.opacity,
         Int(state.blend===:multiply),paint_words...,0))
     return nothing
 end

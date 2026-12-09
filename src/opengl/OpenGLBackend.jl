@@ -1,7 +1,7 @@
 """
 Render Vellum vector frames on a desktop OpenGL device. `DesktopBackend`
-owns an offscreen GLX context. The extended legacy adapter accepts a native
-bridge and PCI selector and can present textures in a host-owned EGL drawable.
+can use a private offscreen GLX context or present to a host-owned EGL drawable.
+The extended legacy adapter accepts a native bridge and PCI selector.
 Importing this module defers graphics driver loading until a native request.
 """
 module OpenGLBackend
@@ -17,6 +17,7 @@ include("box_blur.jl")
 
 """Maximum width and height in physical pixels negotiated with an extended bridge."""
 const MAX_EXTENT = (1920,1080)
+const QUEUE_MAX_EXTENT = (4096,4096)
 
 """Upper bound in bytes for one packed plan and the resident record buffer."""
 const RECORD_BYTES = RasterPages.RECORD_BYTES
@@ -51,20 +52,20 @@ Read optional physical extent and blur radius markers without opening a device.
 Older or unloadable libraries keep the original physical profile and normal
 startup error handling. The query temporarily opens and closes the library.
 """
-function bridge_profile(library::String,transport::Symbol)
+function bridge_profile(library::String,transport::Symbol;lookup=Libdl.dlsym_e)
     extent, radius = RasterPages.COMPACT_EXTENT, BoxBlurPlan.LEGACY_RADIUS
     handle = Libdl.dlopen_e(library)
     handle == C_NULL && return (;extent,radius)
     try
         name = transport === :vulkan ? :vetra_vulkan_target_extent : :vetra_vector_target_extent
-        entry = Libdl.dlsym_e(handle,name)
+        entry = lookup(handle,name)
         if entry != C_NULL
             bits = ccall(entry,UInt32,())
             candidate = (Int(bits>>16),Int(bits&0xffff))
             candidate == MAX_EXTENT && (extent = candidate)
         end
         name = transport === :vulkan ? :vetra_vulkan_box_blur_radius : :vetra_vector_box_blur_radius
-        entry = Libdl.dlsym_e(handle,name)
+        entry = lookup(handle,name)
         entry == C_NULL || (radius = min(Int(ccall(entry,UInt32,())),BoxBlurPlan.MAX_RADIUS))
         return (;extent,radius)
     finally
@@ -78,12 +79,12 @@ end
 Require the Vulkan stream ABI and its expected active-page limit without
 opening a GPU. A missing or incompatible bridge raises `ArgumentError`.
 """
-function check_stream_bridge(path,pool)
+function check_stream_bridge(path,pool;lookup=Libdl.dlsym_e)
     library = Libdl.dlopen_e(path)
     library != C_NULL || throw(ArgumentError("cannot load the Vulkan source stream bridge"))
     try
         layered = pool === :streamed_layers
-        entry = raster_entry(library,:vulkan,layered ? :layer_stream_capacity : :stream_capacity)
+        entry = raster_entry(library,:vulkan,layered ? :layer_stream_capacity : :stream_capacity;lookup)
         ccall(entry,Cuint,()) == (layered ? RasterPages.LAYER_ACTIVE : RasterPages.STREAM_ACTIVE) ||
             throw(ArgumentError("incompatible Vulkan source stream capacity"))
     finally
@@ -150,13 +151,28 @@ const Backend = NativeBackend{:opengl}
 Own the library, native handle and resolved entry points of a live context.
 The adapter creates and releases sessions on the backend's owner thread.
 """
-struct Session
+struct Session{Lookup}
     library::Ptr{Cvoid}
     handle::Ptr{Cvoid}
     entry::NamedTuple{ENTRY_POINTS,NTuple{7,Ptr{Cvoid}}}
+    lookup::Lookup
 end
 
+"""Create a session using the native library symbol table."""
+Session(library,handle,entry) = Session(library,handle,entry,Libdl.dlsym_e)
+
+"""Resolve a required entry point before using its C function pointer."""
+function bridge_entry(library,name,lookup)
+    entry = lookup(library,name)
+    entry != C_NULL || error("native vector bridge is missing $name")
+    return entry
+end
+
+"""Resolve a required entry point through the live session's symbol table."""
+bridge_entry(session::Session,name) = bridge_entry(session.library,name,session.lookup)
+
 include("async_source.jl")
+include("queue_requests.jl")
 
 """
     Token
@@ -266,15 +282,43 @@ box_blur_radius(backend::NativeBackend) = backend.blur_radius
 Check captured glyph counts and group depth. Throw `ArgumentError` for
 deferred glyphs, ordered fallback faces, or overbudget runs or nesting.
 """
+const _VALIDATE_SLOTS = 256
+const _VALIDATE_LOCK = ReentrantLock()
+struct _ValidateEntry
+    key_id::UInt
+    ref::WeakRef
+end
+const _VALIDATE_CACHE = Vector{Union{Nothing,_ValidateEntry}}(nothing, _VALIDATE_SLOTS)
+
 function validate_nodes(nodes, depth::Int=0)
-    for node in nodes
+    if depth == 0 && (nodes isa Vellum.SceneNodes || nodes isa Vellum.SceneTree)
+        obj = nodes isa Vellum.SceneNodes ? nodes.root : nodes
+        obj === nothing && return nothing
+        kid = objectid(obj)
+        slot = Int((kid >>> 4) & UInt(_VALIDATE_SLOTS - 1)) + 1
+        hit = lock(_VALIDATE_LOCK) do
+            entry = _VALIDATE_CACHE[slot]
+            entry !== nothing && entry.key_id == kid && entry.ref.value === obj
+        end
+        hit && return nothing
+        _validate_nodes_impl(nodes, 0)
+        lock(_VALIDATE_LOCK) do
+            _VALIDATE_CACHE[slot] = _ValidateEntry(kid, WeakRef(obj))
+        end
+        return nothing
+    end
+    return _validate_nodes_impl(nodes, depth)
+end
+
+function _validate_nodes_impl(nodes, depth::Int)
+    Vellum.foreach_node(nodes) do node
         operation = node.operation
         if operation isa Vellum.TextRun
             0 < length(operation.glyphs) <= 32 && isempty(operation.fallback_fonts) ||
                 throw(ArgumentError("capture up to 32 glyphs from one face"))
         elseif operation isa Vellum.CompositeGroup
             depth < 2 || throw(ArgumentError("Native group depth exceeds two"))
-            validate_nodes(operation.nodes, depth + 1)
+            _validate_nodes_impl(operation.nodes, depth + 1)
         end
     end
     return nothing
@@ -307,18 +351,19 @@ end
 
 Compute paged source footprints and encode already outlined vector
 and image descriptors. Return drawing words, resulting slots and the geometry cache.
-The physical target can be up to 1920 × 1080. Throws for unsupported
+The physical target is bounded by the selected backend's profile. Throws for unsupported
 geometry or nonfinite and overbudget records. Native admission also
 bounds coordinates and estimated shader work.
-An optional exclusive `workspace` reuses intermediate tables. The returned
-packet owns its words.
+An optional exclusive `workspace` reuses intermediate tables; the returned
+packet's words then belong to the workspace until the next pack on it.
 """
 function pack_vectors(frame::Vellum.Frame,size::NTuple{2,Int},dense,resident,halo;
                       streamed=false,layered=false,shared=nothing,shapes=FrameCurves.EMPTY_SHAPES,
                       workspace=nothing,limits=FrameCurves.BRIDGE_LIMITS)
     resolved = workspace === nothing ? Int[] : workspace.page_slots
     width, height = size
-    1 <= width <= MAX_EXTENT[1] && 1 <= height <= MAX_EXTENT[2] ||
+    extent_limit = limits === FrameCurves.QUEUE_LIMITS ? QUEUE_MAX_EXTENT : MAX_EXTENT
+    1 <= width <= extent_limit[1] && 1 <= height <= extent_limit[2] ||
         throw(ArgumentError("invalid physical target size"))
     viewport = Vellum.Transform2D(width/frame.size[1],0,0,height/frame.size[2])
     capacity = streamed ? (layered ? RasterPages.LAYER_ACTIVE : RasterPages.STREAM_ACTIVE) : RasterPages.page_capacity(size)
@@ -330,11 +375,30 @@ function pack_vectors(frame::Vellum.Frame,size::NTuple{2,Int},dense,resident,hal
     paged = streamed || selection.has_paged_draws
     magic = streamed ? (layered ? RasterPages.LAYER_MAGIC : RasterPages.STREAM_MAGIC) :
         paged ? RasterPages.MAGIC : FrameCurves.MAGIC
-    header = Float64[magic,width,height,frame.revision,
+    header = (magic,width,height,frame.revision,
         length(data.commands)÷FrameCurves.COMMAND,
         length(data.shapes)÷FrameCurves.SHAPE,length(data.contours)÷FrameCurves.CONTOUR,
-        length(data.points)÷2,length(data.stops)÷FrameCurves.STOP,4]
-    words = vcat(header,data.commands,data.shapes,data.contours,data.points,data.stops)
+        length(data.points)÷2,length(data.stops)÷FrameCurves.STOP,4)
+    if workspace === nothing
+        words = vcat(Float64[header...],
+            data.commands,data.shapes,data.contours,data.points,data.stops)
+    else
+        # The workspace owns the output buffer: resize! keeps its capacity, so
+        # a steady-state pack reallocates nothing here. The packet's words are
+        # valid until the next pack on this workspace.
+        words = workspace.words
+        resize!(words,FrameCurves.HEADER+length(data.commands)+length(data.shapes)+
+            length(data.contours)+length(data.points)+length(data.stops))
+        for (i,value) in pairs(header)
+            words[i] = value
+        end
+        pos = FrameCurves.HEADER
+        for table in (data.commands,data.shapes,data.contours,data.points,data.stops)
+            n = length(table)
+            copyto!(words,pos+1,table,1,n)
+            pos += n
+        end
+    end
     paged && append!(words,
         (length(data.rasters)÷RasterAssets.RECORD_WORDS,length(selection.ordered)))
     append!(words,data.rasters)
@@ -353,24 +417,37 @@ Outline captured text and pack vector, dense, tiled and BoxBlur work at a physic
 overlapping source slots. Streamed packets isolate replacement source slots.
 Use the backend's negotiated `blur_radius`; direct callers default to 16.
 Read the optional previous shape cache, and return the new cache with the packet.
-Invalid geometry or exceeded limits throw before pixel-region reads.
+An optional `text_cache` memoizes parsed faces, shaping and glyph outlines
+across packs. Invalid geometry or exceeded limits throw before pixel-region reads.
 Use a `workspace` for one pack at a time. Packing resets it at the start
-of each call. Each output owns its words and shape cache.
+of each call. Each output owns its shape cache; with a workspace the packet's
+words belong to the workspace until the next pack on it.
 """
 function pack_frame(frame::Vellum.Frame,size,resident::RasterPages.Resident=RasterPages.EMPTY;
                     streamed=false,layered=false,shared=nothing,
                     shapes=streamed ? nothing : FrameCurves.EMPTY_SHAPES,blur_radius=BoxBlurPlan.LEGACY_RADIUS,
-                    workspace=nothing,limits=FrameCurves.BRIDGE_LIMITS)
+                    workspace=nothing,limits=FrameCurves.BRIDGE_LIMITS,text_cache=nothing,node_cache=nothing,
+                    skip_ids=nothing)
+    frame = filter_pack_nodes(frame,skip_ids)
     try
         dense = RasterAssets.select_slots(frame,resident.dense;max_side=limits.image_side)
         pack = (derived,extent,halo) -> pack_vectors(derived,extent,dense,resident,halo;streamed,layered,shared,shapes,workspace,limits)
-        outline = GLText.outline_frame(frame,limits)
+        outline = GLText.outline_frame(frame,limits;cache=text_cache,node_cache)
         return limits === FrameCurves.QUEUE_LIMITS ? BoxBlurPlan.pack_queue(pack,outline,size,blur_radius) :
             BoxBlurPlan.pack(pack,outline,size,blur_radius)
     catch
         workspace === nothing || empty!(workspace.page_slots)
         rethrow()
     end
+end
+
+"""Omit the nodes whose ids are in `skip_ids` and keep everything else identical.
+Used by the Vulkan move mirror to leave out geometry the buffer copies already carry;
+an empty or `nothing` skip set returns the frame unchanged."""
+function filter_pack_nodes(frame::Vellum.Frame,skip_ids)
+    (skip_ids === nothing || isempty(skip_ids)) && return frame
+    nodes = Tuple(node for node in frame.nodes if !(node.id in skip_ids))
+    return Vellum.Frame(frame.schema_version,frame.canvas,frame.revision,frame.size,nodes,frame.resources)
 end
 
 """Select the command and memory limits understood by a prepared draw's native provider."""
@@ -386,15 +463,16 @@ Optional exclusive `workspace` has the same ownership and limits as the Frame ov
 """
 function pack_frame(plan::Vellum.PreparedFrame,size,resident::RasterPages.Resident=RasterPages.EMPTY;
                      streamed=false,layered=false,shapes=streamed ? nothing : FrameCurves.EMPTY_SHAPES,
-                     blur_radius=BoxBlurPlan.LEGACY_RADIUS,workspace=nothing)
+                     blur_radius=BoxBlurPlan.LEGACY_RADIUS,workspace=nothing,text_cache=nothing,node_cache=nothing,
+                     skip_ids=nothing)
     try
         limits = packet_limits(plan.backend)
         plan.retention isa Vellum.ImageTiles.RevisionLease ||
-            return pack_frame(plan.frame,size,resident;streamed,layered,shapes,blur_radius,workspace,limits)
+            return pack_frame(plan.frame,size,resident;streamed,layered,shapes,blur_radius,workspace,limits,text_cache,node_cache,skip_ids)
         pins = Vellum.execution_retention(plan)
         try
             shared = Vellum.ImageTiles.shared_tile_sources(pins,RasterPages.SIDE)
-            return pack_frame(plan.frame,size,resident;streamed,layered,shared,shapes,blur_radius,workspace,limits)
+            return pack_frame(plan.frame,size,resident;streamed,layered,shared,shapes,blur_radius,workspace,limits,text_cache,node_cache,skip_ids)
         finally
             close(pins)
         end
@@ -470,7 +548,7 @@ from another thread, uninitialized, or backed by an older bridge.
 """
 function raster_statistics(surface::NativeSurface{NativeBackend{Transport}}) where Transport
     session = require_session(surface)
-    call = raster_entry(session.library,Transport,:raster_stats)
+    call = raster_entry(session,Transport,:raster_stats)
     value = Ref{UInt64}(0)
     status = ccall(call,Cint,(Ptr{Cvoid},Ref{UInt64}),session.handle,value)
     status == 0 || error("native raster statistics failed with status $status")
@@ -483,12 +561,16 @@ end
 Resolve a versioned raster entry from the selected bridge. An older vector
 library raises `ArgumentError` with a rebuild instruction.
 """
-function raster_entry(library, transport, operation)
+function raster_entry(library::Ptr,transport,operation;lookup=Libdl.dlsym_e)
     prefix = transport === :vulkan ? "vetra_vulkan_" : "vetra_vector_"
-    entry = Libdl.dlsym_e(library,Symbol(prefix,operation))
+    entry = lookup(library,Symbol(prefix,operation))
     entry != C_NULL || throw(ArgumentError("rebuild the native $transport bridge for $operation"))
     return entry
 end
+
+"""Resolve a versioned raster entry through the live session's symbol table."""
+raster_entry(session::Session,transport,operation) =
+    raster_entry(session.library,transport,operation;lookup=session.lookup)
 
 """
     open_session(backend, words, staged; window=nothing, current_context=false) -> Session
@@ -504,19 +586,19 @@ first source transfer and render to `initialize_stream!`.
 """
 function open_session(backend::NativeBackend{Transport}, words::Vector{Float64}, staged::Vector{RasterAssets.StagedUpload};
                       window::Union{Nothing,Tuple{Ptr{Cvoid},Ptr{Cvoid}}}=nothing,
-                      current_context::Bool=false) where Transport
+                      current_context::Bool=false,lookup=Libdl.dlsym_e) where Transport
     lib = Libdl.dlopen(backend.library)
     try
         prefix = Transport === :vulkan ? "vetra_vulkan_" : "vetra_vector_"
-        entry = NamedTuple{ENTRY_POINTS}(map(name -> Libdl.dlsym(lib,Symbol(prefix,name)),
+        entry = NamedTuple{ENTRY_POINTS}(map(name -> bridge_entry(lib,Symbol(prefix,name),lookup),
             ENTRY_POINTS))
         handle = if backend.source_pool !== :standard
-            call = raster_entry(lib,Transport,:open_stream)
+            call = raster_entry(lib,Transport,:open_stream;lookup)
             display, drawable = window === nothing ? (C_NULL,C_NULL) : window
             ccall(call,Ptr{Cvoid},(Ptr{Cdouble},Csize_t,UInt32,UInt32,UInt32,Ptr{Cvoid},Ptr{Cvoid}),
                 words,length(words),backend.vendor,backend.product,next_epoch(),display,drawable)
         elseif !isempty(staged)
-            call = raster_entry(lib,Transport,:open_raster)
+            call = raster_entry(lib,Transport,:open_raster;lookup)
             GC.@preserve staged begin
                 uploads = RasterAssets.describe(staged)
                 if Transport === :vulkan
@@ -530,17 +612,17 @@ function open_session(backend::NativeBackend{Transport}, words::Vector{Float64},
             end
         elseif isnothing(window)
             current_context && Transport !== :opengl && throw(ArgumentError("only OpenGL borrows the current EGL context"))
-            open = current_context ? Libdl.dlsym(lib,:vetra_vector_open_window) : entry.open
+            open = current_context ? bridge_entry(lib,:vetra_vector_open_window,lookup) : entry.open
             ccall(open,Ptr{Cvoid},(Ptr{Cdouble},Csize_t,UInt32,UInt32,UInt32),
                 words,length(words),backend.vendor,backend.product,next_epoch())
         else
             Transport === :vulkan || throw(ArgumentError("Wayland binding requires the Vulkan adapter"))
-            bind = Libdl.dlsym(lib,:vetra_vulkan_open_wayland)
+            bind = bridge_entry(lib,:vetra_vulkan_open_wayland,lookup)
             ccall(bind,Ptr{Cvoid},(Ptr{Cdouble},Csize_t,UInt32,UInt32,UInt32,Ptr{Cvoid},Ptr{Cvoid}),
                 words,length(words),backend.vendor,backend.product,next_epoch(),window[1],window[2])
         end
         handle != C_NULL || error("native vector startup rejected the target, device or open-surface limit")
-        return Session(lib,handle,entry)
+        return Session(lib,handle,entry,lookup)
     catch
         Libdl.dlclose(lib)
         rethrow()
@@ -582,7 +664,7 @@ entry continue to use their active-frame page residency.
 """
 function retains_inactive_pages(session::Session,::NativeBackend{Transport},capacity) where Transport
     name = Transport === :vulkan ? :vetra_vulkan_page_cache_slots : :vetra_vector_page_cache_slots
-    entry = Libdl.dlsym_e(session.library,name)
+    entry = session.lookup(session.library,name)
     return entry != C_NULL && ccall(entry,Cuint,()) >= capacity
 end
 
@@ -651,7 +733,7 @@ failure quarantines the surface and throws. No CPU pixel readback occurs.
 function draw_window!(surface::Surface, extent::Tuple{Integer,Integer}; refresh::Bool=false)
     all(0 .<= extent .<= MAX_WINDOW_EXTENT) || throw(ArgumentError("OpenGL window extent outside profile"))
     session = require_session(surface)
-    call = Libdl.dlsym(session.library,:vetra_vector_draw_window)
+    call = bridge_entry(session,:vetra_vector_draw_window)
     status = ccall(call,Cint,(Ptr{Cvoid},Cint,Cint,Cuchar),session.handle,extent[1],extent[2],refresh)
     require_context_status(status)
     status == 0 && return :drawn
@@ -678,7 +760,7 @@ offscreen, closed, uninitialized or wrong-thread use.
 """
 function window_statistics(surface::Surface)
     session = require_session(surface)
-    call = Libdl.dlsym(session.library,:vetra_vector_window_stats)
+    call = bridge_entry(session,:vetra_vector_window_stats)
     output = Vector{UInt64}(undef,length(WINDOW_STATS_KEYS))
     status = ccall(call,Cint,(Ptr{Cvoid},Ptr{UInt64},Csize_t),session.handle,output,length(output))
     status == 0 || throw(ArgumentError("surface does not borrow an OpenGL window context"))
@@ -752,7 +834,7 @@ function enqueue_staged!(backend::NativeBackend{Transport},surface,frame,base,pa
             ccall(session.entry.submit,Cint,(Ptr{Cvoid},Ptr{Cdouble},Csize_t,UInt64,Ref{UInt64}),
                 session.handle,words,length(words),base,token)
         else
-            call = raster_entry(session.library,Transport,latest ? :submit_latest : :submit_raster)
+            call = raster_entry(session,Transport,latest ? :submit_latest : :submit_raster)
             uploads = RasterAssets.describe(staged)
             ccall(call,Cint,(Ptr{Cvoid},Ptr{Cdouble},Csize_t,UInt64,Ref{UInt64},Ptr{RasterAssets.Upload},Csize_t),
                 session.handle,words,length(words),base,token,uploads,length(uploads))
@@ -943,6 +1025,27 @@ end
 
 """Copy the completed OpenGL image through the shared tutorial capture interface."""
 Vellum.CPUBackend.pixels(surface::NativeSurface) = readback_native(surface)
+
+"""
+    Vellum.readback!(surface::NativeSurface, image::Vellum.Image)
+
+Copy the completed surface into `image`, reusing its storage instead of
+allocating a new frame-sized buffer every presentation. The image extent must
+match the surface. Propagate an error for an invalid surface.
+"""
+function Vellum.readback!(surface::NativeSurface,image::Vellum.Image)
+    (Int(image.width),Int(image.height)) == (Int(surface.size[1]),Int(surface.size[2])) ||
+        throw(ArgumentError("readback image extent does not match the surface"))
+    length(image.data) == 4*prod(surface.size) ||
+        throw(ArgumentError("readback image storage does not match the surface"))
+    session = require_session(surface)
+    surface.valid && surface.item === nothing || throw(ArgumentError("surface output is unavailable"))
+    status = ccall(session.entry.pixels,Cint,(Ptr{Cvoid},Ptr{UInt8},Csize_t),
+        session.handle,image.data,length(image.data))
+    require_context_status(status)
+    status == 0 || error("native vector capture failed with status $status")
+    return image
+end
 
 """Read a completed desktop OpenGL or Vulkan surface into independently owned host memory."""
 Vellum.readback(surface::NativeSurface) = readback_native(surface)

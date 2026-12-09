@@ -1,3 +1,9 @@
+"""
+    chord_distance(p, a, b)
+
+Measure the distance to the finite segment from `a` to `b`. A zero-length
+segment is a point.
+"""
 function chord_distance(p,a,b)
     length = distance(a,b)
     length == 0 && return distance(p,a)
@@ -7,6 +13,13 @@ function chord_distance(p,a,b)
     return distance(p,add(a,mul(direction,clamp(projection,0,length))))
 end
 
+"""
+    curve!(out, controls, tolerance, work, depth=0)
+
+Subdivide a quadratic or cubic until every control lies within the chord
+tolerance. Emit accepted endpoints, charging their vertices. The depth and
+work limits bound the recursion.
+"""
 function curve!(out, controls, tolerance, work, depth=0)
     a,b = first(controls),last(controls)
     if all(p -> chord_distance(p,a,b) <= tolerance,controls)
@@ -29,43 +42,21 @@ function curve!(out, controls, tolerance, work, depth=0)
 end
 
 """
-    PathCommand
+    path_commands(path::PathData)
 
-Internal fixed-width command used by portable geometry sources. Opcode values
-1 through 5 mean move, line, quadratic, cubic and close. The final active
-point is the destination. The command source validates opcode and coordinates.
+Borrow the immutable command sequence from the portable path. The
+`path_command` decoders live with `PathCommand` in the portable model.
 """
-struct PathCommand
-    opcode::Int32
-    a::Point
-    b::Point
-    c::Point
-end
+path_commands(path::PathData) = path._commands
+"""
+    path_commands(commands::Vector{PathCommand})
 
-"""Decode a validated PathData command. Inactive coordinates use zero pairs."""
-function path_command(command::Tuple)::PathCommand
-    tag = first(command)
-    zero_point = (0.0, 0.0)
-    tag === :close && return PathCommand(5, zero_point, zero_point, zero_point)
-    a = (command[2], command[3])
-    if tag === :move || tag === :line
-        return PathCommand(tag === :move ? 1 : 2, a, zero_point, zero_point)
-    end
-    b = (command[4], command[5])
-    tag === :quad && return PathCommand(3, a, b, zero_point)
-    return PathCommand(4, a, b, (command[6], command[7]))
-end
-
-"""Use a previously validated fixed-width command directly."""
-path_command(command::PathCommand) = command
-
-"""Expose the command sequence without copying or specializing on its length."""
-path_commands(path::PathData) = path.commands
-"""Use a typed command vector directly for compilation to a bounded target."""
+Borrow the typed command vector for bounded target compilation.
+"""
 path_commands(commands::Vector{PathCommand}) = commands
 
 """
-    finish_contour!(contours, points, first_point, closed) -> Int
+    finish_contour!(contours::Vector{Contour}, points::Vector{Point}, first_point::Int, closed::Bool)::Int
 
 Publish the current nonempty contour as an immutable native value and reuse its
 scratch vector. The native collector always starts its next contour at one.
@@ -80,7 +71,7 @@ function finish_contour!(contours::Vector{Contour}, points::Vector{Point},
 end
 
 """
-    walk_path!(contours, points, source, tolerance, work) -> contours
+    walk_path!(contours, points::Vector{Point}, source, tolerance::Float64, work::Budget)
 
 Traverse a validated command source and append contours by calling
 `finish_contour!`. The caller supplies empty scratch points and a positive
@@ -122,7 +113,7 @@ function walk_path!(contours, points::Vector{Point}, source, tolerance::Float64,
 end
 
 """
-    flatten_path(path, tolerance, work) -> Vector{Contour}
+    flatten_path(path::PathData, tolerance::Float64, work::Budget) -> Vector{Contour}
 
 Flatten the validated native path and return immutable contours in traversal
 order. Subdivision and vertex-budget failures propagate as `ModelError`.

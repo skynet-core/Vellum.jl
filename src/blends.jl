@@ -1,20 +1,8 @@
-# ---------- blends (T007a) ----------
-# Upstream: pixie/blends.nim -- the W3C blend-mode pixel functions and the
-# `blender` dispatcher; and the float (chroma-color) pipeline used by
-# softLight/hue/saturation/color/luminosity (chroma/src/chroma/blends.nim
-# lum/sat/setLum/setSat/clipColor/alphaFix + transformations.nim
-# color/ColorRGBA/rgbx). All 20 modes dispatch: the 16 W3C modes +
-# Overwrite plus the three mask modes (MaskBlend is used by clip/saveLayer
-# and the non-solid fillPath pipeline; SubtractMask/ExcludeMask are plain
-# pixel blends, like upstream).
-#
-# Byte mixes retain pinned integer quantization and wrapping casts, except
-# hard-light/overlay's corrected W3C premultiplied source-over expression.
-# `div 255` truncates and `% 256` preserves other upstream casts. `round` ties
-# away from zero (upstream roundHalfAway / chroma round), never banker's.
-# The float pipeline is Float32 throughout (chroma Color is a float32 point).
+# ---------- blend modes ----------
+# Integer channel math truncates division and wraps byte casts. Rounding
+# ties go away from zero. The nonseparable blend modes use Float32.
 
-"""Fill blend mode, upstream `BlendMode` enum order (stable values 0..19)."""
+"""Fill blend mode with stable values 0 through 19."""
 struct BlendMode
     value::Int
 end
@@ -40,9 +28,8 @@ const OverwriteBlend    = BlendMode(17)
 const SubtractMaskBlend = BlendMode(18)
 const ExcludeMaskBlend  = BlendMode(19)
 
-# ---------- byte helpers (blends.nim) ----------
 
-"""Upstream local `screen` (uint32 arithmetic, `.uint8` cast)."""
+"""Screen blend channel using integer arithmetic."""
 function _screenByte(b::UInt8, s::UInt8)
     return UInt8((Int(b) + Int(s) - (Int(b) * Int(s)) ÷ 255) % 256)
 end
@@ -150,7 +137,7 @@ end
 # ---------- chroma-float pipeline (softLight, hue, saturation, color,
 #            luminosity) ----------
 
-"""chroma `Color` (a float32 point, upstream straight-alpha 0..1 space)."""
+"""Straight-alpha color with Float32 channels."""
 struct _FColor
     r::Float32
     g::Float32
@@ -163,12 +150,7 @@ function _rhaz(x::AbstractFloat)
     return Int(sign(x) * floor(abs(x) + abs(Float32(0.5))))
 end
 
-"""
-chroma `rgba(ColorRGBX)` exactly, including its `.uint8` truncation wrap:
-the fixture grid deliberately contains `255,255,255,254`, whose straight
-conversion is 256 and wraps to 0 upstream. T002's `rgba` covers the valid
-premultiplied domain only and would throw on that row.
-"""
+"""Convert to straight alpha for blending. Out-of-range channel results wrap to UInt8."""
 function _rgbaWrap(c::ColorRGBX)
     a = Int(c.a)
     if a == 0 || a == 0xff
@@ -188,10 +170,7 @@ function _toF(c::ColorRGBA)
         Float32(c.b) / 255f0, Float32(c.a) / 255f0)
 end
 
-"""
-chroma `rgba(Color)` (`round(c * 255).uint8` per channel incl. alpha; casts
-wrap outside 0..1 exactly as the upstream uint8 cast) -> straight ColorRGBA.
-"""
+"""Quantize each Float32 channel to a byte, wrapping values outside the byte range."""
 function _fromF(fc::_FColor)
     return ColorRGBA(
         UInt8(_rhaz(fc.r * 255f0) % 256),
@@ -236,7 +215,7 @@ function _setLum(c::_FColor, l::Float32)
         _FColor(c.r + d, c.g + d, c.b + d, 0f0))
 end
 
-"""chroma `setSat` (zero Color when already desaturated, as upstream)."""
+"""Set the color saturation. A desaturated input yields zero."""
 function _setSat(c::_FColor, s::Float32)
     satC = _sat(c)
     if satC > 0
@@ -323,10 +302,7 @@ function blendColorBurn(backdrop::ColorRGBX, source::ColorRGBX)
     return rgbx(_alphaFixByte(bd, sc, mixed))
 end
 
-"""
-`alphaFix` (byte form, blends.nim): straight-alpha source/mixed/backdrop into
-a straight result, then the caller premultiplies with `rgbx`.
-"""
+"""Combine straight-alpha blend channels before the caller premultiplies the result."""
 function _alphaFixByte(bd::ColorRGBA, sc::ColorRGBA, mx::ColorRGBA)
     sa = Int(sc.a)
     ba = Int(bd.a)
@@ -340,7 +316,6 @@ function _alphaFixByte(bd::ColorRGBA, sc::ColorRGBA, mx::ColorRGBA)
     if a == 0
         return ColorRGBA(0x00, 0x00, 0x00, 0x00)
     end
-    # Upstream `.uint8` truncation wraps for out-of-domain straight channels.
     return ColorRGBA(
         UInt8(r ÷ a ÷ 255 % 256), UInt8(g ÷ a ÷ 255 % 256),
         UInt8(b ÷ a ÷ 255 % 256), UInt8(a % 256))
@@ -369,7 +344,7 @@ function blendMask(backdrop::ColorRGBX, source::ColorRGBX)
         UInt8(Int(backdrop.a) * k ÷ 255))
 end
 
-"""`blendSubtractMask` (upstream `blender`-dispatchable pixel blend)."""
+"""Subtract source coverage from the backdrop mask."""
 function blendSubtractMask(backdrop::ColorRGBX, source::ColorRGBX)
     a = Int(backdrop.a) * (255 - Int(source.a)) ÷ 255
     return ColorRGBX(
@@ -379,7 +354,7 @@ function blendSubtractMask(backdrop::ColorRGBX, source::ColorRGBX)
         UInt8(a))
 end
 
-"""`blendExcludeMask` (upstream `blender`-dispatchable pixel blend)."""
+"""Combine the nonoverlapping coverage of the source and backdrop masks."""
 function blendExcludeMask(backdrop::ColorRGBX, source::ColorRGBX)
     a = max(Int(backdrop.a), Int(source.a)) - min(Int(backdrop.a), Int(source.a))
     return ColorRGBX(
@@ -390,7 +365,7 @@ function blendExcludeMask(backdrop::ColorRGBX, source::ColorRGBX)
 end
 
 """
-`blender(mode)`: returns the pixel function for all 20 pinned modes
+`blender(mode)`: returns the pixel function for all 20 blend modes
 (16 W3C + Overwrite + the three mask modes).
 """
 function blender(mode::BlendMode)

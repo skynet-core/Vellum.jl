@@ -1,0 +1,12 @@
+[package]
+name = "vellum-egui-station"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+egui = { version = "=0.37.0", features = ["default_fonts"] }
+egui_extras = "=0.37.0"
+hdrshot-egui-backend = "=0.2.0"
+sha2 = "=0.10.9"
+png = "=0.18.0"

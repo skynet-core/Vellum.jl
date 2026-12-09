@@ -1,25 +1,21 @@
-# ---------- GIF (T008) ----------
-# Upstream: pixie/fileformats/gif.nim -- gifSignatures (L6), Gif
-# (L9-12), decodeGif (L25-377), decodeGifDimensions (L379-401),
-# newImage(Gif) (L403-404).
-#
-# Pinned behavior notes:
-# - Each frame is presented before its disposal affects the next canvas.
-#   Disposal 2 clears its rectangle; disposal 3 restores the prior canvas.
-# - LZW decoding uses the (offset, len) table scheme upstream; the
-#   special "KAWOY" case (code == table.len) repeats the previous
-#   sequence plus its first index. Invalid codes and palette indexes reject.
-# - minCodeSize outside 2..8, frames larger than the screen, and unknown
-#   block/extension types are errors.
-# - The global background color is only defined when a global color table
-#   exists; with disposal 2 and no global table upstream reads an
-#   uninitialized value (debug builds: zero). We pin the zero value.
-# - Graphics Control Extension: delay in centiseconds -> seconds
-#   (delayTime.float32 / 100); transparency via fields & 1.
+# ---------- GIF ----------
+# Each frame is presented before disposal. Disposal 2 clears to the
+# background color (transparent without a global color table), and
+# disposal 3 restores the previous canvas.
 
+"""
+    GIF_SIGNATURES
+
+Magic strings admitted by the GIF87a and GIF89a decoder.
+"""
 const GIF_SIGNATURES = ("GIF87a", "GIF89a")
 
-"""Composited GIF frames, delays in seconds, disposal operations and optional Netscape loop count."""
+"""
+    Gif
+
+Owned composited frames, per-frame delays and total duration in seconds,
+disposal operations, and the optional encoded loop count.
+"""
 struct Gif
     frames::Vector{Image}
     intervals::Vector{Float32}
@@ -28,24 +24,80 @@ struct Gif
     loop_count::Union{Nothing,Int}
 end
 
-"""Create a GIF from precomposited images with unspecified disposal and looping metadata."""
+"""
+    Gif(frames, intervals, duration)
+
+Wrap precomposited frames and timing in seconds. The frame vector, images
+and intervals are retained. Disposal and looping metadata default to unspecified.
+"""
 Gif(frames, intervals, duration) = Gif(frames, intervals, duration, fill(:unspecified,length(frames)), nothing)
 
+"""
+    _gifFail(reason::String="unable to load")
+
+Reject an invalid GIF stream with its decoding context.
+"""
 function _gifFail(reason::String = "unable to load")
     throw(ArgumentError("Invalid GIF buffer, $(reason)"))
 end
+"""
+    _gifLimit(reason)
+
+Report a GIF budget failure through the image-codec API.
+"""
 _gifLimit(reason) = ImageCodecs.fail(:resource_limit,"GIF $reason")
 
-"""1-based LE16 read."""
+"""
+    gifRead16(data::Vector{UInt8}, i::Int) -> Int
+
+Read one unsigned little-endian GIF field at the one-based byte index `i`.
+"""
 function gifRead16(data::Vector{UInt8}, i::Int)
     return Int(data[i]) | (Int(data[i + 1]) << 8)
 end
 
-# `_upperHex4` (upstream `toHex` on a uint8) lives in io.jl.
+"""
+    gif_composite_indices!(canvas::Image, indices::Vector{UInt8}, palette::Vector{UInt8},
+                           left, top, width, height, interlaced, transparent, cancelled)
+
+Draw one admitted rectangle into the logical screen. Palette entries are
+opaque RGBA bytes and `transparent` is a palette index, or `-1`. Interlaced
+rows arrive in pass order. The indices list contains exactly `width * height`
+entries and the rectangle lies entirely within the canvas.
+"""
+function gif_composite_indices!(canvas::Image,indices::Vector{UInt8},palette::Vector{UInt8},
+                                left,top,width,height,interlaced,transparent,cancelled)
+    passes = interlaced ? (0:8:height-1,4:8:height-1,2:4:height-1,1:2:height-1) : (0:height-1,)
+    palette_size = length(palette) ÷ 4
+    src = 1
+    pixels = canvas.data
+    for pass in passes, row in pass
+        ImageCodecs.check_cancel(cancelled)
+        dst = 4*((top+row)*canvas.width+left)+1
+        @inbounds for _ in 1:width
+            color = Int(indices[src])
+            color < palette_size || _gifFail("palette index outside table")
+            if color != transparent
+                offset = 4color+1
+                pixels[dst] = palette[offset]
+                pixels[dst+1] = palette[offset+1]
+                pixels[dst+2] = palette[offset+2]
+                pixels[dst+3] = 0xff
+            end
+            src += 1
+            dst += 4
+        end
+    end
+    return canvas
+end
 
 """
-Upstream `decodeGif`: full GIF87/89 decode (global/local color tables,
-LZW, interlacing, disposal, transparency, GCE/comment/APP extensions).
+    decodeGIF(data::Vector{UInt8}; max_pixels, max_frames, max_decoded_bytes,
+              max_encoded_bytes, cancelled) -> Gif
+
+Decode GIF87a or GIF89a into owned logical-screen frames. Decode LZW,
+interlacing, local palettes, transparency, disposal and frame delays. The
+limits bound pixel count, retained frame count, decoded and encoded bytes.
 """
 function decodeGIF(data::Vector{UInt8}; max_pixels::Int=64*1024*1024,
                    max_frames::Int=256, max_decoded_bytes::Int=512*1024*1024,
@@ -182,7 +234,7 @@ function decodeGIF(data::Vector{UInt8}; max_pixels::Int=64*1024*1024,
             clearCode = 1 << minCodeSize
             endCode = clearCode + 1
 
-            # LSB-first bit reader over lzwData (zippy BitStreamReader).
+            # GIF LZW packs variable-width codes least significant bit first.
             byteIdx = 0
             bitPos = 0
             function readBits(count::Int)
@@ -199,7 +251,7 @@ function decodeGIF(data::Vector{UInt8}; max_pixels::Int=64*1024*1024,
                 return value
             end
 
-            colorIndexes = Int[]
+            colorIndexes = UInt8[]
             codeSize = minCodeSize + 1
             # table: (offset, len) sequences; entries 0..endCode unused at first.
             table = Vector{Tuple{Int,Int}}(undef, endCode + 1)
@@ -254,76 +306,20 @@ function decodeGIF(data::Vector{UInt8}; max_pixels::Int=64*1024*1024,
 
             length(colorIndexes) != imageWidth * imageHeight && _gifFail()
 
-            image = newImage(imageWidth, imageHeight)
-            d = image.data
-
             transparentColorIndex = -1
             if (Int(ceFields) & 1) != 0
                 transparentColorIndex = Int(ceTransparentColorIndex)
             end
 
             colorTable = hasLocalColorTable ? localColorTable : globalColorTable
-            colorTableSize = hasLocalColorTable ? localColorTableSize :
-                (hasGlobalColorTable ? globalColorTableSize : 0)
-
             disposalMethod = (Int(ceFields) & 0x1c) >> 2
             disposalMethod <= 3 || _gifFail("unsupported disposal method")
             isempty(frames) && transparentColorIndex >= 0 && fill!(canvas.data,0)
-            previous = disposalMethod == 3 ? copy(canvas) : nothing
-                for i in 0:(imageWidth * imageHeight - 1)
-                    colorIndex = colorIndexes[i + 1]
-                    if colorIndex >= colorTableSize
-                        _gifFail("palette index outside table")
-                    end
-                    colorIndex == transparentColorIndex && continue
-                    o4 = 4 * colorIndex
-                    o = 4 * i
-                    d[o + 1] = colorTable[o4 + 1]
-                    d[o + 2] = colorTable[o4 + 2]
-                    d[o + 3] = colorTable[o4 + 3]
-                    d[o + 4] = colorTable[o4 + 4]
-                end
-
-                if interlaced
-                    deinterlaced = newImage(imageWidth, imageHeight)
-                    dd = deinterlaced.data
-                    copyRow(dstRow::Int, srcRow::Int) = begin
-                        so = 4 * (srcRow - 1) * imageWidth
-                        do_ = 4 * (dstRow - 1) * imageWidth
-                        for k in 0:(4 * imageWidth - 1)
-                            dd[do_ + k + 1] = d[so + k + 1]
-                        end
-                    end
-                    # Upstream: one running source row `y` across all four
-                    # passes (0-based starts 0/4/2/1 = 1-based 1/5/3/2).
-                    y = 1
-                    for i in (1:8:imageHeight)
-                        copyRow(i, y)
-                        y += 1
-                    end
-                    for i in (5:8:imageHeight)
-                        copyRow(i, y)
-                        y += 1
-                    end
-                    for i in (3:4:imageHeight)
-                        copyRow(i, y)
-                        y += 1
-                    end
-                    for i in (2:2:imageHeight)
-                        copyRow(i, y)
-                        y += 1
-                    end
-                    image = deinterlaced
-                end
-
-            for y in 0:imageHeight-1, x in 0:imageWidth-1
-                src = 4 * (y*imageWidth+x)
-                dst = 4 * ((y+imageTopPos)*screenWidth+x+imageLeftPos)
-                if image.data[src+4] != 0
-                    copyto!(canvas.data,dst+1,image.data,src+1,4)
-                end
-            end
-            push!(frames,copy(canvas))
+            restore = disposalMethod == 3
+            target = restore ? copy(canvas) : canvas
+            gif_composite_indices!(target,colorIndexes,colorTable,imageLeftPos,imageTopPos,
+                                   imageWidth,imageHeight,interlaced,transparentColorIndex,cancelled)
+            push!(frames,restore ? target : copy(canvas))
             push!(disposals,(:unspecified,:keep,:background,:previous)[disposalMethod+1])
             # Disposal affects the next frame, and only this image's rectangle.
             if disposalMethod == 2
@@ -331,8 +327,6 @@ function decodeGIF(data::Vector{UInt8}; max_pixels::Int=64*1024*1024,
                     dst = 4*((y+imageTopPos)*screenWidth+x+imageLeftPos)
                     canvas.data[dst+channel] = transparentColorIndex == bgColorIndex ? UInt8(0) : bgColor[channel]
                 end
-            elseif disposalMethod == 3
-                canvas = previous
             end
 
             push!(intervals, Float32(ceDelayTime) / Float32(100))
@@ -403,7 +397,12 @@ function decodeGIF(data::Vector{UInt8}; max_pixels::Int=64*1024*1024,
     return Gif(frames, intervals, duration, disposals, loop_count)
 end
 
-"""Upstream `decodeGifDimensions`: header only (10 bytes minimum)."""
+"""
+    decodeGIFDimensions(data::Vector{UInt8}) -> Tuple{Int,Int}
+
+Read the logical screen width and height in pixels from the first ten GIF
+bytes. Throw `ArgumentError` if the prefix is too short or its magic is invalid.
+"""
 function decodeGIFDimensions(data::Vector{UInt8})
     length(data) < 10 && _gifFail()
     String(data[1:6]) in GIF_SIGNATURES ||
@@ -411,7 +410,12 @@ function decodeGIFDimensions(data::Vector{UInt8})
     return (gifRead16(data, 7), gifRead16(data, 9))
 end
 
-"""Upstream `newImage(Gif)`: a copy of the first frame."""
+"""
+    newImage(gif::Gif) -> Image
+
+Return an independent copy of the first composited frame. Throw
+`ArgumentError` for a sequence with no frames.
+"""
 function newImage(gif::Gif)
     length(gif.frames) == 0 && _gifFail()
     return copy(gif.frames[1])

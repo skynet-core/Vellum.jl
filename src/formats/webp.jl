@@ -7,17 +7,18 @@ Use `ImageCodecs.eachframe` for all frames, their durations and disposal.
 function decodeWebP(data::Vector{UInt8}; limits=ImageCodecs.CodecLimits())
     C = ImageCodecs
     header = C.inspect_image(data; format=:webp, limits)
-    return first(C.webp_frames(data,header,limits,Returns(false);first_only=true)).image
+    image = first(C.webp_frames(data,header,limits,Returns(false);first_only=true)).image
+    return C.orient_image(image,header.orientation)
 end
 
 """
     decodeWebPDimensions(data; limits=ImageCodecs.CodecLimits()) -> Tuple{Int,Int}
 
-Inspect the bounded RIFF header and return the canvas width and height in pixels.
+Inspect the bounded RIFF header and return the oriented width and height in pixels.
 """
 function decodeWebPDimensions(data::Vector{UInt8}; limits=ImageCodecs.CodecLimits())
     header = ImageCodecs.inspect_image(data; format=:webp, limits)
-    return (header.width, header.height)
+    return header.orientation <= 4 ? (header.width,header.height) : (header.height,header.width)
 end
 
 """

@@ -1,10 +1,7 @@
 # Case mapping for Font.textCase (T009).
 #
-# Port of the pinned Nim 2.2.6 stdlib one-rune case tables and lookup
-# (nim/lib/pure/includes/unicode_ranges.nim + unicode.nim binarySearch/
-# toUpper/toLower): upstream fonts.nim convertTextCase calls Rune.toUpper/
-# toLower on each rune. Tables generated verbatim; the delta entries are
-# encoded as (target - source + 500), and the lookup subtracts 500.
+# Uses the one-code-point case tables from the Nim 2.2.6 standard library.
+# Deltas encode target - source + 500.
 
 function _unicaseBinarySearch(c, tab::AbstractVector{Int32}, stride)
     n = div(length(tab), stride) # entry count
@@ -54,12 +51,8 @@ function _unicaseUpper(c::Integer)
 end
 # Case-mapping tables for font textCase (T009).
 #
-# Generated verbatim from the pinned Nim 2.2.6 stdlib tables in
-# nim/lib/pure/includes/unicode_ranges.nim (toolchain pinned for the
-# oracle build); upstream fonts.nim convertTextCase calls Rune.toUpper/
-# toLower, which binary-search these tables. Entries: ranges hold
-# (start, end, delta), singlets (rune, delta); the lookup subtracts the
-# 500 encoding offset, as upstream.
+# Generated from Nim 2.2.6's unicode_ranges.nim. Range entries hold
+# (start, end, delta). Single-code-point entries hold (code point, delta).
 const _UNICASE_TOLOWERRANGES = Int32[
     65, 90, 532, 192, 214, 532, 216, 222, 532, 393, 394, 705,
     433, 434, 717, 904, 906, 537, 910, 911, 563, 913, 929, 532,

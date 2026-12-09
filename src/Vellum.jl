@@ -24,7 +24,6 @@ include("geometry.jl")
 # paths.jl and rasterizer.jl are included at the end of the module: they
 # reference the core color/image types defined below.
 
-# ---------- colors (chroma/src/chroma/colortypes.nim) ----------
 
 struct ColorRGB
     r::UInt8
@@ -85,18 +84,12 @@ end
 
 rgbx(c::ColorRGB) = ColorRGBX(c.r, c.g, c.b, 0xff)
 
-"""
-pixie `toPremultipliedAlpha`: same formula as `rgbx(ColorRGBA)`; the
-`a == 255` no-op branch is explicit upstream and yields the same result here.
-"""
+"""Convert a straight-alpha color to premultiplied alpha using `rgbx`."""
 toPremultipliedAlpha(c::ColorRGBA) = rgbx(c)
 
 """
-chroma `rgba(c: ColorRGBX)` (a.k.a. pixie `autoStraightAlpha`): premultiplied
-to straight. For `a` in 1..254: `multiplier = round(255/a * 255)` (float32,
-ties away from zero per `roundHalfAway`),
-`channel = (c * multiplier + 127) div 255`; for `a == 0` or `a == 255` the
-channels are unchanged.
+Convert premultiplied channels to straight alpha using a Float32 reciprocal
+quantized to an integer multiplier. Alpha 0 and 255 leave the channels unchanged.
 """
 function rgba(c::ColorRGBX)
     a = Int(c.a)
@@ -112,24 +105,20 @@ function rgba(c::ColorRGBX)
 end
 
 """
-pixie `toStraightAlpha` (straightAlphaTable): `channel = min(round(c *
-255/a), 255)`. Upstream's `let multiplier = if a > 0: (255 / a.float32)
-else: 0` infers float64, so the product is computed in float64 (verified
-bit-exact against straight_alpha.tsv on all 32896 valid rows). The `a == 0`
-table row is all zeros. Diverges from `rgba` on many valid-domain inputs,
-e.g. a=4, c=2 -> 128 vs 127.
+Convert to straight alpha with `min(roundHalfAway(c * (255.0 / a)), 255)`
+for each channel. Zero alpha returns transparent black.
 """
 function toStraightAlpha(c::ColorRGBX)
     a = Int(c.a)
     if a == 0
         return ColorRGBA(0x00, 0x00, 0x00, 0x00)
     end
-    mult = 255.0 / a                       # Float64, as upstream infers
+    mult = 255.0 / a
     chan(v::UInt8) = UInt8(min(roundHalfAway(Float64(v) * mult), 255))
     return ColorRGBA(chan(c.r), chan(c.g), chan(c.b), c.a)
 end
 
-# ---------- image storage (pixie/common.nim, images.nim) ----------
+# ---------- image storage ----------
 
 """
 Checked `4 * width * height`: the range guard fires before the multiplication
@@ -185,7 +174,7 @@ end
 
 newImage(width::Int, height::Int) = Image(width, height)
 
-"""Copy the image data into a new image (upstream `copy`)."""
+"""Copy the image data into a new image."""
 Base.copy(image::Image) = Image(image.width, image.height, copy(image.data))
 
 # ---------- array-style access (M003) ----------
@@ -265,7 +254,7 @@ end
 width(image::Image) = image.width
 height(image::Image) = image.height
 
-"""True if 1-based (x, y) is inside the image (upstream `inside`, 0-based)."""
+"""True if 1-based (x, y) is inside the image."""
 function inside(image::Image, x::Int, y::Int)
     1 <= x <= image.width && 1 <= y <= image.height
 end
@@ -298,7 +287,7 @@ setColor(image::Image, x::Int, y::Int, color::ColorRGBA) =
 setColor(image::Image, x::Int, y::Int, color::ColorRGB) =
     set_pixel(image, x, y, rgbx(color))
 
-"""Fill the whole image with a solid color (upstream `fill`/`fillUnsafe`)."""
+"""Fill the whole image with a solid color."""
 function fill(image::Image, color::ColorRGBX)
     d = image.data
     d[1:4:length(d)] .= color.r
@@ -325,11 +314,11 @@ function _straight_rgba_bytes(image::Image)
     return bytes
 end
 
-# ---------- compositing (pixie/common.nim, blends.nim) ----------
+# ---------- compositing ----------
 
 """
-`pixie/common.nim mix(a, b, t)`: `x = round(t * 255)`,
-`c = (a_c * (255 - x) + b_c * x + 127) div 255` per channel and alpha.
+Interpolate premultiplied channels using a byte weight `x = roundHalfAway(t * 255)`.
+Each channel is `(a_c * (255 - x) + b_c * x + 127) div 255`.
 """
 function mix(a::ColorRGBX, b::ColorRGBX, t::Float32)
     x = roundHalfAway(t * Float32(255))
@@ -341,10 +330,8 @@ function mix(a::ColorRGBX, b::ColorRGBX, t::Float32)
 end
 
 """
-`pixie/common.nim `*`(ColorRGBX, float32)`: opacity 0 -> (0,0,0,0); else
-`x = round(opacity * 255)`, `c = (c * x + 127) div 255` per channel and
-alpha. Upstream computes in uint32 and truncates to uint8, so out-of-range
-areas wrap instead of raising (the `& 0xff` preserves that).
+Scale all premultiplied channels by `roundHalfAway(opacity * 255) / 255`.
+Results outside the byte range wrap.
 """
 function *(color::ColorRGBX, opacity::Float32)
     if opacity == Float32(0)
@@ -356,10 +343,7 @@ function *(color::ColorRGBX, opacity::Float32)
     return ColorRGBX(f(color.r), f(color.g), f(color.b), f(color.a))
 end
 
-"""
-`pixie/common.nim `*`(ColorRGBX, uint8)`: 0 -> (0,0,0,0); 255 -> unchanged;
-else `c = (c * coverage + 127) div 255` per channel and alpha.
-"""
+"""Scale all premultiplied channels by `coverage / 255`, rounding to the nearest byte."""
 function *(color::ColorRGBX, coverage::UInt8)
     if coverage == 0x00
         return ColorRGBX(0x00, 0x00, 0x00, 0x00)
@@ -372,17 +356,12 @@ function *(color::ColorRGBX, coverage::UInt8)
     return ColorRGBX(f(color.r), f(color.g), f(color.b), f(color.a))
 end
 
-"""`pixie/blends.nim blendAlpha`: `sa + (ba * (255 - sa)) div 255`."""
+"""Compute source-over alpha as `sa + (ba * (255 - sa)) div 255`."""
 function blendAlpha(backdrop::UInt8, source::UInt8)
     return UInt8(Int(source) + (Int(backdrop) * (255 - Int(source))) ÷ 255)
 end
 
-"""
-`pixie/blends.nim blendNormal` (source-over). Returns `source` if
-`backdrop.a == 0 || source.a == 255`, returns `backdrop` if `source.a == 0`;
-else with `k = 255 - sa`: `c = sc + (bc * k) div 255`,
-`a = blendAlpha(ba, sa)`. Expects valid premultiplied input (r, g, b <= a).
-"""
+"""Blend premultiplied `source` over `backdrop` using source-over compositing."""
 function blendNormal(backdrop::ColorRGBX, source::ColorRGBX)
     if backdrop.a == 0x00 || source.a == 0xff
         return source
@@ -392,8 +371,7 @@ function blendNormal(backdrop::ColorRGBX, source::ColorRGBX)
     end
     k = 255 - Int(source.a)
     sR, sG, sB = Int(source.r), Int(source.g), Int(source.b)
-    # Upstream adds in `uint8`: sums past 255 wrap (visible on the
-    # invalid-premul fixture cells, e.g. 255+255 -> 0). Mirror that.
+    # RGB sums wrap on invalid premultiplied input.
     f(bv::UInt8, sv::Int) = UInt8((sv + (Int(bv) * k) ÷ 255) % 256)
     return ColorRGBX(f(backdrop.r, sR), f(backdrop.g, sG), f(backdrop.b, sB),
         blendAlpha(backdrop.a, source.a))
@@ -556,17 +534,18 @@ export Wire
 include("portable_geometry.jl")
 include("text/portable.jl")
 include("text/hinting.jl")
-using .GridFitting: TextHinting, hinted_frame
+using .GridFitting: TextHinting, hinted_frame, rasterize_lcd
 include("formats/frame_documents.jl")
 include("image_storage.jl")
 include("opencv.jl")
-export with_opencv, opencv_invert!, opencv_gray, opencv_version
+export with_opencv, opencv_invert!, opencv_gray, opencv_version, opencv_provider
 include("tiles/ImageTiles.jl")
 export ImageTiles
 include("retained/brushes.jl")
 export Brushes
 Base.include(Wire, joinpath(@__DIR__, "wire", "RasterAssets.jl"))
 include("cpu_backend.jl")
+include("x11_locale.jl")
 export CPUBackend
 include("opengl/OpenGLBackend.jl")
 export OpenGLBackend
@@ -600,7 +579,7 @@ export Canvas, CanvasEdit, Frame, ResourcePayload, RasterPayload, ResourceRef, R
     PlanDiagnostic, PreparedFrame, PreparedNode, capabilities, prepare,
     make_surface, execute!, render, readback, submit!, cancel!, completed, present!
 
-export drawing, rectangle!, rasterize, savepng, savehtml, TextHinting, hinted_frame
+export drawing, rectangle!, line!, circle_path, line_path, rounded_rect_path, rasterize, rasterize_lcd, savepng, savehtml, TextHinting, hinted_frame
 export InteractiveDrawing, feedback_action, wasm_module
 export DataDrawing, drawing_layer, draw_label!
 
@@ -626,5 +605,45 @@ precompile(clip, (Context, Path))
 precompile(getColor, (Image, Int, Int))
 precompile(encodeImage, (Image, FileFormat))
 
+# Precompile the retained Canvas / CPUBackend / Wire / browser-scene pipeline
+# without triggering native provider dlopen handles or filesystem writes.
+if ccall(:jl_generating_output, Cint, ()) == 1
+    let
+        doc_frame = drawing(size=(16, 16)) do edit
+            rectangle!(edit, 1, 1, 6, 6; fill=Solid(0.2, 0.4, 0.8))
+            grad = LinearGradient((0, 0), (12, 12),
+                (GradientStop(0.0, Color(1, 0, 0, 1)), GradientStop(1.0, Color(0, 0, 1, 0.5))))
+            rectangle!(edit, 2, 2, 10, 10; fill=grad)
+            with_state(edit; fill=Solid(0.9, 0.9, 0.9, 0.8),
+                       stroke=Solid(0.1, 0.1, 0.1), stroke_style=StrokeStyle(; width=1.5)) do s
+                lower!(s, rounded_rect_path(2, 2, 10, 8, 2); mode=:fill)
+                clip(s, circle_path(8, 8, 6))
+                rectangle!(s, 2, 2, 12, 12; fill=Solid(1, 0.5, 0))
+            end
+            img_ref = resource!(edit, newImage(2, 2))
+            draw_image!(edit, img_ref, (1.0, 1.0, 4.0, 4.0))
+            line!(edit, 1, 1, 14, 14; stroke=Solid(0, 1, 0), width=1.5)
+        end
+        blur_frame = drawing(size=(16, 16)) do edit
+            with_group(edit; opacity=0.8, effect=BoxBlur(1.0)) do g
+                rectangle!(g, 2, 2, 10, 10; fill=Solid(1, 0.5, 0))
+            end
+        end
+        img = rasterize(doc_frame)
+        img2 = rasterize(blur_frame)
+        encoded = Wire.encode_snapshot(doc_frame)
+        _browser_scene(doc_frame)
+        precompile(Wire.decode_snapshot, (Vector{UInt8},))
+        precompile(Tuple{typeof(Core.kwcall), NamedTuple{(:target,), Tuple{Symbol}}, typeof(rasterize), Frame})
+        precompile(Tuple{typeof(Core.kwcall), NamedTuple{(:target,), Tuple{Symbol}}, typeof(savepng), String, Frame})
+        precompile(savepng, (String, Frame))
+        precompile(savepng, (String, Image))
+        precompile(savehtml, (String, Frame))
+        precompile(Tuple{typeof(Core.kwcall), NamedTuple{(:target,), Tuple{Symbol}}, typeof(savehtml), String, Frame})
+        precompile(wasm_module, (InteractiveDrawing,))
+        precompile(_browser_wasm, (Vector{Any},))
+        (isempty(img.data) || isempty(img2.data) || isempty(encoded)) && error("unexpected empty precompile output")
+    end
+end
 
 end # module Vellum

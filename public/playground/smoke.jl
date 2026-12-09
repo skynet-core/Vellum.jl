@@ -4,7 +4,7 @@ include(joinpath(pkgdir(Vellum),"docs","lessons.jl"))
 
 """Check the deployed editor, all stock previews, and actual isolated Julia jobs over HTTP."""
 function check_deployment(url)
-    names = tutorial_names(pkgdir(Vellum))
+    names = browser_tutorial_names(pkgdir(Vellum))
     @test !isempty(names)
     @test String(HTTP.get(url*"/health").body) == "ok"
     @test occursin("Vellum Playground",String(HTTP.get(url).body))

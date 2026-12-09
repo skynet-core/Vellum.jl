@@ -1,0 +1,16 @@
+name = "VellumCanvasViews"
+uuid = "bb0086ce-feb3-4a2d-adf6-713e87bf7337"
+version = "0.1.0"
+
+[deps]
+Vellum = "273bb84c-244c-4f17-9eb9-5a651004d3c7"
+
+[compat]
+Vellum = "0.1"
+julia = "1.10"
+
+[extras]
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["Test"]

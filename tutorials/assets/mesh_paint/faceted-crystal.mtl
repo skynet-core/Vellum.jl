@@ -1,0 +1,12 @@
+# The four named diffuse colors shared by the crystal's facets.
+newmtl Table
+Kd 0.93 0.90 1.00
+
+newmtl Glint
+Kd 0.79 0.72 0.93
+
+newmtl Crown
+Kd 0.54 0.45 0.72
+
+newmtl Pavilion
+Kd 0.33 0.26 0.52

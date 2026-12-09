@@ -1,7 +1,9 @@
+using TOML
+
 """Batched device workloads that call the same Julia functions as the Vulkan renderer."""
 module VulkanMethodWorkloads
 
-using Vellum
+using Vellum, SHA
 import Vellum.VulkanBackend.QueueKernel as Kernel
 using Vellum.VulkanBackend.QueueKernel: PointI, PointD, Pixel, at_offset, floor_point, pack_color, unpack_color,
     intword, inside_shape, packet_tables, stop_color, paint_color, image_color, texel_color, composite_pixel, draw_pixel
@@ -72,7 +74,8 @@ function measure(ext,b,plan,frame,data,name,expr)
         samples = Float64[]
         want = reinterpret(UInt8,vec(expected))
         tolerance = name in (:pack_color,:stop_color,:paint_color,:texel_color,:image_color,:composite_pixel,:draw_pixel) ? 1 : 0
-        for i in 1:56
+        warmups = 5
+        for i in 1:(warmups+51)
             wait(submit!(b,surface,plan))
             stats = Vellum.VulkanBackend.statistics(surface)
             isnothing(stats.gpu_ns) && error("Vulkan queue has no timestamp support")
@@ -80,12 +83,14 @@ function measure(ext,b,plan,frame,data,name,expr)
             actual = readback(surface).data
             mismatch = findfirst(j -> abs(Int(want[j])-Int(actual[j]))>tolerance,eachindex(want))
             isnothing(mismatch) || error("Vulkan $name differs at byte $mismatch: GPU $(actual[mismatch]), Julia $(want[mismatch])")
-            i>5 && push!(samples,stats.gpu_ns)
+            i>warmups && push!(samples,stats.gpu_ns)
         end
         method = only(methods(getproperty(Kernel,name)))
+        stats = Vellum.VulkanBackend.statistics(surface)
         return (;name=String(name),method=string(method.sig),source=relpath(string(method.file),pkgdir(Vellum)),
-            line=Int(method.line),inputs=length(expected),samples=length(samples),median_device_ns=sort!(samples)[26],
-            p95_device_ns=samples[49],renderer=native.renderer)
+            line=Int(method.line),inputs=length(expected),warmups,samples=length(samples),median_device_ns=sort!(samples)[26],
+            p95_device_ns=samples[49],stats.renderer,stats.driver_version,stats.timestamp_period_ns,
+            reference_rgba8_sha256=bytes2hex(sha256(Vector(want))))
     finally
         close(surface)
     end
@@ -109,9 +114,17 @@ function profile_vulkan_methods(dir)
         close(plan)
     end
     revision = profile_revision()
-    open(joinpath(dir,"vulkan-methods.tsv"),"w") do io
+    table = joinpath(dir,"vulkan-methods.tsv")
+    open(table,"w") do io
         println(io,join(keys(first(rows)),'\t'),"\trevision\tjulia")
         foreach(r -> println(io,join(values(r),'\t'),'\t',revision,'\t',VERSION),rows)
+    end
+    root = pkgdir(Vellum)
+    files = union([row.source for row in rows],["tools/profile/vulkan_methods.jl"])
+    sources = Dict(path=>bytes2hex(sha256(read(joinpath(root,path)))) for path in files)
+    open(joinpath(dir,"vulkan-methods.metadata.toml"),"w") do io
+        TOML.print(io,Dict("revision"=>revision,"source_sha256"=>sources,
+            "sample_table_sha256"=>bytes2hex(sha256(read(table))),"timing_units"=>"ns");sorted=true)
     end
     open(joinpath(dir,"vulkan-methods.html"),"w") do io
         report_header(io,"Vulkan device method timings")

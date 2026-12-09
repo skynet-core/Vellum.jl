@@ -1,0 +1,10 @@
+# Implementation language
+
+These rules apply throughout Vellum.jl, including optional packages, demos, examples, development tools and tests.
+
+1. Write first-party application, UI and rendering logic in **Julia**. Compile the Julia implementation to **WebAssembly** for browser execution. The same Julia source must be usable as the reference for the compiled behavior.
+2. **Do not write JavaScript or translate Julia into JavaScript.** This includes inline scripts, generated source, test drivers, browser bindings and application code executed by an interpreter inside a Wasm module. Use existing platform or toolchain bindings for browser services. Feed input, size, time and platform results into the module. Keep widget properties, focus, hit testing, layout and interaction transitions in Wasm.
+3. Compiling Julia through LLVM IR or bitcode to Wasm or a GPU program is supported. Retain the Julia source and a reproducible build for shipped modules. A handwritten C kernel compiled to Wasm does not meet the Julia source requirement.
+4. **Do not author raw OpenGL or GLSL shader strings for Vulkan.** Record Vulkan commands for operations supported by the command API. When a pipeline needs programmable work, express it with the Vellum API or a Julia kernel and lower it to a GPU program accepted by Vulkan, such as SPIR-V. This applies to the entry point, resource declarations and helper functions as well as the main algorithm. Changing the file extension or splitting a shader into string fragments still violates this rule.
+
+Existing browser and Vulkan implementations that predate these rules are migration work. Preserve their behavior while replacing them. Do not extend a legacy JavaScript generator, hide a second implementation in a host adapter, or use an opaque precompiled binary as a substitute for a reproducible Julia build. Verify the normal export or renderer path and compare observable results with Julia before marking a path migrated. [Migration work](TODO.md#implementation-language-and-compiler-boundaries)

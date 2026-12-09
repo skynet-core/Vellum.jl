@@ -1,9 +1,11 @@
 """
+    SceneVulkan(; device=:auto, faces=256)
     SceneVulkan(library, vendor, product; faces=256)
 
-Select the Linux Vulkan graphics backend and its exact PCI vendor and
-product IDs. Pass an absolute path to the rebuilt Vellum Vulkan bridge.
-The constructor validates the path, selector, and triangle limit (1–512).
+Select the owned Vulkan queue for an indexed scene, with a triangle limit
+of 1–16,384. Selecting more than 512 triangles also enables up to 128 mesh
+instances. Device selectors follow `VulkanBackend.QueueBackend`. The positional
+constructor accepts an absolute legacy bridge path and PCI IDs, with up to 512 triangles.
 The native loader and device open only when allocating a surface.
 All driver calls belong to the backend's creating thread.
 """
@@ -13,13 +15,20 @@ struct SceneVulkan <: Backend
     product::UInt32
     faces::Int
     owner::Int
+    device::Union{Symbol,Tuple{UInt32,UInt32}}
+    function SceneVulkan(;device=:auto,faces::Integer=256)
+        selected = VulkanBackend.QueueBackend(;device).device
+        1 <= faces <= MAX_FRAME_FACES || limit("invalid Vulkan triangle budget")
+        return new("",0,0,Int(faces),Threads.threadid(),selected)
+    end
     function SceneVulkan(library::AbstractString, vendor::Integer, product::Integer; faces::Integer=256)
         Sys.islinux() || throw(ArgumentError("the Vulkan scene adapter requires Linux"))
         isabspath(library) && isfile(library) || throw(ArgumentError("provide an absolute Vulkan bridge path"))
         0 < vendor <= typemax(UInt16) && 0 < product <= typemax(UInt16) ||
             throw(ArgumentError("invalid PCI device selector"))
         1 <= faces <= 512 || limit("invalid Vulkan triangle budget")
-        return new(realpath(library),UInt32(vendor),UInt32(product),Int(faces),Threads.threadid())
+        selected = (UInt32(vendor),UInt32(product))
+        return new(realpath(library),selected...,Int(faces),Threads.threadid(),selected)
     end
 end
 
@@ -100,19 +109,6 @@ mutable struct VulkanTicket <: Submission
     gpu_ns::UInt64
 end
 
-"""Raise ArgumentError if the caller is outside the backend's driver-owning thread."""
-function require_owner(backend::SceneVulkan)
-    Threads.threadid() == backend.owner || throw(ArgumentError("use the Vulkan scene on its owner thread"))
-    return nothing
-end
-
-"""Resolve a required bridge entry point or raise ArgumentError before allocating native resources."""
-function scene_call(library::Ptr{Cvoid}, name::Symbol)
-    address = Libdl.dlsym_e(library,Symbol("vetra_vulkan_scene_",name))
-    address != C_NULL || throw(ArgumentError("rebuild the Vulkan bridge with scene $name support"))
-    return address
-end
-
 """
     make_surface(backend::SceneVulkan, (width, height); overlay=nothing)
 
@@ -122,8 +118,8 @@ once and composed on the GPU for every completed scene.
 Wrong-thread use, missing bridge symbols, or invalid dimensions throw.
 Device and driver failures raise an error after releasing partial resources.
 """
-Vellum.make_surface(backend::SceneVulkan,size;overlay::Union{Nothing,SceneOverlay}=nothing) =
-    open_surface(backend,size,overlay,nothing)
+Vellum.make_surface(backend::SceneVulkan,size;overlay::Union{Nothing,SceneOverlay}=nothing,effect::Union{Nothing,SceneEffect}=nothing) =
+    scene_call(:make_scene_surface, backend, size; overlay,effect)
 
 """
     window_surface(backend::SceneVulkan, size, window::WaylandWindow; overlay=nothing)
@@ -134,87 +130,9 @@ physical extent. The host owns window events and keeps the native handles
 alive until the target closes. Size, ownership, device, and exclusive
 window borrowing errors propagate.
 """
-function window_surface(backend::SceneVulkan,size,window::VulkanBackend.WaylandWindow;
-                        overlay::Union{Nothing,SceneOverlay}=nothing)
-    return open_surface(backend,size,overlay,window)
-end
-
-"""Open a plain or configured target. Validate its extent and ABI before the native call."""
-function open_surface(backend::SceneVulkan,size,overlay,window)
-    require_owner(backend)
-    length(size) == 2 && all(n -> n isa Integer && 1 <= n <= MAX_EDGE,size) ||
-        limit("scene target dimensions exceed limits")
-    width,height = Int.(size)
-    overlay === nothing || overlay.size == (width,height) || invalid("scene overlay does not match target dimensions")
-    library = Libdl.dlopen(backend.library)
-    try
-        calls = NamedTuple{NATIVE_OPERATIONS}(map(name -> scene_call(library,name),NATIVE_OPERATIONS))
-        window_calls = window === nothing ? nothing :
-            (present=scene_call(library,:present),window_stats=scene_call(library,:window_stats))
-        if overlay === nothing && window === nothing
-            handle = ccall(calls.open,Ptr{Cvoid},(UInt32,UInt32,UInt32,UInt32),
-                           width,height,backend.vendor,backend.product)
-        else
-            display,surface = window === nothing ? (C_NULL,C_NULL) : (window.display,window.surface)
-            coverage,annotations,count,background = overlay === nothing ? (C_NULL,C_NULL,0,0) :
-                (overlay.coverage.bytes,overlay.annotations.bytes,width*height,overlay.background)
-            open = scene_call(library,:open_configured)
-            handle = ccall(open,Ptr{Cvoid},
-                (UInt32,UInt32,UInt32,UInt32,Ptr{Cvoid},Ptr{Cvoid},Ptr{UInt8},Ptr{UInt8},Csize_t,UInt32),
-                width,height,backend.vendor,backend.product,display,surface,coverage,annotations,count,background)
-        end
-        handle != C_NULL || error("the requested Vulkan scene surface could not be opened")
-        retained_mask = overlay === nothing ? nothing : overlay.coverage
-        return VulkanTarget(backend,(width,height),library,calls,handle,window_calls,retained_mask,
-                            Tuple{UInt32,Mesh,Color8}[],0,0,0,true)
-    catch
-        Libdl.dlclose(library)
-        rethrow()
-    end
-end
-
-"""Reject closed or failed surfaces and foreign-thread calls before entering the driver."""
-function require_target(target::VulkanTarget)
-    require_owner(target.backend)
-    target.handle != C_NULL && target.healthy || stale("Vulkan scene surface is unavailable")
-    return nothing
-end
-
-"""Pass through success flags. A driver failure retires the target; rejected work raises ModelError."""
-function scene_status(target::VulkanTarget, status::Cint, operation)
-    status == 0 && return nothing
-    if status == 3
-        target.healthy = false
-        error("Vulkan scene $operation failed")
-    end
-    status == 4 && throw(ArgumentError("use the Vulkan scene on its native owner thread"))
-    stale("Vulkan scene $operation is unavailable")
-end
-
-"""Pack resident vertices and zero-based indices. Draw larger IDs first to settle exact depth ties."""
-function pack_mesh(objects)
-    vertices = VulkanVertex[]
-    indices = UInt32[]
-    for (id,mesh,color) in sort!(copy(objects);by=first,rev=true)
-        offset = length(vertices)
-        for point in mesh.positions
-            push!(vertices,VulkanVertex(map(Float32,point),color,id))
-        end
-        for triangle in mesh.triangles, index in triangle
-            push!(indices,UInt32(offset+index-1))
-        end
-    end
-    return vertices,indices
-end
-
-"""Pack a camera in shader order. Reject clip planes that coincide at shader precision."""
-function native_camera(camera::Camera, size)
-    w,h = size
-    values = map(Float32,(camera.eye...,0,camera.right...,0,camera.up...,0,camera.forward...,0,
-        camera.half_height*w/h,camera.half_height,camera.near,camera.far))
-    values[19] < values[20] || invalid("Vulkan clip planes coincide at Float32 precision")
-    return values
-end
+window_surface(backend::SceneVulkan,size,window::VulkanBackend.WaylandWindow;
+                        overlay::Union{Nothing,SceneOverlay}=nothing,effect::Union{Nothing,SceneEffect}=nothing) =
+    scene_call(:window_surface, backend, size, window; overlay,effect)
 
 """
     submit!(backend::SceneVulkan, target, scene::Scene) -> VulkanTicket
@@ -224,43 +142,8 @@ bytes when the resolved mesh, object IDs and colors match. Call `wait`
 to publish and `cancel!` to discard. A foreign backend, stale resource,
 occupied target or exceeded limit raises an error before publication.
 """
-function Vellum.submit!(backend::SceneVulkan,target::VulkanTarget,scene::Scene)
-    started = time_ns()
-    target.backend === backend || invalid("foreign Vulkan scene backend")
-    require_target(target)
-    target.pending == 0 || stale("Vulkan scene already has a pending draw")
-    target.sequence < typemax(UInt64) || limit("scene generation exhausted")
-    camera, objects = resolve_scene(scene,backend.faces)
-    lens = native_camera(camera,target.size)
-    changed = objects != target.mesh
-    vertices,indices = changed ? pack_mesh(objects) : (VulkanVertex[],UInt32[])
-    prepared = time_ns()
-    status = ccall(target.calls.submit,Cint,
-        (Ptr{Cvoid},Ref{NTuple{20,Float32}},Ref{Color8},Ptr{VulkanVertex},Csize_t,Ptr{UInt32},Csize_t),
-        target.handle,lens,scene.background,vertices,length(vertices),indices,length(indices))
-    scene_status(target,status,"submission")
-    changed && (target.mesh = objects)
-    target.sequence += 1
-    target.pending = target.sequence
-    return VulkanTicket(target,target.pending,scene.assets.revision,lens[19],lens[20],:pending,
-                        prepared-started,time_ns()-prepared,0,0)
-end
-
-"""Ordered keys for the fixed native statistics record."""
-const VULKAN_STATS = (:renders,:mesh_upload_bytes,:color_read_bytes,:pick_read_bytes,
-                      :allocated_bytes,:gpu_ns,:queue_submit_ns,:wait_ns)
-
-"""Statistics keys for the configured target's extra immutable layer transfer."""
-const VULKAN_OVERLAY_STATS = (VULKAN_STATS...,:overlay_upload_bytes)
-
-"""Decode one fixed-length native counter record. An unavailable target or failed call raises."""
-function scene_statistics(target::VulkanTarget,call::Ptr{Cvoid},::Val{Keys}) where Keys
-    count = length(Keys)
-    values = Ref{NTuple{count,UInt64}}()
-    status = ccall(call,Cint,(Ptr{Cvoid},Ptr{Cvoid},Csize_t),target.handle,values,count)
-    scene_status(target,status,"statistics")
-    return NamedTuple{Keys}(values[])
-end
+Vellum.submit!(backend::SceneVulkan,target::VulkanTarget,scene::Scene) =
+    scene_call(:submit_scene!, backend, target, scene)
 
 """
     vulkan_statistics(target) -> NamedTuple
@@ -270,11 +153,8 @@ allocation, GPU interval, queue-submit time and fence wait. Times are
 nanoseconds. Use on the creating thread before closing the surface.
 An overlay target also returns its cumulative `overlay_upload_bytes`.
 """
-function vulkan_statistics(target::VulkanTarget)
-    require_target(target)
-    keys = target.coverage === nothing ? Val(VULKAN_STATS) : Val(VULKAN_OVERLAY_STATS)
-    return scene_statistics(target,target.calls.stats,keys)
-end
+vulkan_statistics(target::VulkanTarget) =
+    scene_call(:vulkan_statistics, target)
 
 """
     VulkanBackend.present!(target::VulkanTarget, extent) -> Symbol
@@ -286,20 +166,8 @@ window with letterboxing. Returns `:accepted`, `:busy`, `:unchanged`,
 An accepted frame entered the queue. Invalid extent, ownership, closed
 target or driver failures raise. This call does not read pixels back.
 """
-function VulkanBackend.present!(target::VulkanTarget,extent::Tuple{Integer,Integer})
-    require_target(target)
-    calls = target.window_calls
-    calls === nothing && throw(ArgumentError("scene surface is not bound to a Wayland window"))
-    all(0 .<= extent .<= VulkanBackend.MAX_WINDOW_EXTENT) ||
-        throw(ArgumentError("Wayland framebuffer extent outside profile"))
-    status = ccall(calls.present,Cint,(Ptr{Cvoid},UInt32,UInt32),target.handle,extent[1],extent[2])
-    status == 1 && return :busy
-    status == 5 && return :unchanged
-    status == 6 && return :resize
-    status == 7 && return :suspended
-    scene_status(target,status,"presentation")
-    return :accepted
-end
+VulkanBackend.present!(target::VulkanTarget,extent::Tuple{Integer,Integer}) =
+    scene_call(:present_scene!, target, extent)
 
 """
     VulkanBackend.window_statistics(target::VulkanTarget) -> NamedTuple
@@ -309,58 +177,20 @@ bytes and queue-present duration in nanoseconds. This reads
 counters without waiting on the GPU. Offscreen, closed and wrong-thread
 targets raise an error.
 """
-function VulkanBackend.window_statistics(target::VulkanTarget)
-    require_target(target)
-    calls = target.window_calls
-    calls === nothing && throw(ArgumentError("scene surface is not bound to a Wayland window"))
-    return scene_statistics(target,calls.window_stats,Val(VulkanBackend.WINDOW_KEYS))
-end
-
-"""Settle a Vulkan fence without losing its ticket on timeout. Publish only when requested."""
-function finish(ticket::VulkanTicket, publish::Bool)
-    target = ticket.surface
-    require_target(target)
-    ticket.state === :pending && target.pending == ticket.generation || stale("Vulkan scene ticket is unavailable")
-    started = time_ns()
-    status = ccall(target.calls.finish,Cint,(Ptr{Cvoid},UInt32),target.handle,publish)
-    ticket.complete_ns = time_ns()-started
-    status == 1 && error("Vulkan scene fence timed out")
-    scene_status(target,status,"completion")
-    target.pending = 0
-    if publish
-        target.published = ticket.generation
-        ticket.state = :completed
-        ticket.gpu_ns = vulkan_statistics(target).gpu_ns
-    else
-        ticket.state = :cancelled
-    end
-    return ticket
-end
+VulkanBackend.window_statistics(target::VulkanTarget) =
+    scene_call(:scene_window_statistics, target)
 
 """Wait for and publish the scene. Timeout leaves the pending ticket available for a retry."""
-function Base.wait(ticket::VulkanTicket)
-    require_owner(ticket.surface.backend)
-    return ticket.state === :completed ? ticket : finish(ticket,true)
-end
+Base.wait(ticket::VulkanTicket) =
+    scene_call(:wait_scene, ticket)
 
 """Whether this ticket completed successfully, even if another ticket later replaced its pixels."""
-Vellum.completed(ticket::VulkanTicket) = ticket.state === :completed
+Vellum.completed(ticket::VulkanTicket) =
+    scene_call(:scene_completed, ticket)
 
 """Drain a pending render and leave the previously published image intact."""
-function Vellum.cancel!(ticket::VulkanTicket)
-    require_owner(ticket.surface.backend)
-    ticket.state === :pending && finish(ticket,false)
-    return nothing
-end
-
-"""Require this ticket's published slot and an idle queue before reading its native planes."""
-function readable(ticket::VulkanTicket)
-    target = ticket.surface
-    require_target(target)
-    ticket.state === :completed && ticket.generation == target.published && target.pending == 0 ||
-        stale("Vulkan scene pixels require the current completed ticket and an idle target")
-    return target
-end
+Vellum.cancel!(ticket::VulkanTicket) =
+    scene_call(:cancel_scene!, ticket)
 
 """
     pick(ticket::VulkanTicket, x, y)
@@ -371,45 +201,17 @@ return `nothing`. Annotations do not intercept picking. The depth is in
 camera-space units. Reading requires the current completed ticket and an
 idle target on its owner thread. Driver errors propagate.
 """
-function pick(ticket::VulkanTicket,x::Integer,y::Integer)
-    target = readable(ticket)
-    width,height = target.size
-    0 <= x < width && 0 <= y < height || return nothing
-    coverage = target.coverage
-    coverage === nothing || coverage[Int(y)*width+Int(x)+1] != 0 || return nothing
-    id, depth = Ref{UInt32}(), Ref{Float32}()
-    status = ccall(target.calls.pick,Cint,(Ptr{Cvoid},UInt32,UInt32,Ref{UInt32},Ref{Float32}),
-                   target.handle,x,y,id,depth)
-    scene_status(target,status,"pick")
-    iszero(id[]) && return nothing
-    near,far = Float64(ticket.near),Float64(ticket.far)
-    return (id=id[],depth=far*near/(near+Float64(depth[])*(far-near)))
-end
+pick(ticket::VulkanTicket,x::Integer,y::Integer) =
+    scene_call(:pick, ticket, x, y)
 
 """Copy the completed (optionally composited) native RGBA plane to ImageData. Stale or busy targets raise."""
-function detached_image(ticket::VulkanTicket)
-    target = readable(ticket)
-    pixels = Vector{UInt8}(undef,4*prod(target.size))
-    status = ccall(target.calls.read,Cint,(Ptr{Cvoid},Ptr{UInt8},Csize_t),target.handle,pixels,length(pixels))
-    scene_status(target,status,"color readback")
-    return ImageData(Image(target.size...,pixels))
-end
+detached_image(ticket::VulkanTicket) =
+    scene_call(:detached_image, ticket)
 
 """Measured preparation, host queue submission, fence wait and GPU execution in nanoseconds."""
-timings(ticket::VulkanTicket) = (;ticket.prepare_ns,ticket.submit_ns,ticket.complete_ns,ticket.gpu_ns)
+timings(ticket::VulkanTicket) =
+    scene_call(:timings, ticket)
 
 """Retire the queue and release both slots on their owner thread. A timed-out close can be retried."""
-function Base.close(target::VulkanTarget)
-    require_owner(target.backend)
-    target.handle == C_NULL && return nothing
-    status = ccall(target.calls.close,Cint,(Ptr{Cvoid},),target.handle)
-    status == 1 && error("Vulkan scene close timed out")
-    scene_status(target,status,"close")
-    target.handle = C_NULL
-    target.pending = target.published = 0
-    target.coverage = target.window_calls = nothing
-    empty!(target.mesh)
-    Libdl.dlclose(target.library)
-    target.library = C_NULL
-    return nothing
-end
+Base.close(target::VulkanTarget) =
+    scene_call(:close_scene!, target)

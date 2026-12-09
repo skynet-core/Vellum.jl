@@ -10,8 +10,12 @@ const MAX_EDGE = 384
 const MAX_VERTICES = 128
 """Largest triangle count admitted by one mesh."""
 const MAX_FACES = 192
-"""Largest object count admitted by one scene."""
-const MAX_INSTANCES = 24
+"""Largest number of indexed triangles admitted by the CPU and owned Vulkan backends."""
+const MAX_FRAME_FACES = 16_384
+"""Largest object count in an expanded scene preview."""
+const MAX_INSTANCES = 128
+"""Instance capacity for the selected triangle budget. Smaller viewports retain the original allocation."""
+scene_instance_limit(faces::Int) = faces <= 512 ? 24 : MAX_INSTANCES
 """Largest resource count in a scene’s captured registry."""
 const MAX_RESOURCES = 512
 """Scratch vertex capacity for a triangle clipped against the six frustum planes."""
@@ -135,7 +139,8 @@ end
     Scene(assets, camera, instances; background=Material(17, 24, 39))
 
 Capture a 3D scene from a registry `Frame`, a camera reference, and up to
-24 distinct object instances. The renderer resolves these resource revisions
+128 distinct object instances. Renderers with a triangle budget up to 512
+accept at most 24 instances. The renderer resolves these resource revisions
 from `assets` at submission. Invalid descriptors or excessive resource
 counts raise `ModelError`. Scene geometry is independent of 2D drawing nodes.
 """

@@ -6,6 +6,7 @@ authors = ["Vellum.jl contributors"]
 [deps]
 Base64 = "2a0f44e3-6c83-55bd-87e4-b1978d98bd5f"
 ColorTypes = "3da002f7-5984-5a60-b8a6-cbb66c0b333f"
+FileWatching = "7b1f6079-737a-58dc-b8bc-7a2ca5c1b5ee"
 FreeType2_jll = "d7e528f0-a631-5988-bf34-fe36492bcfd7"
 FriBidi_jll = "559328eb-81f9-559d-9380-de523a88c83c"
 JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
@@ -23,6 +24,7 @@ Shaderc_jll = "6bef4a77-805f-5404-b838-981e48d6e429"
 VulkanCore = "16167f82-ea26-5cba-b1de-ed6fd5e30a11"
 GLFW_jll = "0656b61e-2033-5cc2-a64a-77c0f6c09b89"
 HarfBuzz_jll = "2e76f6c2-a576-52d4-95c1-20adfe4de566"
+LittleCMS_jll = "d3a379c0-f9a3-5b72-a4c0-6bf4d2e8af0f"
 OpenCV_jll = "33b9d88c-85f9-5d73-bd91-4e2b95a9aa0b"
 Skia = "d59498f3-381e-4841-a765-4609d464ae1b"
 Wayland_jll = "a2964d1f-97da-50d4-b82a-358c7fce9d89"
@@ -31,7 +33,9 @@ libwebp_jll = "c5f90fcd-3b7e-5836-afba-fc50a0988cb2"
 
 [extensions]
 VellumVulkanExt = ["VulkanCore", "Shaderc_jll"]
+VellumGLFWExt = "GLFW_jll"
 VellumGLXExt = ["Skia", "Xorg_libX11_jll"]
+VellumOpenCVExt = "OpenCV_jll"
 
 [compat]
 Shaderc_jll = "2022.1"
@@ -44,6 +48,7 @@ GLFW_jll = "3.5.1"
 HarfBuzz_jll = "100.15001"
 JSON = "0.21.4"
 JpegTurbo = "0.1"
+LittleCMS_jll = "2.19.1"
 OpenCV_jll = "4.14.0"
 PNGFiles = "0.4"
 StaticArrays = "1.9.24"
@@ -62,4 +67,4 @@ Profile = "9abbd945-dff8-562f-b5e8-e1ebf5ef1b79"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["Test", "Profile", "LibGit2", "Random", "GLFW_jll", "HarfBuzz_jll", "OpenCV_jll", "Skia", "Wayland_jll", "Xorg_libX11_jll", "libwebp_jll"]
+test = ["Test", "Profile", "LibGit2", "Random", "GLFW_jll", "HarfBuzz_jll", "LittleCMS_jll", "OpenCV_jll", "Skia", "Wayland_jll", "Xorg_libX11_jll", "libwebp_jll"]

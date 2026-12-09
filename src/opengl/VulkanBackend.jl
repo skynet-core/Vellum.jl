@@ -1,15 +1,15 @@
 """
-Render bounded portable vector, dense image, captured-text and blur frames with Vulkan on Linux.
-Completed images can also be presented to an application-owned Wayland window.
+Render bounded portable vector, dense image, captured-text and blur frames with Vulkan.
+The owned queue can present to a borrowed X11, Wayland or Win32 window.
 QueueBackend() renders offscreen on an owned compute queue. DesktopBackend() uses the display’s
 Vulkan-enabled GTK runtime. Loading the module defers driver initialization. For the legacy profiles, pass the Vulkan
 bridge library and explicit PCI IDs when constructing a backend.
 """
 module VulkanBackend
 
-import Libdl
 import ..OpenGLBackend
 import ..OpenGLBackend: Preparation, request_frame!, preparation_status, preparation_statistics
+import ..OpenGLBackend: QueueRequests, QueuePreparation, accept_queue_request!
 import ..OpenGLBackend: page_cache_statistics, target_extent, box_blur_radius
 import ..Vellum
 import ..Vellum: present!
@@ -99,7 +99,7 @@ The caller controls when to try again. No CPU pixel readback occurs.
 function present!(surface::Surface, extent::Tuple{Integer,Integer})
     all(0 .<= extent .<= MAX_WINDOW_EXTENT) || throw(ArgumentError("Wayland framebuffer extent outside profile"))
     session = OpenGLBackend.require_session(surface)
-    call = Libdl.dlsym(session.library, :vetra_vulkan_present)
+    call = OpenGLBackend.bridge_entry(session,:vetra_vulkan_present)
     status = ccall(call, Cint, (Ptr{Cvoid}, UInt32, UInt32), session.handle, extent[1], extent[2])
     status == 0 && return :accepted
     status == 1 && return :busy
@@ -127,7 +127,7 @@ This call performs no GPU work and does not wait.
 """
 function window_statistics(surface::Surface)
     session = OpenGLBackend.require_session(surface)
-    call = Libdl.dlsym(session.library, :vetra_vulkan_window_stats)
+    call = OpenGLBackend.bridge_entry(session,:vetra_vulkan_window_stats)
     values = Vector{UInt64}(undef, length(WINDOW_KEYS))
     status = ccall(call, Cint, (Ptr{Cvoid}, Ptr{UInt64}, Csize_t), session.handle, values, length(values))
     status == 0 || throw(ArgumentError("surface is not bound to a Wayland window"))
@@ -162,7 +162,7 @@ waits on rebuilt bridges. An unsupported record size or invalid session raises.
 """
 function upload_staging_record(surface::Surface,::Val{Words}) where Words
     session = OpenGLBackend.require_session(surface)
-    call = OpenGLBackend.raster_entry(session.library,:vulkan,:upload_staging)
+    call = OpenGLBackend.raster_entry(session,:vulkan,:upload_staging)
     values = Ref{NTuple{Words,UInt64}}()
     status = ccall(call,Cint,(Ptr{Cvoid},Ref{NTuple{Words,UInt64}},Csize_t),session.handle,values,Words)
     status == 0 || error("native Vulkan staging diagnostics failed with status $status")
@@ -194,7 +194,7 @@ This call performs no image readback and does not wait on a submission.
 function statistics(surface::Surface)
     stats = OpenGLBackend.statistics_native(surface)
     session = OpenGLBackend.require_session(surface)
-    read = Libdl.dlsym(session.library, :vetra_vulkan_diagnostics)
+    read = OpenGLBackend.bridge_entry(session,:vetra_vulkan_diagnostics)
     extra = Vector{UInt64}(undef, 4)
     status = ccall(read, Cint, (Ptr{Cvoid}, Ptr{UInt64}, Csize_t), session.handle, extra, length(extra))
     status == 0 || error("native Vulkan diagnostics failed with status $status")
@@ -205,7 +205,25 @@ end
 include("vulkan_desktop.jl")
 include("queue_kernel.jl")
 include("queue_passes.jl")
+include("queue_edge_index.jl")
 include("queue_atlas.jl")
 include("vulkan_queue.jl")
+
+"""
+    default_backend(device; queue=false, linux=Sys.islinux(), freebsd=Sys.isfreebsd(), windows=Sys.iswindows())
+
+Select the owned Vulkan queue, legacy bridge or GTK display provider.
+"""
+function default_backend(device; queue=false, linux=Sys.islinux(), freebsd=Sys.isfreebsd(), windows=Sys.iswindows())
+    if queue || freebsd || windows
+        linux || freebsd || windows || throw(ArgumentError("Vulkan queue rendering is unavailable on this platform"))
+        return QueueBackend(;device)
+    end
+    linux || throw(ArgumentError("vulkan one-shot rendering is unavailable on this platform"))
+    bridge = OpenGLBackend.configured_bridge(:vulkan, device)
+    bridge !== nothing && return bridge
+    has_display = any(key -> !isempty(get(ENV,key,"")),("DISPLAY","WAYLAND_DISPLAY","WAYLAND_SOCKET"))
+    return device === :auto && has_display ? DesktopBackend() : QueueBackend(;device)
+end
 
 end

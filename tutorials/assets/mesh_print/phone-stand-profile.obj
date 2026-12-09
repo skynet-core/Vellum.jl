@@ -1,0 +1,15 @@
+# Phone stand side profile, drawn for this tutorial. Coordinates in millimetres.
+# X is width, Y increases toward the rear of the stand, and Z is height.
+o StandProfile
+v 0 0 0
+v 0 74 0
+v 0 74 5
+v 0 26 5
+v 0 52 66
+v 0 47 68
+v 0 21 9
+v 0 7 12
+v 0 8 20
+v 0 2 21
+v 0 0 12
+f 1 2 3 4 5 6 7 8 9 10 11

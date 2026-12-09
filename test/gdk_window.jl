@@ -5,6 +5,79 @@ const TEST_GTK = Vellum.VulkanBackend.GTK
 """Wayland ABI used by the GTK test host to observe compositor frame callbacks."""
 const TEST_WAYLAND = "libwayland-client.so.0"
 
+"""
+    note_context_finalized(flag, object)
+
+Record finalization of the GDK context watched by the current-binding fixture.
+"""
+function note_context_finalized(flag::Ptr{Cint}, object::Ptr{Cvoid})::Cvoid
+    unsafe_store!(flag,1)
+    return nothing
+end
+
+"""
+    check_current_gl_context_lifetime(display)
+
+Leave only GDK's current-binding reference to a context and clear it during
+both successful and failed renderer work. Check ownership and restoration
+using a GObject weak notification.
+"""
+function check_current_gl_context_lifetime(display)
+    GSK = Vellum.VulkanBackend
+    current() = ccall((:gdk_gl_context_get_current,TEST_GTK),Ptr{Cvoid},())
+    bind(context) = ccall((:gdk_gl_context_make_current,TEST_GTK),Cvoid,(Ptr{Cvoid},),context)
+    clear() = ccall((:gdk_gl_context_clear_current,TEST_GTK),Cvoid,())
+    prior = current()
+    prior != C_NULL && GSK.ref_object(prior)
+    try
+        for reject in (false,true)
+            context = ccall((:gdk_display_create_gl_context,TEST_GTK),Ptr{Cvoid},(Ptr{Cvoid},Ptr{Cvoid}),display,C_NULL)
+            context != C_NULL || error("could not create the test GL context")
+            disposed = Ref{Cint}(0)
+            GC.@preserve disposed begin
+                try
+                    ccall((:gdk_gl_context_realize,TEST_GTK),Cint,(Ptr{Cvoid},Ptr{Cvoid}),context,C_NULL) != 0 ||
+                        error("could not realize the test GL context")
+                    bind(context)
+                    current() == context || error("could not bind the test GL context")
+                    callback = @cfunction(note_context_finalized,Cvoid,(Ptr{Cint},Ptr{Cvoid}))
+                    ccall((:g_object_weak_ref,TEST_GTK),Cvoid,(Ptr{Cvoid},Ptr{Cvoid},Ref{Cint}),context,callback,disposed)
+                finally
+                    GSK.unref_object(context)
+                end
+                work = function ()
+                    clear()
+                    @test current() == C_NULL
+                    @test disposed[] == 0
+                    reject && error("scripted context work failed")
+                    return :finished
+                end
+                try
+                    if reject
+                        @test_throws "scripted context work failed" GSK.with_gdk_context(work)
+                    else
+                        @test GSK.with_gdk_context(work) === :finished
+                    end
+                    @test disposed[] == 0
+                    @test current() == context
+                finally
+                    clear()
+                    disposed[] == 0 && ccall((:g_object_weak_unref,TEST_GTK),Cvoid,
+                        (Ptr{Cvoid},Ptr{Cvoid},Ref{Cint}),context,callback,disposed)
+                end
+                @test disposed[] == 1
+            end
+        end
+    finally
+        if prior == C_NULL
+            clear()
+        else
+            bind(prior)
+            GSK.unref_object(prior)
+        end
+    end
+end
+
 """Supply the host's requested window dimensions to GDK's compute-size signal."""
 function test_toplevel_size(::Ptr{Cvoid},size::Ptr{Cvoid},dimensions::Ptr{Cint})::Cvoid
     ccall((:gdk_toplevel_size_set_min_size,TEST_GTK),Cvoid,(Ptr{Cvoid},Cint,Cint),
@@ -86,32 +159,13 @@ function wait_gdk(f)
     end == :ok
 end
 
-"""Xlib XImage fields through the color masks, used to decode the window visual in a test."""
-struct XImageHeader
-    geometry::NTuple{4,Cint}
-    data::Ptr{Cvoid}
-    format::NTuple{7,Cint}
-    masks::NTuple{3,Culong}
-end
-
 """Read one pixel from the mapped X11 window, independently of the Vellum and GSK renderers."""
 function x11_window_rgb(display,window,x,y)
     xdpy = ccall((:gdk_x11_display_get_xdisplay,TEST_GTK),Ptr{Cvoid},(Ptr{Cvoid},),display)
     xid = ccall((:gdk_x11_surface_get_xid,TEST_GTK),Culong,(Ptr{Cvoid},),window)
     scale = ccall((:gdk_surface_get_scale,TEST_GTK),Cdouble,(Ptr{Cvoid},),window)
-    img = ccall((:XGetImage,"libX11.so.6"),Ptr{XImageHeader},(Ptr{Cvoid},Culong,Cint,Cint,Cuint,Cuint,Culong,Cint),
-                xdpy,xid,floor(Int,x*scale),floor(Int,y*scale),1,1,typemax(Culong),2)
-    img != C_NULL || error("XGetImage failed")
-    try
-        pixel = ccall((:XGetPixel,"libX11.so.6"),Culong,(Ptr{XImageHeader},Cint,Cint),img,0,0)
-        return map(unsafe_load(img).masks) do mask
-            mask != 0 || error("X11 test window requires a true-color visual")
-            shift = trailing_zeros(mask)
-            round(Int,255*((pixel & mask) >> shift)/(mask >> shift))
-        end
-    finally
-        ccall((:XDestroyImage,"libX11.so.6"),Cint,(Ptr{XImageHeader},),img)
-    end
+    pixel = capture_x11(xdpy,xid,floor(Int,x*scale),floor(Int,y*scale),(1,1))[1,1]
+    return Int.((pixel.r,pixel.g,pixel.b))
 end
 
 """Present two tiled revisions at the current window size and check the transfer delta and visible output."""
@@ -134,8 +188,10 @@ function check_window_images(p,registry,display,window,display_type)
             @test after.resident_images == 2
             @test after.uploaded_bytes-before.uploaded_bytes == (i==1 ? 2 : 1)*64*4
             if display_type == "GdkX11Display"
-                @test wait_gdk(() -> x11_window_rgb(display,window,220,60)==color[1:3])
-                @test x11_window_rgb(display,window,50,60)==(255,0,0)
+                @test wait_gdk() do
+                    x11_window_rgb(display,window,50,60) == (255,0,0) &&
+                        x11_window_rgb(display,window,220,60) == color[1:3]
+                end
             end
         finally
             close(pin)
@@ -144,6 +200,21 @@ function check_window_images(p,registry,display,window,display_type)
 end
 
 include("vulkan_window.jl")
+
+"""
+    gdk_precision_failure_frame() -> Frame
+
+Build a valid portable gradient whose endpoint displacement cannot be represented
+within the strict GSK device precision budget at the test extent.
+"""
+function gdk_precision_failure_frame()
+    return drawing(;size=(180,100)) do edit
+        offset = 2.0^20
+        stops = (GradientStop(0,Color(1,0,0)),GradientStop(1,Color(0,0,1)))
+        fill = LinearGradient((-offset+1/32,0),(offset+1/32,0),stops)
+        rectangle!(edit,0,0,180,100;fill)
+    end
+end
 
 """Exercise the public presenters on one caller-owned GDK toplevel, including resize and reattachment."""
 function test_gdk_window()
@@ -161,6 +232,7 @@ function test_gdk_window()
     window != C_NULL || error("could not create test toplevel")
     layout = ccall((:gdk_toplevel_layout_new,TEST_GTK),Ptr{Cvoid},())
     frames = isempty(targets) ? () : retained_panel()
+    precision_failure = isempty(targets) ? nothing : gdk_precision_failure_frame()
     registry = Vellum.ImageTiles.RasterRegistry(namespace=32,source_bytes=65536,max_assets=8,max_revisions=8,max_leases=32)
     dims = Cint[180,100]
     GC.@preserve dims try
@@ -204,6 +276,16 @@ function test_gdk_window()
                         end
                     end
                 end
+                last_frame = p.surface.frame
+                last_draws = p.surface.draws
+                @test present!(p,precision_failure) === :queued
+                @test wait_gdk(() -> p.failure !== nothing)
+                @test p.failure.ex isa CapabilityError
+                @test p.surface.frame === last_frame && p.surface.draws == last_draws
+                @test_throws CapturedException present!(p,precision_failure)
+                @test_throws CapturedException presentation_statistics(p)
+                @test present!(p,frames[3]) === :queued && isnothing(p.failure)
+                @test wait_gdk(() -> p.surface.draws > last_draws && p.surface.frame === frames[3])
                 unsupported = drawing(e -> clear_region!(e,(1,1,2,2));size=(180,100))
                 @test_throws CapabilityError present!(p,unsupported)
                 @test present!(p,frames[3]) === :unchanged
@@ -233,7 +315,10 @@ function test_gdk_window()
             close(p)
             ccall((:gdk_surface_hide,TEST_GTK),Cvoid,(Ptr{Cvoid},),window)
         end
-        :opengl in targets && check_borrowed_gl_context(display,window)
+        if :opengl in targets
+            check_borrowed_gl_context(display,window)
+            check_current_gl_context_lifetime(display)
+        end
     finally
         close(registry)
         ccall((:gdk_toplevel_layout_unref,TEST_GTK),Cvoid,(Ptr{Cvoid},),layout)

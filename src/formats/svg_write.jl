@@ -1,7 +1,6 @@
 # ---------- SVG export ----------
 #
-# No upstream writer: pixie reads SVG (src/formats/svg.jl, pinned) but does
-# not write it; W3C SVG 1.1 is the export reference. The output is a
+# Export follows SVG 1.1. The output is a
 # standalone document (explicit size + viewBox = the logical canvas), all
 # elements in op order, stable sequential identifiers (gnN / cpN / imN).
 #
@@ -37,7 +36,12 @@
 
 const _SVG_HEX = "0123456789abcdef"
 
-"""Straight-RGB hex of a `ColorRGBA` (alpha goes to the opacity attribute)."""
+"""
+    _svgHex(c::ColorRGBA)
+
+Encode straight RGB as lowercase hexadecimal. The opacity attribute carries
+the alpha channel.
+"""
 function _svgHex(c::ColorRGBA)
     r = Int(c.r); g = Int(c.g); b = Int(c.b)
     return "#" * _SVG_HEX[(r >> 4) + 1] * _SVG_HEX[(r & 15) + 1] *
@@ -45,32 +49,41 @@ function _svgHex(c::ColorRGBA)
         _SVG_HEX[(b >> 4) + 1] * _SVG_HEX[(b & 15) + 1]
 end
 
-"""Number as SVG `float`; `-0.0` is normalized to `0.0` (inverse matrices
-produce signed zeros). The SVG 1.1 number grammar (W3C DataTypeNumber)
-explicitly allows exponent form, so `string` output is emitted as-is
-(correcting an over-restriction introduced with E001: the no-exponent
-requirement is a PDF one, ISO 32000-1 §7.3.3 NOTE 1, not an SVG one)."""
+"""
+    _n(v::Float32)
+
+Encode a validated SVG number. Normalize either signed zero to `0.0` and
+allow exponent notation.
+"""
 function _n(v::Float32)
     v == Float32(0) && return "0.0"
     return string(v)
 end
 
-"""The SVG `matrix(a b c d e f)` string for a Vellum `Mat3`
-(x' = a*x + c*y + e, y' = b*x + d*y + f; Vellum `m[i, j]` = column i, row j)."""
+"""
+    _svgMatrix(m::Mat3)
+
+Write the six coefficients of an affine transform in SVG column order.
+The transformed point is `(a*x+c*y+e, b*x+d*y+f)`.
+"""
 function _svgMatrix(m::Mat3)
     return "matrix(" * _n(m[1, 1]) * " " * _n(m[1, 2]) * " " *
         _n(m[2, 1]) * " " * _n(m[2, 2]) * " " *
         _n(m[3, 1]) * " " * _n(m[3, 2]) * ")"
 end
 
+"""
+    _pt(cmds, i)
+
+Encode the coordinate pair beginning at index `i` in a validated path buffer.
+"""
 _pt(cmds, i) = _n(cmds[i]) * " " * _n(cmds[i + 1])
 
 """
-The SVG path `d` for the flat command buffer. Same grammar the rasterizer's
-`commandsToShapes` consumes (M/L/H/V/C/S/Q/T/A/Z plus the relative forms,
-S/T reflection and endpoint arcs included), so a renderer's path build
-matches the raster's; arc x-axis rotation is stored in degrees
-(upstream unit) and emits verbatim.
+    _svgPathD(p::Path)
+
+Encode the path command buffer as SVG `d` data, preserving relative commands
+and endpoint-arc rotation in degrees.
 """
 function _svgPathD(p::Path)
     cmds = p.commands
@@ -131,24 +144,35 @@ function _svgPathD(p::Path)
     return join(out, " ")
 end
 
-"""`clamp(paint.opacity, 0, 1) * a/255` — the raster solid-alpha formula
-before its byte rounding (the renderer rounds again at rasterization)."""
+"""
+    _svgSolidOpacity(paint::Paint)
+
+Return the clamped paint opacity multiplied by the normalized alpha byte.
+"""
 _svgSolidOpacity(paint::Paint) =
     clamp(paint.opacity, Float32(0), Float32(1)) *
     Float32(paint.color.a) / Float32(255)
 
-"""Strict pre-scan helpers (D030 §6): the first problem raises naming the
-op index; no file is written before the scan finishes."""
+"""
+    _svgFiniteMat(m::Mat3, opidx::Int, what::String)
+
+Validate a finite affine transform before serializing its six SVG coefficients.
+An invalid matrix raises `ArgumentError` with the recording operation index.
+"""
 function _svgFiniteMat(m::Mat3, opidx::Int, what::String)
-    for j in 1:2
-        for i in 1:3
-            isfinite(m[i, j]) || throw(ArgumentError(
-                "SVG op $opidx ($what): non-finite transform coordinate"))
-        end
-    end
+    all(isfinite,m.data) || throw(ArgumentError(
+        "SVG op $opidx ($what): non-finite transform coordinate"))
+    m[1,3] == 0 && m[2,3] == 0 && m[3,3] == 1 || throw(ArgumentError(
+        "SVG op $opidx ($what): transform must be affine"))
     return nothing
 end
 
+"""
+    _svgFinitePath(p::Path, opidx::Int, what::String)
+
+Validate finite path coordinates. A non-finite command value raises
+`ArgumentError` with the recording operation index.
+"""
 function _svgFinitePath(p::Path, opidx::Int, what::String)
     for v in p.commands
         isfinite(v) || throw(ArgumentError(
@@ -157,11 +181,14 @@ function _svgFinitePath(p::Path, opidx::Int, what::String)
     return nothing
 end
 
-"""SVG stops: positions must lie in [0, 1] and be non-decreasing (the SVG
-stop `offset` contract; the raster samples with arbitrary finite
-positions, so these are named export-time strict errors, not silent
-clamps)."""
+"""
+    _svgStopsCheck(stops, opidx::Int)
+
+Require a nonempty list of finite, non-decreasing stop offsets in `[0, 1]`.
+Invalid stops raise an indexed `ArgumentError`.
+"""
 function _svgStopsCheck(stops, opidx::Int)
+    isempty(stops) && throw(ArgumentError("SVG op $opidx: gradient requires at least one color stop"))
     prev = -Inf
     for stop in stops
         pos = stop.position
@@ -176,32 +203,85 @@ function _svgStopsCheck(stops, opidx::Int)
     return nothing
 end
 
+"""
+    _svgGradientInverse(T::Mat3, opidx::Int)
+
+Invert the fill transform for a canvas-anchored gradient. Reject singular or
+non-finite results with an indexed `ArgumentError`.
+"""
+function _svgGradientInverse(T::Mat3, opidx::Int)
+    det = determinant(T)
+    det == 0f0 && throw(ArgumentError(
+        "SVG op $opidx (FillOp): gradient fill under a singular transform"))
+    result = inverse(T)
+    isfinite(det) && all(isfinite,result.data) || throw(ArgumentError(
+        "SVG op $opidx (FillOp): non-finite gradient transform"))
+    return result
+end
+
+"""
+    _svgLinearCheck(paint::Paint, T::Mat3, opidx::Int)
+
+Validate the linear axis, affine inverse and SVG stop offsets before export.
+Invalid geometry or stops raise an indexed `ArgumentError`.
+"""
 function _svgLinearCheck(paint::Paint, T::Mat3, opidx::Int)
     h = paint.gradientHandlePositions
-    length(h) == 2 || throw(ArgumentError("Linear gradient requires 2 handles"))
-    d = h[2] - h[1]
-    lengthSq(d) == Float32(0) && throw(ArgumentError(
+    length(h) == 2 || throw(ArgumentError("SVG op $opidx (FillOp): Linear gradient requires 2 handles"))
+    extent = lengthSq(h[2] - h[1])
+    extent == 0f0 && throw(ArgumentError(
         "SVG op $opidx (FillOp): degenerate linear gradient (coincident handles)"))
-    determinant(T) == Float32(0) && throw(ArgumentError(
-        "SVG op $opidx (FillOp): gradient fill under a singular transform"))
+    isfinite(extent) || throw(ArgumentError("SVG op $opidx (FillOp): non-finite linear gradient axis"))
+    _svgGradientInverse(T, opidx)
     _svgStopsCheck(paint.gradientStops, opidx)
     return nothing
 end
 
+"""
+    _svgRadialTransform(handles, inverse_fill::Mat3)
+
+Map the unit gradient circle to the canvas ellipse and then to the fill
+path's local coordinates using the inverse draw transform.
+"""
+function _svgRadialTransform(handles, inverse_fill::Mat3)
+    center,edge,skew = handles
+    axis = center - edge
+    dims = Vec2(length(axis),length(center - skew))
+    theta = fixAngle(angle(normalize(axis)))
+    return inverse_fill * (translate(center) * rotate(theta) * scale(dims))
+end
+
+"""
+    _svgRadialCheck(paint::Paint, T::Mat3, opidx::Int)
+
+Validate the radial ellipse handles, composed SVG transform and stop offsets.
+Invalid geometry or stops raise an indexed `ArgumentError`.
+"""
 function _svgRadialCheck(paint::Paint, T::Mat3, opidx::Int)
     h = paint.gradientHandlePositions
-    length(h) == 3 || throw(ArgumentError("Radial gradient requires 3 handles"))
-    center = h[1]; edge = h[2]; skew = h[3]
-    length(center - edge) == Float32(0) && throw(ArgumentError(
+    length(h) == 3 || throw(ArgumentError("SVG op $opidx (FillOp): Radial gradient requires 3 handles"))
+    center,edge,skew = h
+    axis,side = edge - center, skew - center
+    lengthSq(axis) == 0f0 && throw(ArgumentError(
         "SVG op $opidx (FillOp): degenerate radial gradient (center == edge)"))
-    length(center - skew) == Float32(0) && throw(ArgumentError(
+    lengthSq(side) == 0f0 && throw(ArgumentError(
         "SVG op $opidx (FillOp): degenerate radial gradient (center == skew)"))
-    determinant(T) == Float32(0) && throw(ArgumentError(
-        "SVG op $opidx (FillOp): gradient fill under a singular transform"))
+    area = axis.x*side.y-axis.y*side.x
+    isfinite(area) && area != 0f0 || throw(ArgumentError(
+        "SVG op $opidx (FillOp): radial gradient handles must be independent"))
+    transform = _svgRadialTransform(h,_svgGradientInverse(T,opidx))
+    all(isfinite,transform.data) || throw(ArgumentError(
+        "SVG op $opidx (FillOp): non-finite gradient transform"))
     _svgStopsCheck(paint.gradientStops, opidx)
     return nothing
 end
 
+"""
+    _svgStrokePaintCheck(picture::Picture)
+
+Require solid recorded stroke paint for both SVG modes. Unsupported paint
+kinds raise an indexed `ArgumentError`.
+"""
 function _svgStrokePaintCheck(picture::Picture)
     for (i, op) in enumerate(picture.ops)
         if op isa StrokeOp && op.paint.kind !== SolidPaint
@@ -215,20 +295,27 @@ function _svgStrokePaintCheck(picture::Picture)
     return nothing
 end
 
+"""
+    _svgClipTransformsCheck(picture::Picture)
+
+Validate every recorded clip transform before replay or vector export.
+"""
 function _svgClipTransformsCheck(picture::Picture)
     for (i, op) in enumerate(picture.ops)
         op isa GroupEnd || continue
         for clip in op.clips
-            matrix = clip.transform
-            all(isfinite,matrix.data) || throw(ArgumentError(
-                "SVG op $i (GroupEnd clip): non-finite transform coordinate"))
-            matrix[1,3] == 0 && matrix[2,3] == 0 && matrix[3,3] == 1 ||
-                throw(ArgumentError("SVG op $i (GroupEnd clip): transform must be affine"))
+            _svgFiniteMat(clip.transform, i, "GroupEnd clip")
         end
     end
     return nothing
 end
 
+"""
+    _svgPreScan(picture::Picture)
+
+Validate SVG-compatible operations before opening the output file.
+Unsupported operations or invalid values raise an indexed `ArgumentError`.
+"""
 function _svgPreScan(picture::Picture)
     for (i, op) in enumerate(picture.ops)
         if op isa ClearOp
@@ -239,27 +326,38 @@ function _svgPreScan(picture::Picture)
             _svgFiniteMat(op.tform, i, "FillOp")
             _svgFinitePath(op.path, i, "FillOp")
             paint = op.paint
+            isfinite(paint.opacity) || throw(ArgumentError(
+                "SVG op $i (FillOp): non-finite paint opacity"))
             if paint.kind === AngularGradientPaint
                 throw(ArgumentError(
                     "SVG op $i (FillOp): angular gradients are not SVG-exportable (v1)"))
             end
-            if paint.kind === ImagePaint
+            if paint.kind in (ImagePaint, TiledImagePaint)
+                name = paint.kind === ImagePaint ? "ImagePaint" : "TiledImagePaint"
                 throw(ArgumentError(
-                    "SVG op $i (FillOp): ImagePaint fills are not SVG-exportable (v1)"))
+                    "SVG op $i (FillOp): $name fills are not SVG-exportable (v1)"))
             end
             if paint.blendMode !== NormalBlend
                 throw(ArgumentError(
                     "SVG op $i (FillOp): non-Normal blend mode is not " *
                     "SVG-exportable (v1)"))
             end
-            if paint.kind === LinearGradientPaint
-                _svgLinearCheck(paint, op.tform, i)
-            elseif paint.kind === RadialGradientPaint
-                _svgRadialCheck(paint, op.tform, i)
+            if paint.kind in (LinearGradientPaint, RadialGradientPaint)
+                all(h -> isfinite(h.x) && isfinite(h.y), paint.gradientHandlePositions) ||
+                    throw(ArgumentError("SVG op $i (FillOp): non-finite gradient handle coordinate"))
+                if paint.kind === LinearGradientPaint
+                    _svgLinearCheck(paint, op.tform, i)
+                else
+                    _svgRadialCheck(paint, op.tform, i)
+                end
+            elseif paint.kind !== SolidPaint
+                throw(ArgumentError("SVG op $i (FillOp): unsupported paint kind PaintKind($(paint.kind.value))"))
             end
         elseif op isa StrokeOp
             _svgFiniteMat(op.tform, i, "StrokeOp")
             _svgFinitePath(op.path, i, "StrokeOp")
+            isfinite(op.paint.opacity) || throw(ArgumentError(
+                "SVG op $i (StrokeOp): non-finite paint opacity"))
             isfinite(op.width) || throw(ArgumentError(
                 "SVG op $i (StrokeOp): non-finite stroke width"))
             isfinite(op.miterLimit) || throw(ArgumentError(
@@ -287,6 +385,12 @@ function _svgPreScan(picture::Picture)
     return nothing
 end
 
+"""
+    _svgGradientStops(io, stops, depth::Int)
+
+Write validated gradient stops, including their independent opacity values,
+indented one level inside the gradient element.
+"""
 function _svgGradientStops(io, stops, depth::Int)
     ind = "  " ^ (depth + 1)
     for stop in stops
@@ -300,10 +404,13 @@ function _svgGradientStops(io, stops, depth::Int)
     return nothing
 end
 
-"""Emit the gradient element as a direct child of the current group (or the
-root), in the position its FillOp occupies (the pinned SVG reader requires
-gradients as direct `<g>`/`<svg>` children; the shape is also spec-valid).
-See the file header for the exact `gradientTransform` derivation."""
+"""
+    _svgGradient(io, paint::Paint, T::Mat3, depth::Int, gn::Int)
+
+Write a validated canvas-anchored gradient as a direct child of the current
+group or root. The fill transform `T` determines the local gradient map.
+Use the sequential gradient ID `gn` to reference it from the fill path.
+"""
 function _svgGradient(io, paint::Paint, T::Mat3, depth::Int, gn::Int)
     ind = "  " ^ depth
     if paint.kind === LinearGradientPaint
@@ -318,15 +425,7 @@ function _svgGradient(io, paint::Paint, T::Mat3, depth::Int, gn::Int)
         _svgGradientStops(io, paint.gradientStops, depth)
         println(io, ind * "</linearGradient>")
     else # RadialGradientPaint (checked in the pre-scan)
-        h = paint.gradientHandlePositions
-        center = h[1]; edge = h[2]; skew = h[3]
-        # The raster's ellipse map (same formula as _fillGradientRadialMasked):
-        # unit circle -> translate(center) * rotate(theta) * scale(dX, dY).
-        dX = length(center - edge)
-        dY = length(center - skew)
-        theta = fixAngle(angle(normalize(center - edge)))
-        M = translate(center) * rotate(theta) * scale(Vec2(dX, dY))
-        GT = T == mat3() ? M : inverse(T) * M
+        GT = _svgRadialTransform(paint.gradientHandlePositions,inverse(T))
         attrs = "id=\"gn$gn\" gradientUnits=\"userSpaceOnUse\" " *
             "cx=\"0\" cy=\"0\" r=\"1\" gradientTransform=\"" *
             _svgMatrix(GT) * "\""
@@ -337,6 +436,12 @@ function _svgGradient(io, paint::Paint, T::Mat3, depth::Int, gn::Int)
     return nothing
 end
 
+"""
+    _svgHeader(io, W::Int, H::Int)
+
+Write the UTF-8 declaration and root element with the logical canvas width
+and height and a matching view box.
+"""
 function _svgHeader(io, W::Int, H::Int)
     println(io, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
     println(io,
@@ -346,14 +451,14 @@ function _svgHeader(io, W::Int, H::Int)
 end
 
 """
-Write `picture` to `file` as a standalone SVG (D030 §6.1; T025) and return
-the document text. Strict by default: the first unexportable op (clearRect,
-angular / ImagePaint fills, non-Normal blends, degenerate or out-of-range
-gradient stops, non-finite geometry) raises `ArgumentError` naming the op
-index, and no file is written. `rasterFallback = true` renders the whole
-picture into a single embedded PNG image with a data URI.
-Non-solid recorded strokes reject in both modes before any raster/provider or
-destination work (ADR-006 interim containment); CPU replay is unaffected.
+    writeSvg(file::String, picture::Picture; rasterFallback::Bool=false) -> String
+
+Write a standalone SVG at the picture's logical size and return the document
+text. Strict export raises `ArgumentError` before replacing the destination
+for operations such as erasure, image or angular-gradient fills, non-normal
+blends, projective transforms and non-finite paint or geometry coordinates.
+`rasterFallback=true` replays the picture into one embedded PNG.
+Both modes validate clip transforms and require solid stroke paints.
 """
 function writeSvg(file::String, picture::Picture; rasterFallback::Bool = false)
     _svgStrokePaintCheck(picture)
@@ -513,9 +618,12 @@ function writeSvg(file::String, picture::Picture; rasterFallback::Bool = false)
     return doc
 end
 
-"""Write `doc` to `file` (explicit open/write/close: this build
-mis-parses do-block argument binding, and `write(file, doc)` is not a
-Base call)."""
+"""
+    _svgWriteFile(file::String, doc::String)
+
+Replace the file with the complete serialized document and close the stream
+on success or failure. Filesystem errors propagate.
+"""
 function _svgWriteFile(file::String, doc::String)
     io = open(file, "w")
     try

@@ -88,14 +88,23 @@ end
 """Keep an already packed source when lowering a draw."""
 PageSource(source::PageSource) = source
 
-"""Decode the two positive source dimensions from a validated packed descriptor."""
+"""
+    source_dimensions(source::PageSource)
+
+Decode the positive width and height in source pixels from a validated descriptor.
+"""
 function source_dimensions(source::PageSource)
     bits = source.descriptor
     return (Int(bits & SOURCE_DIMENSION_MASK)+1,
             Int((bits >> SOURCE_DIMENSION_BITS) & SOURCE_DIMENSION_MASK)+1)
 end
 
-"""Reconstruct the public reference only when a changed page needs its authority."""
+"""
+    reference(source::PageSource)
+
+Reconstruct the public raster reference, including its tiled format,
+alpha representation, color space and exact revision.
+"""
 function reference(source::PageSource)
     code = Int(source.descriptor >> (2*SOURCE_DIMENSION_BITS))
     alpha_color,format = divrem(code,length(PAGE_FORMATS))
@@ -133,7 +142,12 @@ Base.getproperty(key::TileKey,name::Symbol) = name === :source ? reference(getfi
 """Construct a page key specific to one exact revision."""
 TileKey(source,x,y) = TileKey(source,x,y,UInt64(0))
 
-"""Match shared pages by validated tile identity and other pages by revision and location."""
+"""
+    isequal(a::TileKey, b::TileKey)
+
+Compare validated shared identities for shared pages. Compare source
+descriptors, revision identities and coordinates for exact-source pages.
+"""
 function Base.isequal(a::TileKey,b::TileKey)
     a.identity == b.identity || return false
     return a.identity != 0 || (a.x == b.x && a.y == b.y && isequal(a.packed,b.packed))
@@ -200,7 +214,12 @@ end
 Selection(capacity=CAPACITY,shared=nothing) =
     Selection(PageLookup[],Dict{TileKey,Int}(),TileKey[],0,false,capacity,shared)
 
-"""Return the packed source extent, including right and bottom partial pages."""
+"""
+    dimensions(key::TileKey)
+
+Return this page's positive pixel extent, clamped to the source image
+at the right and bottom edges.
+"""
 function dimensions(key::TileKey)
     (;packed,x,y) = key
     width,height = source_dimensions(packed)
@@ -239,25 +258,42 @@ function footprint(mapping,crop,linear,grid)
     return (lx÷SIDE,hx÷SIDE,ly÷SIDE,hy÷SIDE)
 end
 
-"""Register one footprint visit and reject excess packing work."""
+"""
+    record_visit!(selection)
+
+Charge one footprint visit against the frame budget. Raise a resource-limit
+error if the packing work exceeds the supported visit count.
+"""
 function record_visit!(selection)
     selection.visits += 1
     selection.visits <= VISITS_LIMIT || V.model_error(:resource_limit,"GPU source selection work limit exceeded")
     return nothing
 end
 
-"""Use exact-revision identity when the provider has no shared tile index."""
+"""
+    page_key(source, x, y, ::Nothing)
+
+Use the exact source revision as authority for the zero-based tile coordinate.
+"""
 page_key(source,x,y,::Nothing) = TileKey(source,x,y)
 
-"""Return the shared page key, or `nothing` for an absent transparent tile."""
+"""
+    page_key(source, x, y, index)
+
+Return the key for a validated shared tile, or `nothing` for an absent
+transparent tile.
+"""
 function page_key(source,x,y,index)
     tile = get(index,(x,y),nothing)
     return isnothing(tile) ? nothing : TileKey(source,x,y,tile.id)
 end
 
 """
-Append one ordered lookup and record the key's first use. A distinct page
-over the configured capacity raises a resource-limit error.
+    append_page!(selection, key)
+
+Append a draw lookup and record the first-use ordinal of its page.
+The distinct page count and packed record size are bounded. The caller
+discards the selection if either limit is exceeded.
 """
 function append_page!(selection,key)
     next = length(selection.distinct)+1
@@ -386,7 +422,13 @@ function append_shared_grid!(selection,source,bounds,index)
     return nothing
 end
 
-"""Append one draw's sorted page lookup from its sample grid and optional validated index."""
+"""
+    append_lookup!(selection, source, mapping, crop, linear, grid, dense_grid, index)
+
+Append one draw's source-page rows in y-major order from the quarter-pixel
+sample grid. Walk a dense grid directly or subdivide its affine footprint.
+An optional validated index omits transparent pages before pixel reads.
+"""
 function append_lookup!(selection,source,mapping,crop,linear,grid,dense_grid,index)
     index !== nothing && isempty(index) && return nothing
     source = PageSource(source)
@@ -547,7 +589,7 @@ function allocate_slots!(selection::Selection,resident::Resident,dense,resolved:
         cached = if !retained
             active
         elseif streamed
-            replace_pages(partitioned_cache(previous),evicted,recent,missing,resolved)
+            replace_pages(partitioned_cache(previous,length(dense)),evicted,recent,missing,resolved)
         else
             cache = copy(previous)
             sizehint!(cache,min(capacity,length(previous)+length(missing)))
@@ -625,7 +667,12 @@ Throw `InterruptException` when the caller withdrew the source request.
 """
 check_cancelled(cancelled) = cancelled() ? throw(InterruptException()) : nothing
 
-"""Revision lease adapter carrying the worker's cooperative cancellation predicate."""
+"""
+    CancellableSource
+
+Revision lease adapter carrying the worker's cooperative cancellation predicate.
+The caller owns the lease and keeps it open while staging a page.
+"""
 struct CancellableSource{L,F} <: Storage.AbstractImageProvider
     lease::L
     cancelled::F
@@ -634,7 +681,12 @@ end
 """Read the authoritative, immutable image metadata from the wrapped lease."""
 Storage.image_metadata(source::CancellableSource) = Storage.image_metadata(source.lease)
 
-"""Borrow exactly this page from the lease, forwarding cooperative cancellation."""
+"""
+    borrow_pixels(source::CancellableSource, region; kwargs...)
+
+Borrow the specified region through the source lease and its cancellation
+predicate. Return the lease's owned read handle.
+"""
 function Storage.borrow_pixels(source::CancellableSource,region;kwargs...)
     return Storage.borrow_pixels(source.lease,region;cancelled=source.cancelled,kwargs...)
 end
@@ -683,7 +735,12 @@ function shared_upload_bytes(authority::Tiles.OwnedTileRevision,key::TileKey,can
     return bytes
 end
 
-"""Compact changed-page coordinates, identity and destination for one grouped source."""
+"""
+    UploadPage
+
+Staging record for a source tile and its destination device slot.
+Coordinates and slot numbers are zero-based.
+"""
 struct UploadPage
     """Zero-based source tile column."""
     x::Int32

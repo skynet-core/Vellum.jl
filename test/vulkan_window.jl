@@ -1,4 +1,17 @@
 using Test, Vellum
+include("fixtures/x11_capture.jl")
+
+"""Create a centered opaque triangle for window presentation probes."""
+function window_scene()
+    S = Scene3D
+    canvas = Canvas(size=(50,25))
+    camera,mesh,material = transaction!(canvas) do edit
+        return (resource!(edit,:camera,S.Camera((0,0,0),(0,0,1),(0,1,0))),
+            resource!(edit,:mesh,S.Mesh(((-1,-1,2),(1,-1,2),(0,1,2)),((1,2,3),))),
+            resource!(edit,:material,S.Material(255,0,0)))
+    end
+    return S.Scene(snapshot(canvas),camera,(S.Instance(9,mesh,material),))
+end
 
 """
     check_queue_window(display,window,display_type,resize)
@@ -43,6 +56,8 @@ function check_queue_window(display,window,display_type,resize)
         end
     end
     resize(180,100)
+    unavailable = vk.QueueBackend(device=(0xfffffffe,0xfffffffe))
+    @test_throws ArgumentError vk.window_surface(first,unavailable,host)
     s = vk.window_surface(first,backend,host)
     try
         @test_throws ArgumentError vk.window_surface(first,backend,host)
@@ -71,7 +86,7 @@ function check_queue_window(display,window,display_type,resize)
         function offer_resize()
             @test present(s,dims) === :busy
             @test vk.window_statistics(s) == stats
-            wait(token)
+            wait(token;timeout=120)
             redraw = () -> offer(s,dims)
             wayland ? check_wayland_commit(redraw,window) : redraw()
         end
@@ -103,8 +118,60 @@ function check_queue_window(display,window,display_type,resize)
     finally
         close(replacement)
     end
+    scene_backend = Scene3D.SceneVulkan()
+    scene = Scene3D.window_surface(scene_backend,(50,25),host)
+    try
+        dims = framebuffer(200,130)
+        @test present(scene,dims) === :busy
+        wait(submit!(scene_backend,scene,window_scene());timeout=120)
+        draw = () -> offer(scene,dims)
+        wayland ? check_wayland_commit(draw,window) : draw()
+        @test vk.window_statistics(scene).accepted == 1
+        @test Scene3D.vulkan_statistics(scene).color_read_bytes == 0
+        if !wayland
+            @test wait_gdk(() -> x11_window_rgb(display,window,100,65) == (255,0,0))
+            @test x11_window_rgb(display,window,10,4) == (0,0,0)
+        end
+    finally
+        close(scene)
+    end
     @test ccall((:gdk_surface_is_destroyed,TEST_GTK),Cint,(Ptr{Cvoid},),window) == 0
     ccall((:gdk_surface_hide,TEST_GTK),Cvoid,(Ptr{Cvoid},),window)
+end
+
+"""
+    check_glfw_x11_resize(window, surface, frame)
+
+Capture the mapped X11 window before and after a host resize. Compare every
+physical pixel with the fitted CPU image, including the new black bars.
+"""
+function check_glfw_x11_resize(window,surface,frame)
+    gl = Vellum.GLHost
+    host = gl.vulkan_window(window)
+    before = gl.framebuffer_size(window)
+    original = rasterize(frame;size=before)
+    @test timedwait(5;pollint=0.02) do
+        gl.poll_events(window)
+        capture_x11(host.display,host.xid,0,0,before).data == original.data
+    end === :ok
+
+    extent = (192,120)
+    resize_window = gl.symbol(window.library,:glfwSetWindowSize)
+    ccall(resize_window,Cvoid,(Ptr{Cvoid},Cint,Cint),window.handle,extent[1],extent[2])
+    @test timedwait(5;pollint=0.02) do
+        gl.poll_events(window)
+        gl.framebuffer_size(window) == extent && present!(surface,extent) === :accepted
+    end === :ok
+    expected = Image(extent...)
+    fill!(expected,rgbx(0,0,0,255))
+    pixels = rasterize(frame;size=(192,96))
+    for row in 1:96, column in 1:192
+        expected[row+12,column] = pixels[row,column]
+    end
+    @test timedwait(5;pollint=0.02) do
+        gl.poll_events(window)
+        capture_x11(host.display,host.xid,0,0,extent).data == expected.data
+    end === :ok
 end
 
 """
@@ -126,9 +193,57 @@ function check_glfw_window(platform)
             end === :ok
             @test present!(s,gl.framebuffer_size(window)) === :unchanged
             @test readback(s).data == rasterize(frame).data
+            if platform === :wayland && Sys.isfreebsd()
+                @test_throws "explicit Wayland buffer scaling requires Linux" present!(s,(160,80);buffer_scale=2)
+            end
+            platform === :x11 && check_glfw_x11_resize(window,s,frame)
             println(platform," GLFW queue present ",Vellum.VulkanBackend.window_statistics(s))
+            vk = Vellum.VulkanBackend
+            dims = gl.framebuffer_size(window)
+            ext = vk.queue_extension()
+            loss = Base.invokelatest(getproperty,ext,:VulkanLoss)
+            stats = vk.window_statistics(s)
+            @test present!(s,(0,0)) === :suspended
+            @test vk.queue_call(:present_window!,s.native,dims,nothing;
+                acquire_image=Returns(Base.invokelatest(getproperty,ext,:VK_ERROR_OUT_OF_DATE_KHR))) === :resize
+            @test vk.window_statistics(s).accepted == stats.accepted
+            @test readback(s).data == rasterize(frame).data
+            @test timedwait(5) do
+                gl.poll_events(window)
+                present!(s,dims) === :accepted
+            end === :ok
+            @test present!(s,(0,0)) === :suspended
+            @test_throws loss vk.queue_call(:present_window!,s.native,dims,nothing;
+                acquire_image=Returns(Base.invokelatest(getproperty,ext,:VK_ERROR_SURFACE_LOST_KHR)))
+            @test_throws ArgumentError present!(s,dims)
+            @test readback(s).data == rasterize(frame).data
         finally
             close(s)
+        end
+        reopened = Vellum.VulkanBackend.window_surface(frame,b,window)
+        try
+            @test timedwait(5) do
+                gl.poll_events(window)
+                present!(reopened,gl.framebuffer_size(window)) === :accepted
+            end === :ok
+        finally
+            close(reopened)
+        end
+        three_d = Scene3D.SceneVulkan()
+        scene = Scene3D.window_surface(three_d,(50,25),window)
+        try
+            token = wait(submit!(three_d,scene,window_scene());timeout=120)
+            @test Scene3D.pick(token,25,12) == (id=UInt32(9),depth=2.0)
+            @test timedwait(5) do
+                gl.poll_events(window)
+                present!(scene,gl.framebuffer_size(window)) === :accepted
+            end === :ok
+            if platform === :wayland && Sys.isfreebsd()
+                @test_throws "explicit Wayland buffer scaling requires Linux" present!(scene,(160,80);buffer_scale=2)
+            end
+            @test Scene3D.vulkan_statistics(scene).color_read_bytes == 0
+        finally
+            close(scene)
         end
     end
     gl.with_frame_window(160,80,"Raw Vulkan frame API";platform,target=:vulkan_queue) do window,present

@@ -3,27 +3,59 @@
 # `typeset` remains the explicitly unshaped compatibility API.
 #
 # NOTE on this build's String semantics: `length(s)` and iteration are
-# codepoint-based (as upstream Nim's `len`), while `s[i]` and `s[a:b]` are
+# codepoint-based, while `s[i]` and `s[a:b]` are
 # byte-based with character-boundary checks. Cluster indices are
 # codepoints; `_charStarts` provides the byte conversion for slicing.
 
 # ---------- enums and types ----------
 
-"""Paragraph overflow policy (D031 §2.3)."""
+"""
+    OverflowPolicy
+
+Select clipping or an ellipsis for overflowing paragraph boxes. The public constructor validates the tags.
+"""
 struct OverflowPolicy
     kind::Int
 end
+"""
+    ClipOverflow
+
+Clip drawn glyphs to constrained paragraph box axes.
+"""
 const ClipOverflow = OverflowPolicy(0)
+"""
+    EllipsisOverflow
+
+Replace trailing complete graphemes with an ellipsis when the box overflows.
+"""
 const EllipsisOverflow = OverflowPolicy(1)
 
-"""Paragraph direction (D031 §5.3)."""
+"""
+    TextDirection
+
+Paragraph base direction used for bidirectional shaping and visual ordering.
+"""
 struct TextDirection
     kind::Int
 end
+"""
+    LeftToRight
+
+Use left-to-right as the paragraph's base direction.
+"""
 const LeftToRight = TextDirection(0)
+"""
+    RightToLeft
+
+Use right-to-left as the paragraph's base direction.
+"""
 const RightToLeft = TextDirection(1)
 
-"""A paragraph: styled runs in a width/height box (0 = unconstrained)."""
+"""
+    Paragraph
+
+Styled source spans with box limits, alignment and shaping options. Width, height and line height use pixels. A zero box axis is unconstrained.
+"""
 struct Paragraph
     spans::Vector{Span}
     width::Float32
@@ -37,21 +69,37 @@ struct Paragraph
     language::Union{String,Nothing}
     features::Tuple
 end
+"""
+    Paragraph(spans, width, height, lineHeight, hAlign, vAlign, overflow, dir)
+
+Construct a paragraph with default script, language and font features. Box dimensions and line height use pixels.
+"""
 Paragraph(spans,width,height,lineHeight,hAlign,vAlign,overflow,dir) =
     Paragraph(spans,width,height,lineHeight,hAlign,vAlign,overflow,dir,nothing,nothing,())
+"""
+    Paragraph(spans, width, height, lineHeight, hAlign, vAlign, overflow, dir, script, language)
+
+Construct a paragraph with the supplied script and language and default font features.
+"""
 Paragraph(spans,width,height,lineHeight,hAlign,vAlign,overflow,dir,script,language) =
     Paragraph(spans,width,height,lineHeight,hAlign,vAlign,overflow,dir,script,language,())
 
-"""A grapheme cluster: codepoint range `[first, last)` (1-based, last
-exclusive) within `span`'s text."""
+"""
+    Cluster
+
+The one-based source span and half-open codepoint interval for one complete grapheme.
+"""
 struct Cluster
     span::Int
     first::Int
     last::Int
 end
 
-"""One laid-out line: cluster range + used font metrics + content width
-(trailing spaces excluded, matching the `typeset` hAlign measurement)."""
+"""
+    ParagraphLine
+
+Source cluster range and font metrics for a laid-out line. Content width is in pixels and excludes trailing spaces.
+"""
 struct ParagraphLine
     clusters::UnitRange{Int}
     ascent::Float32
@@ -59,7 +107,11 @@ struct ParagraphLine
     width::Float32
 end
 
-"""Layout facts (unclipped)."""
+"""
+    ParagraphMetrics
+
+Unclipped text extent and maximum font line metrics in pixels, plus the line count.
+"""
 struct ParagraphMetrics
     width::Float32
     height::Float32
@@ -72,11 +124,11 @@ end
 # formats/shaping.jl, included after this file — the types precede
 # `ParagraphLayout`, which references them).
 
-"""Placed glyphs of one logical cluster (buffer order); x is
-line-relative scratch pixels, y is baseline-relative (harfbuzz's
-y_offset sign: positive = up — the renderer adds it to the scratch
-baseline). `ws` marks whitespace entries (the line-end decoration
-rule, §5.1)."""
+"""
+    _ShapedEntryPos
+
+Placed glyphs in cluster buffer order. Positions use pixels relative to the line and baseline. A positive glyph Y offset points up. The whitespace flag controls line-end decoration.
+"""
 struct _ShapedEntryPos
     glyphs::Vector{Tuple{Int, Float32, Float32, Float32}} # (gid, x, y, adv)
     rectX0::Float32
@@ -84,9 +136,11 @@ struct _ShapedEntryPos
     ws::Bool
 end
 
-"""One shaped line: visual (L2R) order of the line's logical cluster
-indices, placement per slot, span index per slot, and the line's
-baseline (scratch pixels, vAlign already applied)."""
+"""
+    _ShapedLinePos
+
+One line's logical cluster indices in left-to-right visual order. Pair each visual slot with a span and placed glyphs. The baseline is in physical scratch pixels after vertical alignment.
+"""
 struct _ShapedLinePos
     order::Vector{Int}
     pos::Vector{_ShapedEntryPos}
@@ -94,11 +148,11 @@ struct _ShapedLinePos
     baselineY::Float32
 end
 
-"""The result of `layoutParagraph`: clusters, lines, and the underlying
-`Arrangement` (rendered by `fillParagraph`/`strokeParagraph`).
-`shaped` is the logical→visual cluster permutation per line (UAX#9 §5.3;
-identity for the unshaped legacy path); `shapedPos`/`shapedFonts`
-carry the shaped glyph placement and are empty on the legacy path."""
+"""
+    ParagraphLayout
+
+Completed paragraph geometry, source graphemes, line boxes and the drawing arrangement. The `shaped` field stores each line's cluster permutation. Legacy arrangements can leave `shapedPos` and `shapedFonts` empty.
+"""
 struct ParagraphLayout
     paragraph::Paragraph
     clusters::Vector{Cluster}
@@ -114,6 +168,11 @@ end
 
 # ---------- construction ----------
 
+"""
+    _checkTextPresentation(texts)
+
+Check validity and conflicting adjacent presentation selectors across span boundaries. Raise `ArgumentError` for invalid text.
+"""
 function _checkTextPresentation(texts)
     previous = UInt32(0)
     for text in texts
@@ -130,6 +189,11 @@ function _checkTextPresentation(texts)
     nothing
 end
 
+"""
+    newParagraph(text::String, font::Font; width, height, lineHeight, hAlign, vAlign, overflow, dir, script, language, features)
+
+Build and validate a single styled span. Box limits and line height use pixels. Zero width and height leave those axes unconstrained.
+"""
 function newParagraph(text::String, font::Font;
     width::Real = 0, height::Real = 0,
     lineHeight::Real = autoLineHeight,
@@ -144,6 +208,11 @@ function newParagraph(text::String, font::Font;
         vAlign = vAlign, overflow = overflow, dir = dir, script = script, language = language,features)
 end
 
+"""
+    newParagraph(spans::Vector{Span}; width, height, lineHeight, hAlign, vAlign, overflow, dir, script, language, features)
+
+Validate text, styling, box geometry and shaping options. Reject style changes inside a grapheme. Retain the supplied span vector for layout.
+"""
 function newParagraph(spans::Vector{Span};
     width::Real = 0, height::Real = 0,
     lineHeight::Real = autoLineHeight,
@@ -211,6 +280,11 @@ end
 # as Devanagari 0905/0915/0936 and Myanmar 1000..100B were inside both
 # tables; round-trip verified codepoint-exact against the UCD sources).
 # Used by _canBreakCluster.
+"""
+    _CLUSTER_EXTEND
+
+Inclusive BMP ranges for the legacy Extend table, with the joiner included.
+"""
 const _CLUSTER_EXTEND = [
     0x0300, 0x036f, 0x0483, 0x0489, 0x0591, 0x05bd,
     0x05bf, 0x05bf, 0x05c1, 0x05c2, 0x05c4, 0x05c5,
@@ -288,6 +362,11 @@ const _CLUSTER_EXTEND = [
     0xff9e, 0xff9f,
 ]
 
+"""
+    _CLUSTER_MC
+
+Inclusive BMP ranges for the legacy spacing combining mark table.
+"""
 const _CLUSTER_MC = [
     0x0903, 0x0903, 0x093b, 0x093b, 0x093e, 0x0940,
     0x0949, 0x094c, 0x094e, 0x094f, 0x0982, 0x0983,
@@ -329,7 +408,11 @@ const _CLUSTER_MC = [
     0xabec, 0xabec,
 ]
 
-"""Binary search over a flat `[lo, hi, lo, hi, ...]` ascending range list."""
+"""
+    _inRanges(x::UInt32, ranges::Vector{UInt32})
+
+Test membership in a sorted, flat vector of inclusive codepoint intervals.
+"""
 function _inRanges(x::UInt32, ranges::Vector{UInt32})
     lo = 1
     hi = length(ranges) ÷ 2
@@ -348,22 +431,42 @@ function _inRanges(x::UInt32, ranges::Vector{UInt32})
     return false
 end
 
+"""
+    _CLUSTER_EXTEND32
+
+Extend table expanded to the lookup's UInt32 element type.
+"""
 const _CLUSTER_EXTEND32 = UInt32[x for x in _CLUSTER_EXTEND]
+"""
+    _CLUSTER_MC32
+
+Spacing combining mark table expanded to the lookup's UInt32 element type.
+"""
 const _CLUSTER_MC32 = UInt32[x for x in _CLUSTER_MC]
 
-"""BMP Cc (general category Cc): U+0000..U+001F, U+007F..U+009F."""
+"""
+    _isCC(cp::UInt32)
+
+Return whether the codepoint is in the bundled C0 or C1 control range.
+"""
 function _isCC(cp::UInt32)
     return cp <= UInt32(0x1f) || (UInt32(0x7f) <= cp <= UInt32(0x9f))
 end
 
-"""UAX#29 GB9a/GB9b (v1 subset): no break before Extend/Mc (the vendored
-tables cover Me as well — Me is part of Grapheme_Extend)."""
+"""
+    _isExtendOrMc(cp::UInt32)
+
+Check the legacy Grapheme_Extend and spacing combining mark tables.
+"""
 function _isExtendOrMc(cp::UInt32)
     return _inRanges(cp, _CLUSTER_EXTEND32) || _inRanges(cp, _CLUSTER_MC32)
 end
 
-"""Hangul jamo class: 1=L, 2=V, 3=T, 4=precomposed syllable
-(U+AC00..U+D7A3, LV/LVT not distinguished), 0=other."""
+"""
+    _hangulClass(cp::UInt32)
+
+Return the legacy class for a leading, vowel or trailing Jamo as 1, 2 or 3. Use 4 for a precomposed syllable and 0 for all other codepoints.
+"""
 function _hangulClass(cp::UInt32)
     if UInt32(0x1100) <= cp <= UInt32(0x115f)
         return 1
@@ -380,8 +483,11 @@ function _hangulClass(cp::UInt32)
     return 0
 end
 
-"""UAX#29 GB8 narrow approximation: no break
-for L×{L,V,T}, V×T, and precomposed syllable × {V,T}."""
+"""
+    _hangulNoBreak(a::UInt32, b::UInt32)
+
+Check adjacent Hangul classes in the legacy pairwise boundary approximation.
+"""
 function _hangulNoBreak(a::UInt32, b::UInt32)
     ca = _hangulClass(a)
     cb = _hangulClass(b)
@@ -390,10 +496,11 @@ function _hangulNoBreak(a::UInt32, b::UInt32)
         (ca == 2 && cb == 3)
 end
 
-"""UAX#29 subset break decision: may a cluster boundary fall between
-codepoint `a` (left) and `b` (right)? Rules in order: GB3 (control
-sequences), GB9a/9b (Extend/Mc on the right), GB9d (after ZWJ), GB8
-(Hangul approximation); otherwise break."""
+"""
+    _canBreakCluster(a::UInt32, b::UInt32)
+
+Return the legacy pairwise boundary result for adjacent codepoints, including controls, combining marks, joiners and Hangul. Paragraph layout uses full graphemes from Julia.
+"""
 function _canBreakCluster(a::UInt32, b::UInt32)
     if _isCC(a) && _isCC(b)
         return false
@@ -410,7 +517,11 @@ function _canBreakCluster(a::UInt32, b::UInt32)
     return true
 end
 
-"""Clusterize `text` (codepoint indices, this build's `String` unit)."""
+"""
+    _clustersInSpan(spanIdx::Int, text::String)
+
+Return one cluster per Julia grapheme, indexed by one-based codepoint offsets within the supplied source span.
+"""
 function _clustersInSpan(spanIdx::Int, text::String)
     out = Vector{Cluster}()
     start = 1
@@ -422,6 +533,11 @@ function _clustersInSpan(spanIdx::Int, text::String)
     return out
 end
 
+"""
+    _clusters(spans)
+
+Collect source graphemes across spans in source order while retaining each span-local range.
+"""
 function _clusters(spans)
     out = Vector{Cluster}()
     for (s, span) in enumerate(spans)
@@ -430,8 +546,11 @@ function _clusters(spans)
     return out
 end
 
-"""Byte start positions of every codepoint (this build slices `String` by
-byte); the last entry is the sentinel `totalBytes + 1`."""
+"""
+    _charStarts(text::String)
+
+Return the one-based UTF-8 byte starts for valid text and a final sentinel one byte past its end.
+"""
 function _charStarts(text::String)
     bytes = Vector{UInt8}(text)
     starts = Vector{Int}(undef, length(text) + 1)
@@ -447,17 +566,13 @@ function _charStarts(text::String)
     return starts
 end
 
-"""The first `k` codepoints of `text` (k >= 1), as a String; k == 0 is ""."""
-function _takeCodepoints(text::String, k::Int)
-    k <= 0 && return ""
-    starts = _charStarts(text)
-    return text[1:starts[k]]
-end
-
 # ---------- layout ----------
 
-"""The layout spans: the paragraph's spans with the paragraph's absolute
-line height applied (each Font copied — source spans stay untouched)."""
+"""
+    _layoutSpans(p::Paragraph)
+
+Copy each span's font settings and apply the paragraph's line height when it supplies an explicit pixel value.
+"""
 function _layoutSpans(p::Paragraph)
     spans = Vector{Span}(undef, length(p.spans))
     for (i, s) in enumerate(p.spans)
@@ -470,6 +585,11 @@ function _layoutSpans(p::Paragraph)
     return spans
 end
 
+"""
+    _lineBoxOfFont(f::Font)
+
+Return the baseline offset and remaining height of the font's line box in pixels.
+"""
 function _lineBoxOfFont(f::Font)
     offset = Float32(roundHalfAway((ascent(f.typeface) +
         lineGap(f) / Float32(2)) * scale(f)))
@@ -477,162 +597,4 @@ function _lineBoxOfFont(f::Font)
     return offset, lh - offset
 end
 
-"""Remove the last `k` clusters; the ellipsis is appended to the span of
-the first removed cluster (its kept text may be empty)."""
-function _truncateTrailing(spans, clusters, k::Int)
-    out = copy(spans)
-    cut = clusters[length(clusters) - k + 1]
-    for (s, sp) in enumerate(spans)
-        if s < cut.span
-            continue
-        elseif s == cut.span
-            kept = _takeCodepoints(sp.text, cut.first - 1)
-            out[s] = Span(kept * "\u2026", sp.font)
-        else
-            out[s] = Span("", sp.font)
-        end
-    end
-    return out
-end
-
-"""Shape a paragraph in either direction using HarfBuzz. Missing providers and
-uncovered graphemes raise explicitly; `typeset` is the unshaped compatibility API.
-Source cluster indices are codepoints, not UTF-8 bytes."""
-function layoutParagraph(p::Paragraph)
-    _checkTextPresentation(span.text for span in p.spans)
-    _requireHarfBuzz()
-    layout = Base.invokelatest(_shapedLayout, p)
-    metrics = paragraphMetrics(layout)
-    if p.overflow === EllipsisOverflow && !isempty(layout.clusters) &&
-        ((p.width > 0 && metrics.width > p.width) ||
-         (p.height > 0 && metrics.height > p.height))
-        return Base.invokelatest(_shapedEllipsis,p)
-    end
-    return layout
-end
-
-function _fittingEllipsisPrefix(trial, count::Int)
-    for (attempt,keep) in enumerate(count-1:-1:0)
-        attempt <= 64 || throw(ArgumentError(
-            "Ellipsis search limit (64 candidate layouts) reached; fit is undetermined"))
-        result = trial(keep)
-        result === nothing || return (result,keep)
-    end
-    throw(ArgumentError("Paragraph box cannot fit its ellipsis"))
-end
-
-function _shapedEllipsis(p::Paragraph)
-    clusters = _clusters(p.spans)
-    best,bestKeep = _fittingEllipsisPrefix(length(clusters)) do keep
-        spans = _truncateTrailing(p.spans,clusters,length(clusters)-keep)
-        trial = _shapedLayout(Paragraph(spans,p.width,p.height,p.lineHeight,
-            p.hAlign,p.vAlign,ClipOverflow,p.dir,p.script,p.language,p.features))
-        metrics = paragraphMetrics(trial)
-        if (p.width == 0 || metrics.width <= p.width) &&
-            (p.height == 0 || metrics.height <= p.height)
-            return trial
-        end
-        return nothing
-    end
-    # The marker replaces the first omitted source grapheme, never part of one.
-    mapped = copy(best.clusters)
-    mapped[end] = clusters[bestKeep+1]
-    return ParagraphLayout(p,mapped,best.lines,best.arrangement,best.clusterRunes,
-        best.shaped,best.shapedPos,best.shapedFonts)
-end
-
-"""Layout facts (unclipped)."""
-function paragraphMetrics(l::ParagraphLayout)
-    w = Float32(0)
-    h = Float32(0)
-    a = Float32(0)
-    d = Float32(0)
-    for ln in l.lines
-        w = max(w, ln.width)
-        h += ln.ascent + ln.descent
-        a = max(a, ln.ascent)
-        d = max(d, ln.descent)
-    end
-    return ParagraphMetrics(w, h, length(l.lines), a, d)
-end
-
-# ---------- rendering ----------
-
-"""Render the layout at (x, y) through the context. The arrangement is
-drawn into a scratch and blitted via `drawImage`, so the context's
-transform/clip/globalAlpha/mask always apply (a direct `_textUber` would
-bypass them). When the box constrains a dimension, the scratch is
-exactly the box (ClipOverflow's clip); the open dimension gets a
-one-line-box margin (plus half the stroke width) so glyph ink
-overshooting the hhea metrics is not cut.
-`shortcut: the margin assumes ink stays within one line box of the
-metrics; a glyph drawn far outside its metrics in a custom font could
-still be cut on the open dimension.`"""
-function _paragraphDraw(targetCtx::Context, l::ParagraphLayout, x::Real,
-    y::Real, stroke::Bool; strokeWidth::Real = 1, lineCap::LineCap = ButtCap,
-    lineJoin::LineJoin = MiterJoin, miterLimit::Real = defaultMiterLimit,
-    dashes::Vector{Float32} = Vector{Float32}())
-    p = l.paragraph
-    m = paragraphMetrics(l)
-    boxW = p.width > 0
-    boxH = p.height > 0
-    margin = m.maxAscent + m.minDescent +
-        (stroke ? Float32(strokeWidth) / Float32(2) : Float32(0))
-    w = boxW ? Int(ceil(p.width)) : Int(ceil(m.width + margin))
-    h = boxH ? Int(ceil(p.height)) : Int(ceil(m.height + margin))
-    if w <= 0 || h <= 0
-        return nothing
-    end
-    scratch = newImage(w, h)
-    if !isempty(l.shapedPos)
-        # shaped text (T029): GID placement, not the typeset arrangement
-        if stroke
-            _shapedUber(scratch, l, mat3(), true;
-                strokeWidth = Float32(strokeWidth), lineCap = lineCap,
-                lineJoin = lineJoin, miterLimit = Float32(miterLimit),
-                dashes = dashes)
-        else
-            _shapedUber(scratch, l, mat3(), false)
-        end
-    elseif stroke
-        _textUber(scratch, l.arrangement, mat3(), true;
-            strokeWidth = Float32(strokeWidth), lineCap = lineCap,
-            lineJoin = lineJoin, miterLimit = Float32(miterLimit),
-            dashes = dashes)
-    else
-        _textUber(scratch, l.arrangement, mat3(), false)
-    end
-    drawImage(targetCtx, scratch, Float32(x), Float32(y))
-    return nothing
-end
-
-"""Fill the paragraph at (x, y) (context variant)."""
-function fillParagraph(ctx::Context, l::ParagraphLayout, x::Real, y::Real)
-    return _paragraphDraw(ctx, l, x, y, false)
-end
-
-"""Fill the paragraph at (x, y) (image variant: a fresh context over the
-image, so its existing pixels/alpha are preserved)."""
-function fillParagraph(image::Image, l::ParagraphLayout, x::Real, y::Real)
-    return fillParagraph(Context(image), l, x, y)
-end
-
-"""Stroke the paragraph at (x, y) (context variant)."""
-function strokeParagraph(ctx::Context, l::ParagraphLayout, x::Real, y::Real;
-    strokeWidth::Real = 1, lineCap::LineCap = ButtCap,
-    lineJoin::LineJoin = MiterJoin, miterLimit::Real = defaultMiterLimit,
-    dashes::Vector{Float32} = Vector{Float32}())
-    return _paragraphDraw(ctx, l, x, y, true; strokeWidth = strokeWidth,
-        lineCap = lineCap, lineJoin = lineJoin, miterLimit = miterLimit,
-        dashes = dashes)
-end
-
-"""Stroke the paragraph at (x, y) (image variant)."""
-function strokeParagraph(image::Image, l::ParagraphLayout, x::Real, y::Real;
-    strokeWidth::Real = 1, lineCap::LineCap = ButtCap,
-    lineJoin::LineJoin = MiterJoin, miterLimit::Real = defaultMiterLimit,
-    dashes::Vector{Float32} = Vector{Float32}())
-    return strokeParagraph(Context(image), l, x, y; strokeWidth = strokeWidth,
-        lineCap = lineCap, lineJoin = lineJoin, miterLimit = miterLimit,
-        dashes = dashes)
-end
+include("../text/paragraph_api.jl")

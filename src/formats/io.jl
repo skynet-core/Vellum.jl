@@ -1,8 +1,4 @@
 # ---------- format dispatch, file IO, base64 (T008) ----------
-# Upstream: pixie.nim L11-135 (FileFormat, decodeImageDimensions,
-# decodeImage, readImageDimensions, readImage, encodeImage, writeFile)
-# and pixie/imagebase64.nim (encodeBase64, decodeBase64, getPayload).
-#
 # Legacy dispatch remains for compatibility; bounded static-image operations
 # are in ImageCodecs. PNG (PNGFiles), SVG (XML) and JPEG (JpegTurbo) load
 # lazily; PPM, BMP, QOI and GIF have owned conversion implementations.
@@ -10,18 +6,10 @@
 # GIF encoding is unsupported. The registry documents the admitted BMP/PPM
 # subsets separately; this legacy dispatcher is not a new qualification gate.
 #
-# Pinned upstream quirks kept:
-# - decodeImageDimensions has no XML/SVG case: SVG bytes raise
-#   "Unsupported image file format" there while decodeImage renders them.
-# - Magic guards in pixie.nim order: PNG len > 8, JPEG len > 2, BMP
-#   len > 2, SVG len > 5, GIF len > 6, QOI len > 14 + 8, PPM len > 9.
-# - readImage/readImageDimensions wrap OS IO errors in the upstream
-#   PixieError (here ArgumentError) carrying the system message.
-# - base64 is a small native strict RFC-4648 implementation (upstream
-#   Nim uses std/base64, whose decode raises ValueError on invalid
-#   input; decodeBase64 re-raises that as PixieError).
+# Dimension reads support raster formats. Full image decoding can also
+# render SVG. File read errors surface as ArgumentError with the OS message.
 
-"""Upstream `FileFormat` enum (member order pinned)."""
+"""Image format identifiers in stable order."""
 @enum FileFormat begin
     PngFormat
     BmpFormat
@@ -34,14 +22,14 @@ end
 
 const PNG_SIGNATURE = (0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
 
-"""Uppercase 2-hex-digit rendering (upstream `toHex` on a uint8)."""
+"""Uppercase 2-hex-digit rendering."""
 function _upperHex4(v::Int)
     digits = "0123456789ABCDEF"
     return digits[1 + ((v >> 4) & 0xf)] * digits[1 + (v & 0xf)]
 end
 
 """
-Decode image bytes by magic signature (upstream `decodeImage`).
+Decode image bytes by magic signature.
 Unsupported or unrecognizable data raises
 `ArgumentError("Unsupported image file format")`.
 """
@@ -74,10 +62,7 @@ function decodeImage(data::Vector{UInt8})
     throw(ArgumentError("Unsupported image file format"))
 end
 
-"""
-Decode image dimensions from bytes (upstream `decodeImageDimensions`);
-returns `(width, height)`. Note: like upstream, SVG is not handled here.
-"""
+"""Decode image dimensions from bytes as `(width, height)` for supported raster formats."""
 function decodeImageDimensions(data::Vector{UInt8})
     if length(data) > 8 && Tuple(data[1:8]) == PNG_SIGNATURE
         return decodePNGDimensions(data)
@@ -91,7 +76,7 @@ function decodeImageDimensions(data::Vector{UInt8})
     if length(data) > 6 && String(data[1:6]) in GIF_SIGNATURES
         return decodeGIFDimensions(data)
     end
-    if length(data) > 22 && String(data[1:4]) == QOI_SIGNATURE
+    if length(data) >= 12 && String(data[1:4]) == QOI_SIGNATURE
         return decodeQOIDimensions(data)
     end
     if length(data) > 9 && String(data[1:2]) in PPM_SIGNATURES
@@ -126,12 +111,12 @@ function _readFileBytes(path::String)
     end
 end
 
-"""Load an image from a file (upstream `readImage`)."""
+"""Load an image from a file."""
 function readImage(path::String)
     return decodeImage(_readFileBytes(path))
 end
 
-"""Decode an image's dimensions from a file (upstream `readImageDimensions`)."""
+"""Decode an image's dimensions from a file."""
 function readImageDimensions(path::String)
     return decodeImageDimensions(_readFileBytes(path))
 end
@@ -159,8 +144,7 @@ function encodeImage(image::Image, format::FileFormat)
 end
 
 """
-Write an image to a file, the format chosen by the file extension
-(upstream `writeFile`). Unknown extensions raise `ArgumentError("Unsupported
+Write an image to a file, the format chosen by the file extension. Unknown extensions raise `ArgumentError("Unsupported
 file extension")`; JPEG writes via `encodeJPEG` (T031) and WebP via
 `encodeWebP` (T032); the still-deferred GIF write reaches the
 `encodeImage` error.
@@ -190,7 +174,7 @@ function writeFile(image::Image, path::String)
     return nothing
 end
 
-"""Upstream `getPayload`: the base64 payload of plain data or a data URL."""
+"""`getPayload`: the base64 payload of plain data or a data URL."""
 function _base64Payload(data::String)
     if startswith(data, "data:")
         comma = findfirst(',', data)
@@ -249,14 +233,13 @@ function _base64Decode(s::String)
     return out
 end
 
-"""Encode an image as PNG, then base64 (upstream `encodeBase64`)."""
+"""Encode an image as PNG, then base64."""
 function encodeBase64(image::Image)
     return _base64Encode(encodePNG(image))
 end
 
 """
-Decode a base64-encoded image, optionally wrapped in a `data:` URL
-(upstream `decodeBase64`).
+Decode a base64-encoded image, optionally wrapped in a `data:` URL.
 """
 function decodeBase64(data::String)
     payload = _base64Payload(data)

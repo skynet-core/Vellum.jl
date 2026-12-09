@@ -1,31 +1,47 @@
-"""
-    draw_program(output="draw_pixel(p)")
+using Vellum.VulkanBackend.QueueKernel: ShaderBuffer, shader_preamble, shader_function
 
-Assemble the Vulkan buffer interface and entry point around the generated Julia kernel.
-"""
-draw_program(output="draw_pixel(p)") = """
-#version 450
-layout(local_size_x=8,local_size_y=8) in;
-layout(std430,binding=0) readonly buffer Plan { double words[]; };
-layout(std430,binding=1) readonly buffer Atlas { uint texels[]; };
-layout(std430,binding=2) readonly buffer Slots { uint base[]; };
-layout(std430,binding=3) buffer Output { uint pixels[]; };
-struct PacketTables { int shape; int contour; int point; int stop; int raster; int page; };
-struct DrawPass { $(join(("int "*String(k)*";" for k in fieldnames(Backend.QueueKernel.DrawPass))," ")) };
-layout(push_constant) uniform Dispatch { DrawPass pass; };
-$KERNEL_FUNCTIONS
-void main() {
-    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
-    if (p.x>=pass.width || p.y>=pass.height) return;
-    if (pass.mode==0) pixels[p.y*pass.width+p.x]=$output;
-    else execute_pass(pass,p);
-}
-"""
+"""Assemble the Vulkan interface from typed bindings and Julia kernel expressions."""
+function draw_program(output=:(draw_pixel(PointI(p.x+pass.x,p.y+pass.y)));streamed=false)
+    buffers = ShaderBuffer[
+        ShaderBuffer(0,:Plan,:words,:Float64,:read), ShaderBuffer(1,:Atlas,:texels,:UInt32,:read),
+        ShaderBuffer(2,:Slots,:base,:UInt32,:read), ShaderBuffer(3,:Output,:pixels,:UInt32,:readwrite)]
+    if streamed
+        append!(buffers,[ShaderBuffer(4,:PagesLow,:pages_low,:UInt32,:read), ShaderBuffer(5,:PagesHigh,:pages_high,:UInt32,:read)])
+    end
+    packet = [(name,:Int) for name in fieldnames(Backend.QueueKernel.PacketTables)]
+    pass = [(name,:Int) for name in fieldnames(Backend.QueueKernel.DrawPass)]
+    first_page = Backend.MAX_ATLAS_BYTES÷4
+    seam = first_page+Backend.STREAM_BUFFER_WORDS
+    atlas = streamed ? :(function atlas_texel(offset::Int)::UInt32
+        if offset < $first_page
+            return at_offset(texels,offset)
+        elseif offset < $seam
+            return at_offset(pages_low,offset-$first_page)
+        end
+        return at_offset(pages_high,offset-$seam)
+    end) : :(function atlas_texel(offset::Int)::UInt32
+        return at_offset(texels,offset)
+    end)
+    expr = output isa Expr ? output : Meta.parse(output)
+    entry = :(function main()::Nothing
+        p::PointI = PointI(gl_GlobalInvocationID.xy)
+        if p.x>=pass.width || p.y>=pass.height
+            return nothing
+        end
+        if pass.mode==0
+            pixels[(p.y+pass.y)*pass.stride+p.x+pass.x+1] = $expr
+        else
+            execute_pass!(pass,p)
+        end
+        return nothing
+    end)
+    return shader_preamble(buffers,[:PacketTables=>packet,:DrawPass=>pass]) * shader_function(atlas) * KERNEL_FUNCTIONS * shader_function(entry)
+end
 
 """
     compile_program(program)
 
-Compile the compute shader to SPIR-V with the packaged shaderc C API. Release both compiler objects.
+Compile the compute shader to SPIR-V with the selected Shaderc C API. Release both compiler objects.
 """
 function compile_program(program)
     compiler = ccall((:shaderc_compiler_initialize,libshaderc_shared),Ptr{Cvoid},())

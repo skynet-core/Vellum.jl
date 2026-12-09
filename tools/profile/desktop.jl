@@ -1,4 +1,5 @@
 import JSON
+using SHA
 include("../report_html.jl")
 
 """
@@ -9,23 +10,26 @@ Return the nearest-rank percentile in the units of the supplied observations.
 percentile(values,p) = sort(values)[cld(length(values)*p,100)]
 
 """
-    write_device_profile(dir,rows,stats,api)
+    write_device_profile(dir, rows, stats, api, expected; warmups)
 
 Write sample timings, an offline HTML view and a Chrome Trace Event timeline.
+Record the driver, reference image hash and exact producer source bytes.
 """
-function write_device_profile(dir,rows,stats,api)
+function write_device_profile(dir,rows,stats,api,expected;warmups)
     mkpath(dir)
     slug = lowercase(api)
     revision = profile_revision()
     fields = keys(first(rows))
-    open(joinpath(dir,slug*".tsv"),"w") do io
+    table = joinpath(dir,slug*".tsv")
+    open(table,"w") do io
         println(io,join(fields,'\t'))
         foreach(r -> println(io,join(values(r),'\t')),rows)
     end
     open(joinpath(dir,slug*".html"),"w") do io
         report_header(io,api*" frame profile")
-        println(io,"<p>",html_escape(stats.renderer)," · ",html_escape(stats.vendor)," · Julia ",VERSION,
-            " · ",html_escape(revision)," · 256 × 192 physical pixels · 32 paths · 5 warm-ups · ",length(rows)," measured frames</p>",
+        println(io,"<p>",html_escape(stats.renderer)," · ",html_escape(stats.vendor)," · ",html_escape(stats.driver),
+            " · Julia ",VERSION," · ",html_escape(revision)," · ",expected.width," × ",expected.height,
+            " physical pixels · 32 paths · ",warmups," warm-ups · ",length(rows)," measured frames</p>",
             "<p>Host submission includes path preparation and the nonblocking driver submission. ",
             "Device timestamps enclose the queued frame commands, including any input transfers. ",
             "Readback starts after the final timestamp is available.</p>",
@@ -56,9 +60,16 @@ function write_device_profile(dir,rows,stats,api)
                            dur=(stop-start)/1000,args=(frame=i,)))
         end
     end
+    root = pkgdir(Vellum)
+    sources = Dict(path=>bytes2hex(sha256(read(joinpath(root,path))))
+        for path in ("tools/profile/desktop.jl","tools/profile/$slug.jl"))
+    metadata = (;api,revision,stats.renderer,stats.vendor,stats.driver,julia=string(VERSION),
+        os=string(Sys.KERNEL),arch=string(Sys.ARCH),warmups,samples=length(rows),
+        width=expected.width,height=expected.height,reference_rgba8_sha256=bytes2hex(sha256(expected.data)),
+        sample_table_sha256=bytes2hex(sha256(read(table))),source_sha256=sources,
+        clock_origins="independent",sample_time_units="ns",allocation_units="bytes")
     open(joinpath(dir,slug*".trace.json"),"w") do io
-        JSON.print(io,(;traceEvents=events,displayTimeUnit="ns",
-            metadata=(;api,revision,renderer=stats.renderer,vendor=stats.vendor,julia=string(VERSION),clock_origins="independent")))
+        JSON.print(io,(;traceEvents=events,displayTimeUnit="ns",metadata))
     end
 end
 

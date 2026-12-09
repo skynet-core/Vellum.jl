@@ -5,7 +5,8 @@ function render_buffer(source,target)
     target in (:canvas,:webgl2,:webgpu) || error("Choose Canvas 2D, WebGL2 or WebGPU")
     mktempdir() do dir
         cd(dir) do
-            withenv("VELLUM_TUTORIAL_OUTPUT"=>dir,"VELLUM_TUTORIAL_HOST"=>"browser","VELLUM_TUTORIAL_RENDERER"=>string(target)) do
+            withenv("VELLUM_TUTORIAL_OUTPUT"=>dir,"VELLUM_TUTORIAL_HOST"=>"browser",
+                    "VELLUM_TUTORIAL_RENDERER"=>string(target),"VELLUM_TUTORIAL_PRESENTATION"=>"desktop") do
                 lesson = Module(gensym(:Sketch))
                 Core.eval(lesson,:(include(path) = Base.include($lesson,path)))
                 result = Base.include_string(lesson,source,"sketch.jl")

@@ -1,0 +1,20 @@
+[deps]
+GLFW_jll = "0656b61e-2033-5cc2-a64a-77c0f6c09b89"
+Shaderc_jll = "6bef4a77-805f-5404-b838-981e48d6e429"
+Skia = "d59498f3-381e-4841-a765-4609d464ae1b"
+Vellum = "273bb84c-244c-4f17-9eb9-5a651004d3c7"
+VulkanCore = "16167f82-ea26-5cba-b1de-ed6fd5e30a11"
+Wayland_jll = "a2964d1f-97da-50d4-b82a-358c7fce9d89"
+Xorg_libX11_jll = "4f6342f7-b3d2-589e-9d20-edeb45f2b2bc"
+
+[sources]
+Vellum = {path = "../../.."}
+
+[compat]
+GLFW_jll = "3.5.1"
+Shaderc_jll = "2022.1"
+Skia = "0.1"
+VulkanCore = "2"
+Wayland_jll = "1.24"
+Xorg_libX11_jll = "1.8"
+julia = "1.10"

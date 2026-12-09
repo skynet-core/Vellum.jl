@@ -1,20 +1,50 @@
-# libwayland's generated inline requests ultimately use this array ABI. Each
-# wl_argument occupies one pointer-sized union, with integers in its first 4 bytes.
+"""
+    wl_argument(x::Ptr)
+
+Represent the pointer in one `wl_argument` union without dereferencing it.
+"""
 wl_argument(x::Ptr) = UInt(x)
+
+"""
+    wl_argument(x::Integer)
+
+Encode a signed C integer in the first four bytes of a pointer-sized Wayland
+argument. Values outside the `Cint` range raise an `InexactError`.
+"""
 function wl_argument(x::Integer)
     word = UInt(reinterpret(UInt32,Cint(x)))
     ENDIAN_BOM == 0x04030201 ? word : word << (Sys.WORD_SIZE-32)
 end
 
-"""Wayland client entry points and protocol interfaces used by the shared-memory presenter."""
+"""
+    CLIENT_SYMBOLS
+
+Wayland client entry points and protocol interfaces required by the SHM presenter.
+"""
 const CLIENT_SYMBOLS = (:wl_proxy_get_version, :wl_display_get_error, :wl_proxy_marshal_array_flags,
                         :wl_proxy_add_listener, :wl_shm_pool_interface, :wl_buffer_interface)
-"""Native pointers held for the lifetime of the Julia-packaged Wayland client."""
+
+"""
+    ClientSymbols
+
+Native entry points and interface pointers with the exact names in `CLIENT_SYMBOLS`.
+The supplying library must stay loaded while these pointers are in use.
+"""
 const ClientSymbols = NamedTuple{CLIENT_SYMBOLS,NTuple{length(CLIENT_SYMBOLS),Ptr{Cvoid}}}
-"""Lazy symbol table protected by the presenter's initialization lock."""
+
+"""
+    client_table
+
+Cached symbols for the packaged Wayland client, published under `shm_guard`.
+"""
 const client_table = Ref{Union{Nothing,ClientSymbols}}(nothing)
 
-"""Resolve the optional client once, and publish its entry points only after all symbols are available."""
+"""
+    client_symbols()
+
+Load the optional Wayland client and return its symbol table. Cache the table
+after all required symbols resolve. Loading and lookup errors propagate.
+"""
 function client_symbols()
     lock(shm_guard) do
         if isnothing(client_table[])
@@ -27,15 +57,40 @@ function client_symbols()
     end
 end
 
-wl_version(proxy) = ccall(client_symbols().wl_proxy_get_version,UInt32,(Ptr{Cvoid},),proxy)
-wl_error(display) = ccall(client_symbols().wl_display_get_error,Cint,(Ptr{Cvoid},),display)
-function wl_request(proxy, opcode, args...; interface=C_NULL, destroy=false)
+"""
+    wl_version(proxy, client=client_symbols())
+
+Return the protocol version of a live proxy from its owning client.
+"""
+wl_version(proxy,client=client_symbols()) = ccall(client.wl_proxy_get_version,UInt32,(Ptr{Cvoid},),proxy)
+
+"""
+    wl_error(display, client=client_symbols())
+
+Return the connection error code. Zero means the client's connection is live.
+"""
+wl_error(display,client=client_symbols()) = ccall(client.wl_display_get_error,Cint,(Ptr{Cvoid},),display)
+
+"""
+    wl_request(proxy, opcode, args...; interface=C_NULL, destroy=false, client=client_symbols())
+
+Marshal `args` for a live proxy without dispatching events or flushing the client.
+Pass a non-null `interface` for a constructor and `destroy=true` for a destructor.
+The returned pointer is the newly constructed proxy or null.
+"""
+function wl_request(proxy, opcode, args...; interface=C_NULL, destroy=false, client=client_symbols())
     words = UInt[wl_argument(x) for x in args]
-    ccall(client_symbols().wl_proxy_marshal_array_flags,Ptr{Cvoid},
+    ccall(client.wl_proxy_marshal_array_flags,Ptr{Cvoid},
           (Ptr{Cvoid},UInt32,Ptr{Cvoid},UInt32,UInt32,Ptr{UInt}),
-          proxy,opcode,interface,wl_version(proxy),destroy,words)
+          proxy,opcode,interface,wl_version(proxy,client),destroy,words)
 end
 
+"""
+    ShmSlot
+
+One slot's proxy, physical extent and last staged revision. A busy slot waits for
+the compositor's release. `releases` counts validated events for this slot.
+"""
 mutable struct ShmSlot
     buffer::Ptr{Cvoid}
     size::NTuple{2,Int}
@@ -43,8 +98,20 @@ mutable struct ShmSlot
     busy::Bool
     releases::UInt64
 end
+
+"""
+    ShmSlot()
+
+Create an empty slot with no Wayland buffer or staged revision.
+"""
 ShmSlot() = ShmSlot(C_NULL,(0,0),nothing,false,0)
 
+"""
+    buffer_released(user::Ptr{Cvoid}, buffer::Ptr{Cvoid})
+
+Retire a busy slot when the release identifies its current buffer.
+`user` points to a slot rooted by the open presenter.
+"""
 function buffer_released(user::Ptr{Cvoid},buffer::Ptr{Cvoid})::Cvoid
     slot = unsafe_pointer_to_objref(user)::ShmSlot
     if slot.buffer == buffer && slot.busy
@@ -54,10 +121,19 @@ function buffer_released(user::Ptr{Cvoid},buffer::Ptr{Cvoid})::Cvoid
     return nothing
 end
 
+"""
+    ShmPresenter
+
+Own a mapped Wayland pool with two ARGB8888 slots. The display and surface are
+borrowed. The listener and slots remain rooted until close. Damage and extents
+use physical pixels. The owner thread performs all operations and dispatches
+buffer releases.
+"""
 mutable struct ShmPresenter <: Presenter
     display::Ptr{Cvoid}
     surface::Ptr{Cvoid}
     pool::Ptr{Cvoid}
+    client::ClientSymbols
     data::Vector{UInt32}
     limit::NTuple{2,Int}
     slots::NTuple{2,ShmSlot}
@@ -71,28 +147,49 @@ mutable struct ShmPresenter <: Presenter
     damage::NTuple{4,Int}
 end
 
-# Native listeners can fire between Julia calls. Keep both the slots and their
-# callback pointers alive until explicit close, and reserve each surface once.
+"""
+    shm_bindings
+
+Track the unique live presenter per borrowed surface and root its C listeners.
+"""
 const shm_bindings = Dict{Ptr{Cvoid},ShmPresenter}()
+
+"""
+    shm_guard
+
+Protect surface reservations and initialization of the cached client symbols.
+"""
 const shm_guard = ReentrantLock()
 
 """
-    Presenter(display, shm, surface; max_size) -> Presenter
+    Presenter(display::Ptr{Cvoid}, shm::Ptr{Cvoid}, surface::Ptr{Cvoid}; max_size::Tuple{Integer,Integer}) -> Presenter
 
 Present CPU images on a configured Linux Wayland surface using the packaged
 Wayland client and two shared-memory buffers. Supply live pointers from the
 same display and keep them alive through close. Dispatch the host's Wayland
-queue on the creating thread to receive buffer releases. After `detach!`,
-dispatch outstanding releases and close the presenter.
+queue on the creating thread to retire buffers for reuse. Call `detach!`
+before closing the presenter.
 """
 function Presenter(display::Ptr{Cvoid}, shm::Ptr{Cvoid}, surface::Ptr{Cvoid}; max_size::Tuple{Integer,Integer})
+    return open_shm_presenter(display,shm,surface,max_size,client_symbols)
+end
+
+"""
+    open_shm_presenter(display, shm, surface, max_size, resolve)
+
+Reserve the surface and allocate two mapped slots. Use the client's entry points
+from `resolve()` for the lifetime of the allocation. Unmap partial allocations
+and leave the surface available for retry on failure.
+"""
+function open_shm_presenter(display,shm,surface,max_size,resolve)
     all(!=(C_NULL),(display,shm,surface)) || throw(ArgumentError("Wayland handles must be non-null"))
     all(1 .<= max_size .<= MAX_EXTENT) || throw(ArgumentError("Wayland SHM extent outside profile"))
     limit = Int.(max_size)
     bytes = 2prod(limit)*sizeof(UInt32)
     lock(shm_guard) do
         haskey(shm_bindings,surface) && throw(ArgumentError("Wayland surface already has a presenter"))
-        wl_error(display)==0 || error("Wayland display connection has failed")
+        client = resolve()
+        wl_error(display,client)==0 || error("Wayland display connection has failed")
         mktemp() do _, io
             truncate(io,bytes)
             mapped = ccall(:mmap,Ptr{Cvoid},(Ptr{Cvoid},Csize_t,Cint,Cint,Cint,Int64),
@@ -100,16 +197,17 @@ function Presenter(display::Ptr{Cvoid}, shm::Ptr{Cvoid}, surface::Ptr{Cvoid}; ma
             mapped == Ptr{Cvoid}(typemax(UInt)) && Base.systemerror("mmap",true)
             pool = C_NULL
             try
-                pool = wl_request(shm,0,C_NULL,Base.cconvert(Cint,fd(io)),bytes;interface=client_symbols().wl_shm_pool_interface)
+                pool = wl_request(shm,0,C_NULL,Base.cconvert(Cint,fd(io)),bytes;
+                    interface=client.wl_shm_pool_interface,client)
                 pool == C_NULL && error("Wayland SHM pool allocation failed")
                 data = unsafe_wrap(Vector{UInt32},Ptr{UInt32}(mapped),bytes÷4)
                 listener = Ref(@cfunction(buffer_released,Cvoid,(Ptr{Cvoid},Ptr{Cvoid})))
-                presenter = ShmPresenter(display,surface,pool,data,limit,(ShmSlot(),ShmSlot()),listener,
+                presenter = ShmPresenter(display,surface,pool,client,data,limit,(ShmSlot(),ShmSlot()),listener,
                                          Threads.threadid(),false,0,0,0,0,(0,0,0,0))
                 shm_bindings[surface] = presenter
                 return presenter
             catch
-                pool == C_NULL || wl_request(pool,1;destroy=true)
+                pool == C_NULL || wl_request(pool,1;destroy=true,client)
                 ccall(:munmap,Cint,(Ptr{Cvoid},Csize_t),mapped,bytes)
                 rethrow()
             end
@@ -117,35 +215,56 @@ function Presenter(display::Ptr{Cvoid}, shm::Ptr{Cvoid}, surface::Ptr{Cvoid}; ma
     end
 end
 
+"""
+    require_open(p::ShmPresenter)
+
+Reject closed or wrong-thread calls before touching the client or mapping.
+"""
 function require_open(p::ShmPresenter)
     Threads.threadid()==p.owner || throw(ArgumentError("wrong Wayland SHM owner thread"))
     p.pool != C_NULL || throw(ArgumentError("Wayland SHM presenter is closed"))
 end
 
+"""
+    prepare_buffer!(p::ShmPresenter, index, size)
+
+Reuse an idle slot with the requested physical extent or create and register
+its replacement before destroying the old proxy. Failure leaves the old slot intact.
+"""
 function prepare_buffer!(p::ShmPresenter, index, size)
     slot = p.slots[index]
     slot.size == size && return
     w,h = size
+    client = p.client
     buffer = wl_request(p.pool,0,C_NULL,4(index-1)*prod(p.limit),w,h,4w,0;
-                        interface=client_symbols().wl_buffer_interface)
+                        interface=client.wl_buffer_interface,client)
     buffer == C_NULL && error("Wayland buffer allocation failed")
-    status = ccall(client_symbols().wl_proxy_add_listener,Cint,
+    status = ccall(client.wl_proxy_add_listener,Cint,
                    (Ptr{Cvoid},Ref{Ptr{Cvoid}},Ptr{Cvoid}),buffer,p.listener,pointer_from_objref(slot))
     if status != 0
-        wl_request(buffer,0;destroy=true)
+        wl_request(buffer,0;destroy=true,client)
         error("Wayland buffer listener registration failed")
     end
-    slot.buffer == C_NULL || wl_request(slot.buffer,0;destroy=true)
+    slot.buffer == C_NULL || wl_request(slot.buffer,0;destroy=true,client)
     slot.buffer,slot.size,slot.revision = buffer,size,nothing
     p.objects += 1
 end
 
+"""
+    present!(p::ShmPresenter, source::CPUSurface, revision::Integer; damage=nothing)
+
+Stage a completed CPU surface under a monotonic revision and queue its commit.
+Damage is measured from the last accepted revision in physical pixels. Returns
+`:busy` when both slots await release or `:unchanged` for the same revision and
+extent. Invalid source, revision, geometry, or ownership raises `ArgumentError`.
+"""
 function present!(p::ShmPresenter,source::CPUSurface,revision::Integer;
                   damage::Union{Nothing,Tuple{Integer,Integer,Integer,Integer}}=nothing)
     require_open(p)
     p.detached && throw(ArgumentError("Wayland SHM presenter is detached"))
     0 <= revision <= typemax(UInt64) || throw(ArgumentError("invalid Wayland revision"))
-    wl_error(p.display)==0 || error("Wayland display connection has failed")
+    client = p.client
+    wl_error(p.display,client)==0 || error("Wayland display connection has failed")
     lock(source.guard) do
         source.valid[] || throw(ArgumentError("source surface is invalid"))
         im = source.image
@@ -175,13 +294,13 @@ function present!(p::ShmPresenter,source::CPUSurface,revision::Integer;
             c = im[j+1,i+1]
             p.data[base+j*w+i+1] = UInt32(c.a)<<24 | UInt32(c.r)<<16 | UInt32(c.g)<<8 | UInt32(c.b)
         end
-        wl_request(p.surface,1,slot.buffer,0,0)
-        if wl_version(p.surface) >= 4
-            wl_request(p.surface,9,changed...)
+        wl_request(p.surface,1,slot.buffer,0,0;client)
+        if wl_version(p.surface,client) >= 4
+            wl_request(p.surface,9,changed...;client)
         else
-            wl_request(p.surface,2,0,0,typemax(Cint),typemax(Cint))
+            wl_request(p.surface,2,0,0,typemax(Cint),typemax(Cint);client)
         end
-        wl_request(p.surface,6)
+        wl_request(p.surface,6;client)
         slot.busy,slot.revision = true,UInt64(revision)
         p.last,p.damage = index,changed
         p.commits += 1
@@ -190,16 +309,28 @@ function present!(p::ShmPresenter,source::CPUSurface,revision::Integer;
     end
 end
 
+"""
+    detach!(p::ShmPresenter)
+
+Queue a null buffer attachment once and disallow future presentations.
+The host's event loop may still receive outstanding release events.
+"""
 function detach!(p::ShmPresenter)
     require_open(p)
     if !p.detached
-        wl_request(p.surface,1,C_NULL,0,0)
-        wl_request(p.surface,6)
+        wl_request(p.surface,1,C_NULL,0,0;client=p.client)
+        wl_request(p.surface,6;client=p.client)
         p.detached = true
     end
     return nothing
 end
 
+"""
+    statistics(p::ShmPresenter)
+
+Read accepted revisions, releases, mapped and staged bytes, and physical damage
+without dispatching events or copying pixels.
+"""
 function statistics(p::ShmPresenter)
     require_open(p)
     slot = p.last == 0 ? nothing : p.slots[p.last]
@@ -208,10 +339,16 @@ function statistics(p::ShmPresenter)
     releases = sum(s->s.releases,p.slots)
     values = (revision,p.commits,4p.copied,releases,count(s->s.busy,p.slots),sizeof(p.data),
               p.objects,w,h,p.detached,p.damage...,p.copied,max(0,p.last-1),
-              wl_error(p.display)!=0,wl_version(p.surface)>=4)
+              wl_error(p.display,p.client)!=0,wl_version(p.surface,p.client)>=4)
     return NamedTuple{STATS}(UInt64.(values))
 end
 
+"""
+    capture(p::ShmPresenter)
+
+Copy the last offered client buffer into an owned premultiplied RGBA image.
+Throw before the first accepted offer or on invalid ownership.
+"""
 function capture(p::ShmPresenter)
     require_open(p)
     p.last > 0 || throw(ArgumentError("no Wayland SHM buffer has been offered"))
@@ -225,17 +362,26 @@ function capture(p::ShmPresenter)
     return image
 end
 
+"""
+    close(p::ShmPresenter)
+
+Destroy the slot and pool proxies and unmap the owned storage. Detach first
+while the connection is live. Any compositor mapping keeps the backing file
+alive, and the presenter discards its mapping without reusing the storage.
+Repeated close on the owner thread is harmless.
+"""
 function Base.close(p::ShmPresenter)
     Threads.threadid()==p.owner || throw(ArgumentError("wrong Wayland SHM owner thread"))
     p.pool == C_NULL && return nothing
-    if wl_error(p.display)==0 && (!p.detached || any(s->s.busy,p.slots))
-        throw(ArgumentError("detach and dispatch Wayland buffer releases before close"))
+    client = p.client
+    if wl_error(p.display,client)==0 && !p.detached
+        throw(ArgumentError("detach the Wayland SHM presenter before close"))
     end
     for slot in p.slots
-        slot.buffer == C_NULL || wl_request(slot.buffer,0;destroy=true)
+        slot.buffer == C_NULL || wl_request(slot.buffer,0;destroy=true,client)
         slot.buffer = C_NULL
     end
-    wl_request(p.pool,1;destroy=true)
+    wl_request(p.pool,1;destroy=true,client)
     ccall(:munmap,Cint,(Ptr{Cvoid},Csize_t),p.data,sizeof(p.data))
     p.pool,p.data = C_NULL,UInt32[]
     lock(shm_guard) do

@@ -12,7 +12,11 @@ of the surface come forward.
 using Vellum
 include(joinpath(pkgdir(Vellum),"tutorials","Workshop.jl"))
 using .Workshop
-import Vellum.Scene3D as S
+if Base.find_package("VellumScene3D") === nothing
+    import Vellum.Scene3D as S
+else
+    import VellumScene3D as S
+end
 ````
 
 ## 1. Triangulate and light the height field
@@ -49,36 +53,40 @@ submission. Each sample keeps the nearest triangle. Make the empty background
 transparent so a separately drawn coordinate grid can appear behind the mesh.
 At each visible pixel use its depth to recover its world coordinates. The
 slope of the height function gives a smooth normal. A diffuse light and a
-fine mesh grid reveal curvature between the sample points.
+fine mesh grid reveal curvature between the sample points. Both renderers
+provide the depth and object IDs to the same Julia lighting function.
 
 ````@example surface_plot
-"""Render the surface from one camera, returning detached premultiplied RGBA pixels."""
-function wave_image(camera)
-    assets = Canvas(size=(384,232))
+mesh_extent = (384,232)
+"""
+    wave_scene(camera)
+
+Capture the workshop's indexed mesh pieces, material and perspective camera.
+The returned scene can be submitted to the CPU or Vulkan renderer.
+"""
+function wave_scene(camera)
+    assets = Canvas(size=mesh_extent)
     cam,objects = transaction!(assets) do e
         reference = resource!(e,:camera,camera)
         material = resource!(e,:material,S.Material(31,102,102))
         items = [S.Instance(i,resource!(e,:mesh,m),material) for (i,m) in pairs(mesh_parts)]
         reference,items
     end
-    scene = S.Scene(snapshot(assets),cam,objects;background=S.Material(255,255,255))
-    renderer = S.SceneCPU(faces=512)
-    target = make_surface(renderer,(384,232))
-    try
-        ticket = submit!(renderer,target,scene)
-        wait(ticket)
-        S.shade_image(ticket) do world,object_id
-            wx,_,wz = world
-            normal = (1.3sin(2wx)*sin(1.7wz),1.0,-1.105cos(2wx)*cos(1.7wz))
-            diffuse = max(0,sum(normal .* (-0.48,0.80,0.36))/sqrt(sum(abs2,normal)))
-            t = clamp(0.75diffuse+0.25*(height_at(wx,wz)+0.65)/1.3,0,1)
-            distance = min(abs(wx-0.4round(wx/0.4)),abs(wz-0.4round(wz/0.4)))
-            shadow = 1-0.2clamp(1-distance/0.015,0,1)
-            rgb = shadow .* ((18,67,84) .* (1-t) .+ (161,215,181) .* t)
-            return rgbx(round.(UInt8,rgb)...,255)
-        end
-    finally
-        close(target)
+    return S.Scene(snapshot(assets),cam,objects;background=S.Material(255,255,255))
+end
+
+"""Render and shade one camera view into detached premultiplied RGBA pixels."""
+function wave_image(camera,renderer,target)
+    ticket = wait(submit!(renderer,target,wave_scene(camera)))
+    S.shade_image(ticket) do world,_
+        wx,_,wz = world
+        normal = (1.3sin(2wx)*sin(1.7wz),1.0,-1.105cos(2wx)*cos(1.7wz))
+        diffuse = max(0,sum(normal .* (-0.48,0.80,0.36))/sqrt(sum(abs2,normal)))
+        t = clamp(0.75diffuse+0.25*(height_at(wx,wz)+0.65)/1.3,0,1)
+        distance = min(abs(wx-0.4round(wx/0.4)),abs(wz-0.4round(wz/0.4)))
+        shadow = 1-0.2clamp(1-distance/0.015,0,1)
+        rgb = shadow .* ((18,67,84) .* (1-t) .+ (161,215,181) .* t)
+        return rgbx(round.(UInt8,rgb)...,255)
     end
 end
 ````
@@ -91,6 +99,9 @@ The axis labels stay upright while their anchors move with the orbit.
 
 ````@example surface_plot
 angles = [20,35,50,65,80,95,110,125,140]
+"""Place the perspective camera at the selected orbit angle."""
+orbit_camera(angle) = S.Camera((5cosd(angle),3.4,5sind(angle)),(0,-0.05,0),(0,1,0);fovy=0.71)
+
 """Project a world-space point into the plot viewport, centered at (290,205)."""
 function plot_point(camera,point)
     delta = point .- camera.eye
@@ -106,9 +117,9 @@ function gridline!(e,camera,a,b)
 end
 
 """Compose the lit mesh, projected axes, captured font labels and an orbit control."""
-function plot_view(i)
-    camera = S.Camera((5cosd(angles[i]),3.4,5sind(angles[i])),(0,-0.05,0),(0,1,0);fovy=0.71)
-    image = wave_image(camera)
+function plot_view(i,renderer,target)
+    camera = orbit_camera(angles[i])
+    image = wave_image(camera,renderer,target)
     drawing(size=(580,418)) do e
         font = resource!(e,:font,Workshop.face)
         rectangle!(e,0,0,580,418;fill=ink(0xfafbf7))
@@ -120,7 +131,7 @@ function plot_view(i)
             gridline!(e,camera,(-1.6,-0.73,t),(1.6,-0.73,t))
         end
         configure!(e;sampling=:linear)
-        w = 280*384/232
+        w = 280*mesh_extent[1]/mesh_extent[2]
         draw_image!(e,resource!(e,image),(290-w/2,65,w,280))
         # Anchor the height axis at the leftmost floor corner in this view.
         corners = [(x,-0.73,z) for x in (-1.6,1.6) for z in (-1.6,1.6)]
@@ -153,12 +164,30 @@ end
 Drag the thumb or press an arrow key while the slider is focused. Each stop
 selects a different depth-tested camera view. Change the height function to
 explore another surface, then rerun the mesh and view cells.
+A native Vulkan window uses Vulkan for the mesh depth pass. The browser
+export computes those planes on the CPU and bundles each orbit frame for
+offline playback. Both paths place the same shaped labels over the mesh.
 
 ````@example surface_plot
 plot_controls = [widget("Camera azimuth",:range,(97,358,382,44),length(angles))]
-plot_app = application("Wave surface",collect(eachindex(angles)),plot_controls,plot_view,
-                       (_,_,stop)->stop,(state,_)->state)
-explore(plot_app,"surface-plot")
+
+"""Build all orbit frames on one scene surface and release it before playback."""
+function orbit_application(renderer)
+    target = make_surface(renderer,mesh_extent)
+    try
+        application("Wave surface",collect(eachindex(angles)),plot_controls,
+                    i->plot_view(i,renderer,target),(_,_,stop)->stop,(state,_)->state)
+    finally
+        close(target)
+    end
+end
+
+host = Symbol(get(ENV,"VELLUM_TUTORIAL_HOST","browser"))
+renderer = Symbol(get(ENV,"VELLUM_TUTORIAL_RENDERER",host===:browser ? "webgl2" : "cpu"))
+native_vulkan = host in (:desktop,:x11,:wayland) && renderer in (:vulkan,:vulkan_queue)
+scene_renderer = native_vulkan ? S.SceneVulkan(faces=512) : S.SceneCPU(faces=512)
+plot_app = orbit_application(scene_renderer)
+explore(plot_app,"surface-plot";host,renderer)
 ````
 
 ```@raw html

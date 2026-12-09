@@ -14,6 +14,17 @@ function canvas_identity()
 end
 
 """
+    canvas_dimensions(size)
+
+Return two positive finite logical dimensions for a new or resized canvas.
+"""
+function canvas_dimensions(size::Tuple{Real,Real})
+    dimensions = map(nonnegative,size)
+    all(>(0),dimensions) || model_error(:invalid_input, "canvas dimensions must be positive")
+    return dimensions
+end
+
+"""
     Canvas(; size)
 
 Create editable retained drawing state with positive finite logical dimensions.
@@ -37,8 +48,7 @@ mutable struct Canvas
     lock::ReentrantLock
     changes::CanvasChanges
     function Canvas(; size::Tuple{Real,Real})
-        dimensions = map(nonnegative,size)
-        all(>(0),dimensions) || model_error(:invalid_input, "canvas dimensions must be positive")
+        dimensions = canvas_dimensions(size)
         id = canvas_identity()
         return new(Frame(1,id,0,dimensions,SceneNodes(nothing),()),0,0,Dict{UInt64,UInt64}(),
             false,ReentrantLock(),CanvasChanges(id,0,0,()))
@@ -155,17 +165,20 @@ function snapshot(canvas::Canvas)
 end
 
 """
-    transaction!(callback, canvas::Canvas)
+    transaction!(callback, canvas::Canvas; size=nothing)
 
 Run `callback(edit)` with an active `CanvasEdit` and return its result.
 Publish the revision only after the callback and validation succeed. A
 nested transaction on the same canvas raises `ModelError`. Callback and
-model errors propagate, leaving the committed canvas revision intact.
+model errors propagate, leaving the committed canvas revision intact. Supply two
+positive finite logical dimensions to publish a resize and its layout edits in
+the same revision. The canvas and its existing node IDs keep their identities.
 """
-function transaction!(callback, canvas::Canvas)
+function transaction!(callback, canvas::Canvas; size::Union{Nothing,Tuple{Real,Real}}=nothing)
     lock(canvas.lock) do
         canvas.editing && model_error(:invalid_state, "nested transaction on the same canvas")
         old = canvas.frame
+        dimensions = size === nothing ? old.size : canvas_dimensions(size)
         edit = CanvasEdit(old.canvas,old.nodes,old.resources,
                           canvas.resource_revisions,
                           DrawingState(),DrawingState[],canvas.next_node,canvas.next_resource,true)
@@ -174,9 +187,11 @@ function transaction!(callback, canvas::Canvas)
             result = callback(edit)
             isempty(edit.stack) || model_error(:invalid_state, "unbalanced saved state")
             revision = next_revision(old.revision)
-            frame = Frame(1,old.canvas,revision,old.size,SceneNodes(edit.nodes.root),Tuple(edit.resources))
+            frame = Frame(1,old.canvas,revision,dimensions,SceneNodes(edit.nodes.root),Tuple(edit.resources))
             before = node_buffer(old.nodes)
-            committed = CanvasChanges(old.canvas,old.revision,revision,node_changes(edit,before.root))
+            resized = dimensions == old.size ? nothing :
+                (0.0,0.0,max(old.size[1],dimensions[1]),max(old.size[2],dimensions[2]))
+            committed = CanvasChanges(old.canvas,old.revision,revision,node_changes(edit,before.root),resized)
             canvas.frame = frame
             canvas.next_node,canvas.next_resource = edit.next_node,edit.next_resource
             canvas.resource_revisions = edit.resource_revisions
@@ -251,9 +266,35 @@ See also [`with_state`](@ref).
 """
 function configure!(edit::CanvasEdit; kwargs...)
     active_edit(edit)
-    state = DrawingState(; merge(state_values(edit.state),(;kwargs...))...)
-    edit.state = state
-    return state
+    edit.state = _configure_state(edit.state, (; kwargs...))
+    return edit.state
+end
+
+"""
+    _configure_state(state::DrawingState, kw::NamedTuple{K})
+
+Rebuild a validated drawing state overriding only the fields present in `kw`.
+The generated call passes every field statically: overridden fields come from
+`kw`, the rest from `state` — no `state_values` NamedTuple, no `merge` and no
+dynamic keyword splat, and no boxed paint fields. Unknown field names are
+rejected when the method generates, preserving the keyword-call error for bad
+names. Validation still runs through the `DrawingState` inner constructor, so
+an invalid value raises before the assignment and the previous state survives.
+"""
+@generated function _configure_state(state::DrawingState, kw::NamedTuple{K}) where {K}
+    fields = fieldnames(DrawingState)
+    # In a generated function over NamedTuple{K}, K binds to the key tuple
+    # instance (:fill, :opacity, ...), not to a tuple type.
+    names = K
+    for name in names
+        name in fields || throw(ArgumentError("unknown drawing-state field $name"))
+    end
+    assigns = map(fields) do field
+        qf = QuoteNode(field)
+        value = field in names ? Expr(:., :kw, qf) : Expr(:call, :getfield, :state, qf)
+        Expr(:(=), field, value)
+    end
+    return :(DrawingState(; $(assigns...)))
 end
 
 """
@@ -448,13 +489,21 @@ function draw_image!(edit::CanvasEdit, reference::ResourceRef, destination::Tupl
     return append_operation!(edit,ImageRegion(reference,src,region(destination),edit.state))
 end
 
-function text_glyphs(content::String, glyphs::Tuple)
+function validate_text_glyphs(content::String, glyphs::Tuple)
     isvalid(content) || model_error(:invalid_input, "text is not valid UTF-8")
-    all(g -> g isa Tuple && length(g) == 4 && g[1] isa Integer && 0 <= g[1] <= typemax(UInt32) &&
-             g[4] isa Integer && 0 <= g[4] <= typemax(UInt32) &&
-             g[4] < ncodeunits(content) && isvalid(content,Int(g[4])+1) &&
-             g[2] isa Real && g[3] isa Real &&
-             isfinite(g[2]) && isfinite(g[3]), glyphs) || model_error(:invalid_input, "invalid glyph/cluster data")
+    for i in 1:length(glyphs)
+        g = glyphs[i]
+        g isa Tuple && length(g) == 4 && g[1] isa Integer && 0 <= g[1] <= typemax(UInt32) &&
+            g[4] isa Integer && 0 <= g[4] <= typemax(UInt32) &&
+            g[4] < ncodeunits(content) && isvalid(content,Int(g[4])+1) &&
+            g[2] isa Real && g[3] isa Real &&
+            isfinite(g[2]) && isfinite(g[3]) || model_error(:invalid_input, "invalid glyph/cluster data")
+    end
+    return nothing
+end
+
+function text_glyphs(content::String, glyphs::Tuple)
+    validate_text_glyphs(content, glyphs)
     return map(g -> (UInt32(g[1]),logical(g[2]),logical(g[3]),UInt32(g[4])),glyphs)
 end
 
@@ -462,6 +511,7 @@ text_feature_tag(tag::Symbol) = ncodeunits(String(tag)) == 4 &&
     all(c -> 'a' <= c <= 'z' || 'A' <= c <= 'Z',String(tag))
 
 function text_features(features::Tuple)
+    isempty(features) && return ()
     seen = Set{Symbol}()
     return map(features) do feature
         if feature isa Symbol
@@ -482,15 +532,37 @@ end
 
 function validate_text_fonts(primary, fallbacks::Tuple, resources, canvas::UInt64)
     primary === nothing && model_error(:invalid_state,"text requires a font resource")
-    seen = Set{ResourceRef}()
-    for reference in (primary,fallbacks...)
-        reference isa ResourceRef && reference.canvas == canvas && reference.kind === :font &&
-            reference.id > 0 && reference.revision > 0 ||
-            model_error(:invalid_input,"invalid text font reference canvas or kind")
-        reference in seen && model_error(:invalid_input,"duplicate text font reference")
-        push!(seen,reference)
-        resolve_resource(resources,reference) isa FontData ||
-            model_error(:invalid_input,"invalid font payload")
+    primary isa ResourceRef && primary.canvas == canvas && primary.kind === :font &&
+        primary.id > 0 && primary.revision > 0 ||
+        model_error(:invalid_input,"invalid text font reference canvas or kind")
+    resolve_resource(resources,primary) isa FontData ||
+        model_error(:invalid_input,"invalid font payload")
+    n = length(fallbacks)
+    if n <= 8
+        for i in 1:n
+            reference = fallbacks[i]
+            reference isa ResourceRef && reference.canvas == canvas && reference.kind === :font &&
+                reference.id > 0 && reference.revision > 0 ||
+                model_error(:invalid_input,"invalid text font reference canvas or kind")
+            reference == primary && model_error(:invalid_input,"duplicate text font reference")
+            for j in 1:i-1
+                reference == fallbacks[j] && model_error(:invalid_input,"duplicate text font reference")
+            end
+            resolve_resource(resources,reference) isa FontData ||
+                model_error(:invalid_input,"invalid font payload")
+        end
+    else
+        seen = Set{ResourceRef}()
+        push!(seen,primary)
+        for reference in fallbacks
+            reference isa ResourceRef && reference.canvas == canvas && reference.kind === :font &&
+                reference.id > 0 && reference.revision > 0 ||
+                model_error(:invalid_input,"invalid text font reference canvas or kind")
+            reference in seen && model_error(:invalid_input,"duplicate text font reference")
+            push!(seen,reference)
+            resolve_resource(resources,reference) isa FontData ||
+                model_error(:invalid_input,"invalid font payload")
+        end
     end
     return nothing
 end

@@ -1,4 +1,4 @@
-"""Construct the portable conformance scene used by the CPU and interactive browser tests."""
+"""Construct the portable conformance scene with a shaped run pinned for offline replay."""
 function drawing_contract_frame()
     storage = Vellum.ImageStorage
     # Two rows of red and blue pixels, with padding before, between, and after them.
@@ -23,7 +23,11 @@ function drawing_contract_frame()
             draw_image!(edit,resource!(edit,source),(48,2,16,16))
             font = resource!(edit,:font,FontData("Liberation Sans",read(joinpath(@__DIR__,"LiberationSans-Regular.ttf"))))
             configure!(edit;font,font_size=16,fill=Solid(0,0,0))
-            Vellum.capture_text!(edit,"AV",(66,22))
+            # Captured from the bundled Liberation Sans face at 16 logical pixels.
+            with_group(edit) do child
+                draw_text!(child,"AV",(66,22);
+                    glyphs=((0x24,0.0,0.0,0),(0x39,9.484375,0.0,1)))
+            end
         end
     finally
         close(source)
@@ -36,3 +40,6 @@ drawing_contract_probes() = (
     (26,14,rgbx(255,255,255,255)), (32,14,rgbx(0,255,0,255)),
     (54,5,rgbx(255,0,0,255)), (54,15,rgbx(0,0,255,255)),
 )
+
+"""Pin partial green curve coverage at logical (37, 3) at both physical scales."""
+drawing_contract_edge(scale) = (37,3, scale == 1 ? rgbx(112,255,112,255) : rgbx(159,255,159,255))

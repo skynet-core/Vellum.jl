@@ -1,28 +1,22 @@
-# ---------- context (T005 + T007b mask/layer) ----------
-# Upstream: pixie/contexts.nim -- Context state (L17-48),
-# newContext (L53-80), state/save/saveLayer/restore (L73-137),
-# path command wrappers (L261-365), fill/stroke (L139-177, L365-423) and
-# the rect operations (L425-467), clip (L384-408),
-# setTransform/getTransform/transform/translate/scale/rotate/resetTransform
-# (L521-558, all post-multiply: downstream applied first), strokeSegment
-# (L709-720).
-# Documented deviations:
-# - `restore` with an empty stack raises ArgumentError (upstream is a no-op);
-# - fillStyle/strokeStyle accept Paint | ColorRGB | ColorRGBA | ColorRGBX |
-#   hex String (upstream's parseSomePaint set) and are converted at draw
-#   time, so an invalid string raises on fill/stroke, not at assignment;
-# - Clips capture the current transform, rather than upstream's identity.
-# The field is named `mat`, as upstream; getTransform/setTransform/
-# resetTransform are the accessors. lineDash and the text state landed
-# with T009 (text drawing needs both); upstream `ContextState` saves
-# font/fontSize/textAlign/lineDash; Vellum also saves textBaseline.
+# ---------- drawing context ----------
+# Transforms are post-multiplied. Clips capture the transform at clip time.
+# Fill and stroke styles are converted at draw time. Restoring an empty
+# state stack raises ArgumentError.
 
+"""
+    SomePaint
+
+Accepted fill and stroke style values. A context resolves strings and color
+values to Paint when drawing.
+"""
 const SomePaint = Union{Paint, ColorRGB, ColorRGBA, ColorRGBX, String}
 
 """
-Saved context state (upstream `ContextState`): `mask` is copied on save
-(upstream `state()`); `layer` is the layer reference active at save time.
-All text state, including textBaseline, is restored.
+    ContextState
+
+Saved drawing state. The mask and dash vector are copies, and the layer is
+retained by reference. Text settings, including the baseline, are restored with
+the state.
 """
 struct ContextState
     fillStyle::SomePaint
@@ -42,9 +36,12 @@ struct ContextState
     lineDash::Vector{Float32}
 end
 
-"""Minimal drawing context (upstream `newContext`): opaque-black solid
-fill/stroke, globalAlpha 1, lineWidth 1, miterLimit 10, ButtCap/MiterJoin,
-identity transform, empty path, no mask/layer; stateStack holds saves."""
+"""
+    Context
+
+Immediate drawing state over a caller-owned image. Paint, transforms, clips and
+text settings initialize to the defaults used by `Context(image)`.
+"""
 mutable struct Context
     image::Image
     fillStyle::SomePaint
@@ -67,6 +64,12 @@ mutable struct Context
     typefaces::Dict{String,Typeface} # ctx.font -> loaded typeface cache
 end
 
+"""
+    Context(image::Image)
+
+Borrow `image` as the immediate drawing target and initialize its painter
+state.
+"""
 function Context(image::Image)
     return Context(
         image,
@@ -90,12 +93,21 @@ function Context(image::Image)
         Dict{String,Typeface}())
 end
 
-"""Context over a new image (upstream `newContext(width, height)`)."""
+"""
+    Context(width::Int, height::Int)
+
+Allocate a new image with the given width and height in pixels and return its
+drawing context.
+"""
 Context(width::Int, height::Int) = Context(newImage(width, height))
 
 # ---------- state ----------
 
-"""Capture the current state, retaining its layer and copying its clip mask."""
+"""
+    _ctxState(ctx::Context)
+
+Capture the current state, retaining its layer and copying its clip mask.
+"""
 function _ctxState(ctx::Context)
     return ContextState(
         ctx.fillStyle, ctx.strokeStyle, ctx.globalAlpha,
@@ -107,10 +119,10 @@ function _ctxState(ctx::Context)
 end
 
 """
-Push the current state onto the stack (upstream `save`). As upstream, the
-solid paints are copied after the push, so mutating a later-assigned Paint
-does not rewrite stored state (and editing the original after `save` does
-not either); the mask image is copied on save.
+    save(ctx::Context)
+
+Save the drawing state, then copy active paints so later edits stay local. The
+saved state has its own copy of the clip mask.
 """
 function save(ctx::Context)
     push!(ctx.stateStack, _ctxState(ctx))
@@ -124,9 +136,10 @@ function save(ctx::Context)
 end
 
 """
-Push the current state and start drawing on a fresh full-size layer
-(upstream `saveLayer`, which stores the layer *reference* then replaces
-`ctx.layer`); `restore` composites the layer back.
+    saveLayer(ctx::Context)
+
+Save the current state and start a fresh full-size layer. `restore` composites
+the layer back onto the previous target.
 """
 function saveLayer(ctx::Context)
     layer = newImage(ctx.image.width, ctx.image.height)
@@ -136,10 +149,11 @@ function saveLayer(ctx::Context)
 end
 
 """
-Pop the most recent state (deviation: an empty stack raises `ArgumentError`;
-upstream no-ops). The path is not part of the saved state, as upstream
-(L111-137): a popped layer first gets the popped state's mask applied, then
-is drawn onto the restored layer (or the root image).
+    restore(ctx::Context)
+
+Restore the most recent drawing state and leave the current path in place.
+Apply the saved mask to any completed layer before compositing it. An empty
+stack raises `ArgumentError`.
 """
 function restore(ctx::Context)
     isempty(ctx.stateStack) &&
@@ -175,28 +189,42 @@ function restore(ctx::Context)
     return nothing
 end
 
-# ---------- transforms (post-multiply, upstream order) ----------
 
-"""Current transform matrix (upstream `getTransform`)."""
+"""
+    getTransform(ctx::Context)
+
+Current transform matrix.
+"""
 getTransform(ctx::Context) = ctx.mat
 
-"""Override the transform (upstream `setTransform`)."""
+"""
+    setTransform(ctx::Context, m::Mat3)
+
+Override the transform.
+"""
 function setTransform(ctx::Context, m::Mat3)
     ctx.mat = m
     return nothing
 end
 
-"""Reset to the identity (upstream `resetTransform`)."""
+"""
+    resetTransform(ctx::Context)
+
+Reset to the identity.
+"""
 function resetTransform(ctx::Context)
     ctx.mat = mat3()
     return nothing
 end
 
-# ---------- point-in-path (upstream contexts.nim isPointInPath) ----------
 
+"""
+    _ctxPathShapes(ctx::Context, path::Path)
+
+Flatten the path for the current transform’s pixel scale and return its
+contours in canvas coordinates for hit testing.
+"""
 function _ctxPathShapes(ctx::Context, path::Path)
-    # Upstream fillOverlaps: shapes = commandsToShapes(true, pixelScale),
-    # then transformed by the CTM.
     shapes = commandsToShapes(path, true, pixelScale(ctx.mat))
     if ctx.mat != mat3()
         for s in shapes
@@ -208,113 +236,265 @@ function _ctxPathShapes(ctx::Context, path::Path)
     return shapes
 end
 
-"""Upstream `isPointInPath(ctx, path, pos, windingRule = NonZero)`."""
+"""
+    isPointInPath(ctx::Context, path::Path, pos::Vec2, windingRule = NonZero)
+
+Test the supplied canvas position against the supplied path after the context
+transform, using the specified winding rule.
+"""
 function isPointInPath(ctx::Context, path::Path, pos::Vec2,
     windingRule = NonZero)
     return overlaps(_ctxPathShapes(ctx, path), pos, windingRule)
 end
 
+"""
+    isPointInPath(ctx::Context, path::Path, x::Float32, y::Float32, windingRule = NonZero)
+
+Test the supplied canvas position against the supplied path after the context
+transform, using the specified winding rule.
+"""
 isPointInPath(ctx::Context, path::Path, x::Float32, y::Float32,
     windingRule = NonZero) =
     isPointInPath(ctx, path, Vec2(x, y), windingRule)
+"""
+    isPointInPath(ctx::Context, path::Path, x::Real, y::Real, windingRule = NonZero)
+
+Test the supplied canvas position against the supplied path after the context
+transform, using the specified winding rule.
+"""
 isPointInPath(ctx::Context, path::Path, x::Real, y::Real, windingRule = NonZero) = # T014
     isPointInPath(ctx, path, Vec2(Float32(x), Float32(y)), windingRule)
 
+"""
+    isPointInPath(ctx::Context, pos::Vec2, windingRule = NonZero)
+
+Test the supplied canvas position against the current path after the context
+transform, using the specified winding rule.
+"""
 isPointInPath(ctx::Context, pos::Vec2, windingRule = NonZero) =
     isPointInPath(ctx, ctx.path, pos, windingRule)
 
+"""
+    isPointInPath(ctx::Context, x::Float32, y::Float32, windingRule = NonZero)
+
+Test the supplied canvas position against the current path after the context
+transform, using the specified winding rule.
+"""
 isPointInPath(ctx::Context, x::Float32, y::Float32, windingRule = NonZero) =
     isPointInPath(ctx, ctx.path, Vec2(x, y), windingRule)
+"""
+    isPointInPath(ctx::Context, x::Real, y::Real, windingRule = NonZero)
+
+Test the supplied canvas position against the current path after the context
+transform, using the specified winding rule.
+"""
 isPointInPath(ctx::Context, x::Real, y::Real, windingRule = NonZero) = # T014
     isPointInPath(ctx, ctx.path, Vec2(Float32(x), Float32(y)), windingRule)
 
-"""`ctx.mat = ctx.mat * m` -- the new matrix is applied to points first
-(upstream `transform`)."""
+"""
+    transform(ctx::Context, m::Mat3)
+
+Post-multiply the current drawing transform by the supplied affine matrix.
+"""
 function transform(ctx::Context, m::Mat3)
     ctx.mat = ctx.mat * m
     return nothing
 end
 
+"""
+    translate(ctx::Context, v::Vec2)
+
+Post-multiply the current drawing transform by a translation in canvas units.
+"""
 function translate(ctx::Context, v::Vec2)
     ctx.mat = ctx.mat * translate(v)
     return nothing
 end
 
+"""
+    translate(ctx::Context, x::Float32, y::Float32)
+
+Post-multiply the current drawing transform by a translation in canvas units.
+"""
 translate(ctx::Context, x::Float32, y::Float32) =
     translate(ctx, Vec2(x, y))
+"""
+    translate(ctx::Context, x::Real, y::Real)
+
+Post-multiply the current drawing transform by a translation in canvas units.
+"""
 translate(ctx::Context, x::Real, y::Real) = translate(ctx, Vec2(x, y)) # T014
 
+"""
+    scale(ctx::Context, v::Vec2)
+
+Post-multiply the current drawing transform by the supplied axis scale factors.
+"""
 function scale(ctx::Context, v::Vec2)
     ctx.mat = ctx.mat * scale(v)
     return nothing
 end
 
+"""
+    scale(ctx::Context, x::Float32, y::Float32)
+
+Post-multiply the current drawing transform by the supplied axis scale factors.
+"""
 scale(ctx::Context, x::Float32, y::Float32) =
     scale(ctx, Vec2(x, y))
+"""
+    scale(ctx::Context, x::Real, y::Real)
+
+Post-multiply the current drawing transform by the supplied axis scale factors.
+"""
 scale(ctx::Context, x::Real, y::Real) = scale(ctx, Vec2(x, y)) # T014
 
-"""`ctx.mat = ctx.mat * rotate(angle)` (upstream `rotate`, radians)."""
+"""
+    rotate(ctx::Context, angle::Float32)
+
+Post-multiply the current drawing transform by a rotation by `angle` radians.
+"""
 function rotate(ctx::Context, angle::Float32)
     ctx.mat = ctx.mat * rotate(angle)
     return nothing
 end
-"""Ordinary-number form (T014); the `Vec2` wrappers below convert the same way."""
+"""
+    rotate(ctx::Context, angle::Real)
+
+Post-multiply the current drawing transform by a rotation by `angle` radians.
+"""
 rotate(ctx::Context, angle::Real) = rotate(ctx, Float32(angle))
 
 # ---------- path command wrappers ----------
 
-"""Start a new path by emptying the sub-path list (upstream `beginPath`)."""
+"""
+    beginPath(ctx::Context)
+
+Replace the current path with an empty one.
+"""
 function beginPath(ctx::Context)
     ctx.path = newPath()
     return nothing
 end
 
+"""
+    moveTo(ctx::Context, v::Vec2)
+
+Start a new subpath at the supplied point in canvas units.
+"""
 function moveTo(ctx::Context, v::Vec2)
     moveTo(ctx.path, v)
     return nothing
 end
 
+"""
+    moveTo(ctx::Context, x::Float32, y::Float32)
+
+Start a new subpath at the supplied point in canvas units.
+"""
 moveTo(ctx::Context, x::Float32, y::Float32) =
     moveTo(ctx, Vec2(x, y))
+"""
+    moveTo(ctx::Context, x::Real, y::Real)
+
+Start a new subpath at the supplied point in canvas units.
+"""
 moveTo(ctx::Context, x::Real, y::Real) = moveTo(ctx, Vec2(x, y)) # T014
 
+"""
+    lineTo(ctx::Context, v::Vec2)
+
+Append a straight segment from the current point to the supplied endpoint.
+"""
 function lineTo(ctx::Context, v::Vec2)
     lineTo(ctx.path, v)
     return nothing
 end
 
+"""
+    lineTo(ctx::Context, x::Float32, y::Float32)
+
+Append a straight segment from the current point to the supplied endpoint.
+"""
 lineTo(ctx::Context, x::Float32, y::Float32) =
     lineTo(ctx, Vec2(x, y))
+"""
+    lineTo(ctx::Context, x::Real, y::Real)
+
+Append a straight segment from the current point to the supplied endpoint.
+"""
 lineTo(ctx::Context, x::Real, y::Real) = lineTo(ctx, Vec2(x, y)) # T014
 
+"""
+    bezierCurveTo(ctx::Context, c1::Vec2, c2::Vec2, to::Vec2)
+
+Append a cubic Bézier segment with two controls and an endpoint in canvas
+units.
+"""
 function bezierCurveTo(ctx::Context, c1::Vec2, c2::Vec2, to::Vec2)
     bezierCurveTo(ctx.path, c1, c2, to)
     return nothing
 end
 
+"""
+    bezierCurveTo(ctx::Context, c1x::Float32, c1y::Float32, c2x::Float32, c2y::Float32, x::Float32, y::Float32)
+
+Append a cubic Bézier segment with two controls and an endpoint in canvas
+units.
+"""
 function bezierCurveTo(
     ctx::Context, c1x::Float32, c1y::Float32, c2x::Float32, c2y::Float32,
     x::Float32, y::Float32
 )
     return bezierCurveTo(ctx, Vec2(c1x, c1y), Vec2(c2x, c2y), Vec2(x, y))
 end
+"""
+    bezierCurveTo(ctx::Context, c1x::Real, c1y::Real, c2x::Real, c2y::Real, x::Real, y::Real)
+
+Append a cubic Bézier segment with two controls and an endpoint in canvas
+units.
+"""
 bezierCurveTo(ctx::Context, c1x::Real, c1y::Real, c2x::Real, c2y::Real,
     x::Real, y::Real) = # T014
     bezierCurveTo(ctx, Vec2(c1x, c1y), Vec2(c2x, c2y), Vec2(x, y))
 
+"""
+    quadraticCurveTo(ctx::Context, c::Vec2, to::Vec2)
+
+Append a quadratic Bézier segment with one control and an endpoint in canvas
+units.
+"""
 function quadraticCurveTo(ctx::Context, c::Vec2, to::Vec2)
     quadraticCurveTo(ctx.path, c, to)
     return nothing
 end
 
+"""
+    quadraticCurveTo(ctx::Context, cpx::Float32, cpy::Float32, x::Float32, y::Float32)
+
+Append a quadratic Bézier segment with one control and an endpoint in canvas
+units.
+"""
 function quadraticCurveTo(
     ctx::Context, cpx::Float32, cpy::Float32, x::Float32, y::Float32
 )
     return quadraticCurveTo(ctx, Vec2(cpx, cpy), Vec2(x, y))
 end
+"""
+    quadraticCurveTo(ctx::Context, cpx::Real, cpy::Real, x::Real, y::Real)
+
+Append a quadratic Bézier segment with one control and an endpoint in canvas
+units.
+"""
 quadraticCurveTo(ctx::Context, cpx::Real, cpy::Real, x::Real, y::Real) = # T014
     quadraticCurveTo(ctx, Vec2(cpx, cpy), Vec2(x, y))
 
+"""
+    arc(ctx::Context, x::Float32, y::Float32, r::Float32, a0::Float32, a1::Float32; ccw::Bool = false)
+
+Append a circular arc with center and radius in canvas units. Interpret the
+angle endpoints in radians and `ccw` as the counterclockwise direction flag.
+"""
 function arc(
     ctx::Context, x::Float32, y::Float32, r::Float32, a0::Float32, a1::Float32;
     ccw::Bool = false
@@ -322,14 +502,32 @@ function arc(
     arc(ctx.path, x, y, r, a0, a1; ccw = ccw)
     return nothing
 end
+"""
+    arc(ctx::Context, x::Real, y::Real, r::Real, a0::Real, a1::Real; ccw::Bool = false)
+
+Append a circular arc with center and radius in canvas units. Interpret the
+angle endpoints in radians and `ccw` as the counterclockwise direction flag.
+"""
 arc(ctx::Context, x::Real, y::Real, r::Real, a0::Real, a1::Real; ccw::Bool = false) = # T014
     arc(ctx.path, x, y, r, a0, a1; ccw = ccw)
 
+"""
+    arc(ctx::Context, pos::Vec2, r::Float32, a::Vec2; ccw::Bool = false)
+
+Append a circular arc with center and radius in canvas units. Interpret the
+angle endpoints in radians and `ccw` as the counterclockwise direction flag.
+"""
 function arc(ctx::Context, pos::Vec2, r::Float32, a::Vec2; ccw::Bool = false)
     arc(ctx.path, pos, r, a; ccw = ccw)
     return nothing
 end
 
+"""
+    arcTo(ctx::Context, x1::Float32, y1::Float32, x2::Float32, y2::Float32, radius::Float32)
+
+Append lines and an arc tangent to the given corner segments. The radius is in
+canvas units.
+"""
 function arcTo(
     ctx::Context, x1::Float32, y1::Float32, x2::Float32, y2::Float32,
     radius::Float32
@@ -337,47 +535,103 @@ function arcTo(
     arcTo(ctx.path, x1, y1, x2, y2, radius)
     return nothing
 end
+"""
+    arcTo(ctx::Context, x1::Real, y1::Real, x2::Real, y2::Real, radius::Real)
+
+Append lines and an arc tangent to the given corner segments. The radius is in
+canvas units.
+"""
 arcTo(ctx::Context, x1::Real, y1::Real, x2::Real, y2::Real, radius::Real) = # T014
     arcTo(ctx.path, x1, y1, x2, y2, radius)
 
+"""
+    arcTo(ctx::Context, a::Vec2, b::Vec2, r::Float32)
+
+Append lines and an arc tangent to the given corner segments. The radius is in
+canvas units.
+"""
 function arcTo(ctx::Context, a::Vec2, b::Vec2, r::Float32)
     arcTo(ctx.path, a, b, r)
     return nothing
 end
 
+"""
+    closePath(ctx::Context)
+
+Close the current subpath and move its cursor to its starting point.
+"""
 function closePath(ctx::Context)
     closePath(ctx.path)
     return nothing
 end
 
+"""
+    rect(ctx::Context, r::Rect)
+
+Append the rectangle as a closed subpath in canvas coordinates.
+"""
 function rect(ctx::Context, r::Rect)
     rect(ctx.path, r)
     return nothing
 end
 
+"""
+    rect(ctx::Context, x::Float32, y::Float32, w::Float32, h::Float32)
+
+Append the rectangle as a closed subpath in canvas coordinates.
+"""
 function rect(ctx::Context, x::Float32, y::Float32, w::Float32, h::Float32)
     rect(ctx.path, x, y, w, h)
     return nothing
 end
+"""
+    rect(ctx::Context, x::Real, y::Real, w::Real, h::Real)
+
+Append the rectangle as a closed subpath in canvas coordinates.
+"""
 function rect(ctx::Context, x::Real, y::Real, w::Real, h::Real)
     rect(ctx.path, x, y, w, h)
     return nothing
 end
 
+"""
+    ellipse(ctx::Context, c::Vec2, rx::Float32, ry::Float32)
+
+Append a closed ellipse with its center and horizontal and vertical radii in
+canvas units.
+"""
 function ellipse(ctx::Context, c::Vec2, rx::Float32, ry::Float32)
     ellipse(ctx.path, c, rx, ry)
     return nothing
 end
 
+"""
+    ellipse(ctx::Context, x::Float32, y::Float32, rx::Float32, ry::Float32)
+
+Append a closed ellipse with its center and horizontal and vertical radii in
+canvas units.
+"""
 function ellipse(ctx::Context, x::Float32, y::Float32, rx::Float32, ry::Float32)
     ellipse(ctx.path, x, y, rx, ry)
     return nothing
 end
+"""
+    ellipse(ctx::Context, x::Real, y::Real, rx::Real, ry::Real)
+
+Append a closed ellipse with its center and horizontal and vertical radii in
+canvas units.
+"""
 function ellipse(ctx::Context, x::Real, y::Real, rx::Real, ry::Real)
     ellipse(ctx.path, x, y, rx, ry)
     return nothing
 end
 
+"""
+    roundedRect(ctx::Context, x::Float32, y::Float32, w::Float32, h::Float32, nw::Float32, ne::Float32, se::Float32, sw::Float32)
+
+Append a closed rectangle with northwest, northeast, southeast, and southwest
+corner radii in canvas units.
+"""
 function roundedRect(
     ctx::Context, x::Float32, y::Float32, w::Float32, h::Float32,
     nw::Float32, ne::Float32, se::Float32, sw::Float32
@@ -386,12 +640,24 @@ function roundedRect(
     return nothing
 end
 
+"""
+    roundedRect(ctx::Context, r::Rect, nw::Float32, ne::Float32, se::Float32, sw::Float32)
+
+Append a closed rectangle with northwest, northeast, southeast, and southwest
+corner radii in canvas units.
+"""
 function roundedRect(
     ctx::Context, r::Rect, nw::Float32, ne::Float32, se::Float32, sw::Float32
 )
     roundedRect(ctx.path, r, nw, ne, se, sw)
     return nothing
 end
+"""
+    roundedRect(ctx::Context, x::Real, y::Real, w::Real, h::Real, nw::Real, ne::Real, se::Real, sw::Real)
+
+Append a closed rectangle with northwest, northeast, southeast, and southwest
+corner radii in canvas units.
+"""
 function roundedRect(
     ctx::Context, x::Real, y::Real, w::Real, h::Real, nw::Real, ne::Real,
     se::Real, sw::Real
@@ -400,29 +666,62 @@ function roundedRect(
     return nothing
 end
 
+"""
+    circle(ctx::Context, cx::Float32, cy::Float32, r::Float32)
+
+Append a closed circle using the specified center and radius in canvas units.
+"""
 function circle(ctx::Context, cx::Float32, cy::Float32, r::Float32)
     circle(ctx.path, cx, cy, r)
     return nothing
 end
+"""
+    circle(ctx::Context, cx::Real, cy::Real, r::Real)
+
+Append a closed circle using the specified center and radius in canvas units.
+"""
 function circle(ctx::Context, cx::Real, cy::Real, r::Real)
     circle(ctx.path, cx, cy, r)
     return nothing
 end
 
+"""
+    circle(ctx::Context, c::Circle)
+
+Append a closed circle using the specified center and radius in canvas units.
+"""
 function circle(ctx::Context, c::Circle)
     circle(ctx.path, c)
     return nothing
 end
 
+"""
+    polygon(ctx::Context, x::Float32, y::Float32, size::Float32, sides::Int)
+
+Append a closed regular polygon with the requested center, radius, and number
+of sides.
+"""
 function polygon(ctx::Context, x::Float32, y::Float32, size::Float32, sides::Int)
     polygon(ctx.path, x, y, size, sides)
     return nothing
 end
+"""
+    polygon(ctx::Context, x::Real, y::Real, size::Real, sides::Int)
+
+Append a closed regular polygon with the requested center, radius, and number
+of sides.
+"""
 function polygon(ctx::Context, x::Real, y::Real, size::Real, sides::Int)
     polygon(ctx.path, x, y, size, sides)
     return nothing
 end
 
+"""
+    polygon(ctx::Context, pos::Vec2, size::Float32, sides::Int)
+
+Append a closed regular polygon with the requested center, radius, and number
+of sides.
+"""
 function polygon(ctx::Context, pos::Vec2, size::Float32, sides::Int)
     polygon(ctx.path, pos, size, sides)
     return nothing
@@ -431,6 +730,13 @@ end
 # ---------- drawing ----------
 
 # Discard an implicit drawing layer when painting or opacity adjustment fails.
+"""
+    _withDrawingLayer(draw!, ctx::Context, opacity=1f0)
+
+Run the drawing callback in an isolated context layer, optionally apply
+opacity, and composite on success. On failure discard the layer and restore the
+saved state.
+"""
 function _withDrawingLayer(draw!, ctx::Context, opacity=1f0)
     saveLayer(ctx)
     try
@@ -446,12 +752,17 @@ function _withDrawingLayer(draw!, ctx::Context, opacity=1f0)
 end
 
 """
-Fill `path` into `image` with the current fillStyle (upstream private
-`fill`, L139-156): when `globalAlpha != 1` the fill goes to a fresh layer,
-the whole layer is scaled by `globalAlpha`, and restore composites it (the
-mask applies through that restore, so the opacity lands under the clip).
+    fill(ctx::Context, image::Image, path::Path, windingRule = NonZero)
+
+Fill the path with the current fill style. When global alpha differs from one,
+apply it through a temporary layer that is composited under the clip.
 """
 function fill(ctx::Context, image::Image, path::Path, windingRule = NonZero)
+    """
+        paint!(target)
+
+    Rasterize the fill onto the selected root image or temporary layer.
+    """
     function paint!(target)
         fillPath(target, path, convert(Paint, ctx.fillStyle),
             transform = ctx.mat, windingRule = windingRule)
@@ -465,11 +776,13 @@ function fill(ctx::Context, image::Image, path::Path, windingRule = NonZero)
 end
 
 """
-Fill `path` with the current fillStyle (upstream `fill`, L365-398): a clip
-at the root goes through saveLayer/draw into the layer/restore (where the
-clip applies); an active layer draws into it; otherwise the root image.
-The style is converted at draw time, so a hex string assigned to
-`ctx.fillStyle` works (except that it raises here, not at assignment).
+    fill(ctx::Context, path::Path, windingRule = NonZero)
+
+Fill `path` with the current fillStyle: a clip at the root goes through
+saveLayer/draw into the layer/restore (where the clip applies); an active layer
+draws into it; otherwise the root image. The style is converted at draw time,
+so a hex string assigned to `ctx.fillStyle` works (except that it raises here,
+not at assignment).
 """
 function fill(ctx::Context, path::Path, windingRule = NonZero)
     if ctx.mask !== nothing && ctx.layer === nothing
@@ -484,18 +797,28 @@ function fill(ctx::Context, path::Path, windingRule = NonZero)
     return nothing
 end
 
-"""Fill the current path (upstream `fill(ctx, windingRule)`)."""
+"""
+    fill(ctx::Context, windingRule = NonZero)
+
+Fill the current path.
+"""
 function fill(ctx::Context, windingRule = NonZero)
     fill(ctx, ctx.path, windingRule)
     return nothing
 end
 
 """
-Stroke `path` into `image` with the current strokeWidth/cap/join/miterLimit/
-lineDash (upstream private `stroke`, L157-177): the same globalAlpha
-layering as private `fill`.
+    stroke(ctx::Context, image::Image, path::Path)
+
+Stroke the path with the current width, cap, join, miter limit, and dash
+pattern. Apply global alpha through the same layer mechanism as fills.
 """
 function stroke(ctx::Context, image::Image, path::Path)
+    """
+        paint!(target)
+
+    Rasterize the stroke onto the selected root image or temporary layer.
+    """
     function paint!(target)
         strokePath(target, path, convert(Paint, ctx.strokeStyle),
             transform = ctx.mat, strokeWidth = ctx.lineWidth,
@@ -510,7 +833,11 @@ function stroke(ctx::Context, image::Image, path::Path)
     return nothing
 end
 
-"""Stroke `path` (upstream `stroke`, L410-423): mask/layer routing as `fill`."""
+"""
+    stroke(ctx::Context, path::Path)
+
+Stroke `path`: mask/layer routing as `fill`.
+"""
 function stroke(ctx::Context, path::Path)
     if ctx.mask !== nothing && ctx.layer === nothing
         _withDrawingLayer(ctx) do layer
@@ -524,17 +851,23 @@ function stroke(ctx::Context, path::Path)
     return nothing
 end
 
-"""Stroke the current path (upstream `stroke(ctx)`)."""
+"""
+    stroke(ctx::Context)
+
+Stroke the current path.
+"""
 function stroke(ctx::Context)
     return stroke(ctx, ctx.path)
 end
 
 """
-Turn `path` into the current clipping region (upstream `clip`, L384-408):
-the first clip allocates `ctx.mask` and fills the path with an opaque white
-solid under OverwriteBlend; every later clip fills under MaskBlend, which
-the rasterizer's clears-uncovered pass intersects with the previous region.
-The fill captures the current transform; later matrix changes leave the mask fixed.
+    clip(ctx::Context, path::Path, windingRule = NonZero)
+
+Turn `path` into the current clipping region: the first clip allocates
+`ctx.mask` and fills the path with an opaque white solid under OverwriteBlend;
+every later clip fills under MaskBlend, which the rasterizer's clears-uncovered
+pass intersects with the previous region. The fill captures the current
+transform; later matrix changes leave the mask fixed.
 """
 function clip(ctx::Context, path::Path, windingRule = NonZero)
     if ctx.mask === nothing
@@ -548,20 +881,32 @@ function clip(ctx::Context, path::Path, windingRule = NonZero)
     return nothing
 end
 
-"""Clip to the current path (upstream `clip(ctx, windingRule)`)."""
+"""
+    clip(ctx::Context, windingRule = NonZero)
+
+Clip to the current path.
+"""
 function clip(ctx::Context, windingRule = NonZero)
     clip(ctx, ctx.path, windingRule)
     return nothing
 end
 
 """
-Erase the transformed rectangle in the active layer or root image, respecting
-the current clip. Global alpha and drawing styles do not affect erasure.
+    clearRect(ctx::Context, r::Rect)
+
+Erase the rectangle under the current transform and clip. Global alpha and
+paint are ignored.
 """
 function clearRect(ctx::Context, r::Rect)
     _clearRect!(something(ctx.layer,ctx.image),r,ctx.mat,ctx.mask)
 end
 
+"""
+    _clearRect!(image::Image,r::Rect,transform::Mat3,mask)
+
+Erase the transformed rectangle from the target image. Limit the erasure to the
+clip mask when a mask is present.
+"""
 function _clearRect!(image::Image,r::Rect,transform::Mat3,mask)
     p = newPath()
     rect(p, r)
@@ -582,14 +927,30 @@ function _clearRect!(image::Image,r::Rect,transform::Mat3,mask)
     return nothing
 end
 
+"""
+    clearRect(ctx::Context, x::Float32, y::Float32, w::Float32, h::Float32)
+
+Erase the rectangle under the current transform and clip. Global alpha and
+paint are ignored.
+"""
 function clearRect(ctx::Context, x::Float32, y::Float32, w::Float32, h::Float32)
     clearRect(ctx, rect(x, y, w, h))
     return nothing
 end
+"""
+    clearRect(ctx::Context, x::Real, y::Real, w::Real, h::Real)
+
+Erase the rectangle under the current transform and clip. Global alpha and
+paint are ignored.
+"""
 clearRect(ctx::Context, x::Real, y::Real, w::Real, h::Real) = # T014
     clearRect(ctx, rect(x, y, w, h))
 
-"""Fill a rect per fillStyle (upstream `fillRect`): fresh path, rect, fill."""
+"""
+    fillRect(ctx::Context, r::Rect)
+
+Fill the specified rectangle using the current fill state.
+"""
 function fillRect(ctx::Context, r::Rect)
     p = newPath()
     rect(p, r)
@@ -597,14 +958,28 @@ function fillRect(ctx::Context, r::Rect)
     return nothing
 end
 
+"""
+    fillRect(ctx::Context, x::Float32, y::Float32, w::Float32, h::Float32)
+
+Fill the specified rectangle using the current fill state.
+"""
 function fillRect(ctx::Context, x::Float32, y::Float32, w::Float32, h::Float32)
     fillRect(ctx, rect(x, y, w, h))
     return nothing
 end
+"""
+    fillRect(ctx::Context, x::Real, y::Real, w::Real, h::Real)
+
+Fill the specified rectangle using the current fill state.
+"""
 fillRect(ctx::Context, x::Real, y::Real, w::Real, h::Real) = # T014
     fillRect(ctx, rect(x, y, w, h))
 
-"""Stroke a rect per strokeStyle (upstream `strokeRect`)."""
+"""
+    strokeRect(ctx::Context, r::Rect)
+
+Stroke the outline of the rectangle with the current stroke state.
+"""
 function strokeRect(ctx::Context, r::Rect)
     p = newPath()
     rect(p, r)
@@ -612,19 +987,29 @@ function strokeRect(ctx::Context, r::Rect)
     return nothing
 end
 
+"""
+    strokeRect(ctx::Context, x::Float32, y::Float32, w::Float32, h::Float32)
+
+Stroke the outline of the rectangle with the current stroke state.
+"""
 function strokeRect(ctx::Context, x::Float32, y::Float32, w::Float32, h::Float32)
     strokeRect(ctx, rect(x, y, w, h))
     return nothing
 end
+"""
+    strokeRect(ctx::Context, x::Real, y::Real, w::Real, h::Real)
+
+Stroke the outline of the rectangle with the current stroke state.
+"""
 strokeRect(ctx::Context, x::Real, y::Real, w::Real, h::Real) = # T014
     strokeRect(ctx, rect(x, y, w, h))
 
 """
-Draw `image` into the destination rect `(dx, dy, dWidth, dHeight)` of the
-context (upstream `drawImage`, contexts.nim L560-593): sets the fill style
-to an ImagePaint whose matrix is `ctx.mat * translate(dx, dy) * scale
-(dWidth / srcW, dHeight / srcH)` and fills a fresh rect path, restoring the
-previous fill style afterwards.
+    drawImage(ctx::Context, image::Image, dx::Float32, dy::Float32, dWidth::Float32, dHeight::Float32)
+
+Draw the source image into the supplied destination rectangle in canvas
+coordinates, applying the current transform and opacity. Reject nonfinite or
+singular placement. Preserve the current fill style.
 """
 function drawImage(
     ctx::Context, image::Image,
@@ -645,31 +1030,67 @@ function drawImage(
     return nothing
 end
 
+"""
+    drawImage(ctx::Context, image::Image, dx::Float32, dy::Float32)
+
+Draw the source image at its intrinsic size from the specified top-left canvas
+position, using the current transform and opacity. Preserve the current fill
+style.
+"""
 function drawImage(ctx::Context, image::Image, dx::Float32, dy::Float32)
     drawImage(ctx, image, dx, dy, Float32(image.width), Float32(image.height))
     return nothing
 end
+"""
+    drawImage(ctx::Context, image::Image, dx::Real, dy::Real)
+
+Draw the source image at its intrinsic size from the specified top-left canvas
+position, using the current transform and opacity. Preserve the current fill
+style.
+"""
 drawImage(ctx::Context, image::Image, dx::Real, dy::Real) = # T014
     drawImage(ctx, image, Float32(dx), Float32(dy))
+"""
+    drawImage(ctx::Context, image::Image, dx::Real, dy::Real, dWidth::Real, dHeight::Real)
+
+Draw the source image into the supplied destination rectangle in canvas
+coordinates, applying the current transform and opacity. Reject nonfinite or
+singular placement. Preserve the current fill style.
+"""
 drawImage(ctx::Context, image::Image, dx::Real, dy::Real,
     dWidth::Real, dHeight::Real) = # T014
     drawImage(ctx, image, Float32(dx), Float32(dy), Float32(dWidth),
         Float32(dHeight))
 
+"""
+    drawImage(ctx::Context, image::Image, pos::Vec2)
+
+Draw the source image at its intrinsic size from the specified top-left canvas
+position, using the current transform and opacity. Preserve the current fill
+style.
+"""
 function drawImage(ctx::Context, image::Image, pos::Vec2)
     drawImage(ctx, image, pos.x, pos.y)
     return nothing
 end
 
+"""
+    drawImage(ctx::Context, image::Image, r::Rect)
+
+Draw the source image into the supplied destination rectangle in canvas
+coordinates, applying the current transform and opacity. Reject nonfinite or
+singular placement. Preserve the current fill style.
+"""
 function drawImage(ctx::Context, image::Image, r::Rect)
     drawImage(ctx, image, r.x, r.y, r.w, r.h)
     return nothing
 end
 
 """
-Draw the sub-rect `(sx, sy, sWidth, sHeight)` of `image` into
-`(dx, dy, dWidth, dHeight)` (upstream `drawImage`, L595-611); coordinates
-truncate to integers for the sub-image (upstream `.int` cast).
+    _cropDrawImage(image::Image, sx::Float32, sy::Float32, sWidth::Float32, sHeight::Float32, dx::Float32, dy::Float32, dWidth::Float32, dHeight::Float32)
+
+Draw the sub-rect `(sx, sy, sWidth, sHeight)` of `image` into `(dx, dy, dWidth,
+dHeight)`; coordinates truncate to integers for the sub-image.
 """
 function _cropDrawImage(image::Image,
     sx::Float32, sy::Float32, sWidth::Float32, sHeight::Float32,
@@ -695,6 +1116,13 @@ function _cropDrawImage(image::Image,
     return subImage(image, x, y, w, h)
 end
 
+"""
+    drawImage(ctx::Context, image::Image, sx::Float32, sy::Float32, sWidth::Float32, sHeight::Float32, dx::Float32, dy::Float32, dWidth::Float32, dHeight::Float32)
+
+Draw a source crop into the destination rectangle under the current transform.
+Crop coordinates truncate to source pixels. An out-of-bounds crop or invalid
+destination raises `ArgumentError`. Preserve the current fill style.
+"""
 function drawImage(
     ctx::Context, image::Image,
     sx::Float32, sy::Float32, sWidth::Float32, sHeight::Float32,
@@ -710,6 +1138,13 @@ function drawImage(
     end
     return nothing
 end
+"""
+    drawImage(ctx::Context, image::Image, sx::Real, sy::Real, sWidth::Real, sHeight::Real, dx::Real, dy::Real, dWidth::Real, dHeight::Real)
+
+Draw a source crop into the destination rectangle under the current transform.
+Crop coordinates truncate to source pixels. An out-of-bounds crop or invalid
+destination raises `ArgumentError`. Preserve the current fill style.
+"""
 function drawImage(
     ctx::Context, image::Image,
     sx::Real, sy::Real, sWidth::Real, sHeight::Real,
@@ -722,6 +1157,13 @@ function drawImage(
     return nothing
 end
 
+"""
+    drawImage(ctx::Context, image::Image, src::Rect, dest::Rect)
+
+Draw a source crop into the destination rectangle under the current transform.
+Crop coordinates truncate to source pixels. An out-of-bounds crop or invalid
+destination raises `ArgumentError`. Preserve the current fill style.
+"""
 function drawImage(ctx::Context, image::Image, src::Rect, dest::Rect)
     drawImage(
         ctx, image,
@@ -730,8 +1172,9 @@ function drawImage(ctx::Context, image::Image, src::Rect, dest::Rect)
 end
 
 """
-Stroke a segment per the current stroke settings (upstream `strokeSegment`,
-L709: moveTo + lineTo then stroke).
+    strokeSegment(ctx::Context, seg::Segment)
+
+Stroke the segment with the current stroke state and preserve the current path.
 """
 function strokeSegment(ctx::Context, seg::Segment)
     p = newPath()
@@ -741,24 +1184,41 @@ function strokeSegment(ctx::Context, seg::Segment)
     return nothing
 end
 
+"""
+    strokeSegment(ctx::Context, ax::Float32, ay::Float32, bx::Float32, by::Float32)
+
+Stroke the segment with the current stroke state and preserve the current path.
+"""
 function strokeSegment(
     ctx::Context, ax::Float32, ay::Float32, bx::Float32, by::Float32
 )
     strokeSegment(ctx, segment(Vec2(ax, ay), Vec2(bx, by)))
     return nothing
 end
+"""
+    strokeSegment(ctx::Context, ax::Real, ay::Real, bx::Real, by::Real)
+
+Stroke the segment with the current stroke state and preserve the current path.
+"""
 strokeSegment(ctx::Context, ax::Real, ay::Real, bx::Real, by::Real) = # T014
     strokeSegment(ctx, segment(Vec2(ax, ay), Vec2(bx, by)))
 
-# ---------- text (T009; upstream contexts.nim L50-52, L179-259, L469-513) ----------
 
-"""Upstream `TextMetrics` (only `width` is populated)."""
+"""
+    TextMetrics
+
+Text measurements in pixels. `width` stores the horizontal typeset extent.
+"""
 struct TextMetrics
     width::Float32
 end
 
-"""Upstream `newFont(ctx)`: load (and cache) the typeface for `ctx.font`,
-then build a `Font` at `ctx.fontSize`. Raises if no font is set."""
+"""
+    _ctxFont(ctx::Context)
+
+`newFont(ctx)`: load (and cache) the typeface for `ctx.font`, then build a
+`Font` at `ctx.fontSize`. Raises if no font is set.
+"""
 function _ctxFont(ctx::Context)
     if ctx.font == ""
         throw(ArgumentError("No font has been set on this Context"))
@@ -771,13 +1231,23 @@ function _ctxFont(ctx::Context)
     return font
 end
 
+"""
+    _ctxSetPaint(font::Font, paint::SomePaint)
+
+Set the temporary font’s paint to the supplied style, resolving color strings
+before drawing.
+"""
 function _ctxSetPaint(font::Font, paint::SomePaint)
     font.paints = [convert(Paint, paint)]
     return nothing
 end
 
-"""Upstream `fillText(ctx, image, text, at)` (baseline + globalAlpha
-adjustments, then the image-level `fillText`)."""
+"""
+    _ctxFillTextImage(ctx::Context, image::Image, text::String, at::Vec2)
+
+Rasterize text using the configured fill baseline. Use an isolated layer when
+global alpha differs from one.
+"""
 function _ctxFillTextImage(ctx::Context, image::Image, text::String, at::Vec2)
     font = _ctxFont(ctx)
     # Canvas positions text relative to the alphabetic baseline by default.
@@ -796,6 +1266,11 @@ function _ctxFillTextImage(ctx::Context, image::Image, text::String, at::Vec2)
             scale(font))))
     end
     _ctxSetPaint(font, ctx.fillStyle)
+    """
+        paint!(target)
+
+    Fill the configured glyphs on the selected root image or temporary layer.
+    """
     function paint!(target)
         fillText(
             target, font, text,
@@ -810,7 +1285,13 @@ function _ctxFillTextImage(ctx::Context, image::Image, text::String, at::Vec2)
     return nothing
 end
 
-"""Draw `text` at `at` with the current fillStyle (upstream `fillText`)."""
+"""
+    fillText(ctx::Context, text::String, at::Vec2)
+
+Draw text at the supplied canvas position and fill glyphs relative to the
+current text baseline. Use the active font, alignment and paint. An unset font
+raises `ArgumentError`.
+"""
 function fillText(ctx::Context, text::String, at::Vec2)
     if ctx.mask !== nothing && ctx.layer === nothing
         _withDrawingLayer(ctx) do layer
@@ -824,22 +1305,44 @@ function fillText(ctx::Context, text::String, at::Vec2)
     return nothing
 end
 
-"""Draw `text` at (x, y) with the current fillStyle."""
+"""
+    fillText(ctx::Context, text::String, x::Float32, y::Float32)
+
+Draw text at the supplied canvas position and fill glyphs relative to the
+current text baseline. Use the active font, alignment and paint. An unset font
+raises `ArgumentError`.
+"""
 function fillText(ctx::Context, text::String, x::Float32, y::Float32)
     fillText(ctx, text, Vec2(x, y))
     return nothing
 end
+"""
+    fillText(ctx::Context, text::String, x::Real, y::Real)
+
+Draw text at the supplied canvas position and fill glyphs relative to the
+current text baseline. Use the active font, alignment and paint. An unset font
+raises `ArgumentError`.
+"""
 fillText(ctx::Context, text::String, x::Real, y::Real) = # T014
     fillText(ctx, text, Vec2(x, y))
 
-"""Upstream `strokeText(ctx, image, text, at)` (alphabetic-baseline
-adjustment, current stroke settings, then the image-level `strokeText`)."""
+"""
+    _ctxStrokeTextImage(ctx::Context, image::Image, text::String, at::Vec2)
+
+Rasterize text using the alphabetic baseline and the current stroke geometry.
+Use an isolated layer when global alpha differs from one.
+"""
 function _ctxStrokeTextImage(ctx::Context, image::Image, text::String,
     at::Vec2)
     font = _ctxFont(ctx)
     var_at = Vec2(at.x, at.y - Float32(roundHalfAway(
         ascent(font.typeface) * scale(font))))
     _ctxSetPaint(font, ctx.strokeStyle)
+    """
+        paint!(target)
+
+    Stroke the configured glyphs on the selected root image or temporary layer.
+    """
     function paint!(target)
         strokeText(
             target, font, text,
@@ -856,8 +1359,13 @@ function _ctxStrokeTextImage(ctx::Context, image::Image, text::String,
     return nothing
 end
 
-"""Stroke `text` at `at` with the current strokeStyle (upstream
-`strokeText`)."""
+"""
+    strokeText(ctx::Context, text::String, at::Vec2)
+
+Draw text at the supplied canvas position and stroke glyph outlines relative to
+the alphabetic baseline. Use the active font, alignment and paint. An unset
+font raises `ArgumentError`.
+"""
 function strokeText(ctx::Context, text::String, at::Vec2)
     if ctx.mask !== nothing && ctx.layer === nothing
         _withDrawingLayer(ctx) do layer
@@ -871,29 +1379,52 @@ function strokeText(ctx::Context, text::String, at::Vec2)
     return nothing
 end
 
-"""Stroke `text` at (x, y) with the current strokeStyle."""
+"""
+    strokeText(ctx::Context, text::String, x::Float32, y::Float32)
+
+Draw text at the supplied canvas position and stroke glyph outlines relative to
+the alphabetic baseline. Use the active font, alignment and paint. An unset
+font raises `ArgumentError`.
+"""
 function strokeText(ctx::Context, text::String, x::Float32, y::Float32)
     strokeText(ctx, text, Vec2(x, y))
     return nothing
 end
+"""
+    strokeText(ctx::Context, text::String, x::Real, y::Real)
+
+Draw text at the supplied canvas position and stroke glyph outlines relative to
+the alphabetic baseline. Use the active font, alignment and paint. An unset
+font raises `ArgumentError`.
+"""
 strokeText(ctx::Context, text::String, x::Real, y::Real) = # T014
     strokeText(ctx, text, Vec2(x, y))
 
-"""Upstream `measureText(ctx, text)`: the typeset width in pixels."""
+"""
+    measureText(ctx::Context, text::String)
+
+Measure the horizontal typeset width in pixels. A missing font raises
+`ArgumentError`.
+"""
 function measureText(ctx::Context, text::String)
     font = _ctxFont(ctx)
     bounds = layoutBounds(typeset(font, text))
     return TextMetrics(bounds.x)
 end
 
-"""Upstream `setLineDash`. Nim's `seq[float32]` is a value: the context
-stores its own copy, so later mutation of the caller's vector does not
-change the context (M004: the port initially aliased caller storage)."""
+"""
+    setLineDash(ctx::Context, lineDash::Vector{Float32})
+
+Set the dash pattern from a copy of the supplied vector.
+"""
 function setLineDash(ctx::Context, lineDash::Vector{Float32})
     ctx.lineDash = copy(lineDash)
     return nothing
 end
 
-"""Upstream `getLineDash`. Returns a copy — the context's storage is not
-exposed (Nim `seq` value semantics, M004)."""
+"""
+    getLineDash(ctx::Context)
+
+Return a copy of the current dash pattern.
+"""
 getLineDash(ctx::Context) = copy(ctx.lineDash)

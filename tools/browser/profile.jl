@@ -135,7 +135,13 @@ const webgpu_profile_driver = @browser host -> begin
     end
 end
 
-"""Measure 51 warmed Wasm replays, verify a framebuffer pixel on every submission, and write offline reports."""
+"""
+    profile_browser(ws, dir, target)
+
+Measure 51 warmed Wasm replays and check one framebuffer pixel per submission.
+Write the offline timing files to `VELLUM_BROWSER_PROFILE_DIR` when set,
+or to the checkout's `profiles` directory.
+"""
 function profile_browser(ws,dir,target)
     layer = drawing_layer(:cells) do edit,row,model
         rectangle!(edit,row.x,row.y,16,12;fill=row.color)
@@ -197,7 +203,7 @@ function profile_browser(ws,dir,target)
     if target!==:canvas && all(r->iszero(r.device_ns),rows)
         error("$title device timings were all below the browser clock resolution")
     end
-    output = mkpath(joinpath(pkgdir(Vellum),"profiles"))
+    output = mkpath(abspath(get(ENV,"VELLUM_BROWSER_PROFILE_DIR",joinpath(pkgdir(Vellum),"profiles"))))
     revision = profile_revision()
     metadata = join((device[1],device[2],"$(device[3]) × $(device[4]) physical pixels","Julia $VERSION",revision)," · ")
     open(joinpath(output,"$target.tsv"),"w") do io

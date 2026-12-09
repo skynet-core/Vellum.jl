@@ -37,26 +37,30 @@ function profile_gl(dir)
     expected = rasterize(frame)
     surface = render(frame;backend=Vellum.OpenGLBackend.DesktopBackend())
     plan = prepare(surface.backend,frame)
+    warmups = 5
     try
-        rows = GLXRenderer.with_context(surface.native) do
+        rows,driver = GLXRenderer.with_context(surface.native) do
+            version = ccall((:glGetString,timer_gl),Cstring,(Cuint,),0x1f02) # GL_VERSION
+            version != C_NULL || error("OpenGL did not report the active driver version")
             bits = Ref{Cint}()
             ccall((:glGetQueryiv,timer_gl),Cvoid,(Cuint,Cuint,Ref{Cint}),0x8e28,0x8864,bits)
             bits[] > 0 || error("OpenGL timestamp queries unavailable on this device")
             ids = zeros(Cuint,2)
             ccall((:glGenQueries,timer_gl),Cvoid,(Cint,Ptr{Cuint}),2,ids)
-            try
-                samples = map(1:35) do _
+            samples = try
+                map(1:(warmups+30)) do _
                     row,image = timed_draw(surface,plan,ids)
                     all(i -> abs(Int(expected.data[i])-Int(image.data[i])) <= 1,eachindex(image.data)) ||
                         error("profiled GPU output differs from the reference")
                     row
                 end
-                return samples[6:end]
             finally
                 ccall((:glDeleteQueries,timer_gl),Cvoid,(Cint,Ptr{Cuint}),2,ids)
             end
+            return samples[warmups+1:end],unsafe_string(version)
         end
-        write_device_profile(dir,rows,Vellum.OpenGLBackend.statistics(surface),"OpenGL")
+        stats = Vellum.OpenGLBackend.statistics(surface)
+        write_device_profile(dir,rows,(;stats.renderer,stats.vendor,driver),"OpenGL",expected;warmups)
     finally
         close(plan)
         close(surface)

@@ -96,7 +96,11 @@ const editor_script = @browser () -> begin
             @var frame = document.createElement("iframe")
             frame.setAttribute("sandbox","allow-scripts")
             frame.title = "Vellum drawing preview"
-            frame.style.visibility = "hidden"
+            # A cross-origin iframe with visibility:hidden may never receive its
+            # first animation frame. Keep the current preview visible until the
+            # replacement has actually drawn and reported its renderer.
+            frame.style.opacity = "0"
+            frame.inert = true
             frame.srcdoc = (current === "candlesticks" ? marketPrelude : prelude)+result.html+monitor
             status.textContent = "Starting renderer…"
             candidate = frame
@@ -121,7 +125,8 @@ const editor_script = @browser () -> begin
                 if old !== candidate
                     old.remove()
                 end
-                candidate.style.visibility = "visible"
+                candidate.style.opacity = ""
+                candidate.inert = false
                 candidate = nothing
                 status.textContent = "Rendered"
                 details.textContent = ev.data.renderer+"  ·  "+ev.data.width+" × "+ev.data.height

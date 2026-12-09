@@ -119,7 +119,7 @@ function test_browser()
                 @test occursin(read(joinpath(pkgdir(Vellum),"LICENSE"),String),html)
                 @test occursin(read(joinpath(pkgdir(Vellum),"NOTICE"),String),html)
                 config = JSON.parse(match(r"<script id=gallery type=application/json>(.*?)</script>",html).captures[1])
-                @test !occursin("PIXI.",html) && !occursin("pixi.min.js",html)
+                @test !occursin(r"<script\b[^>]*\bsrc\s*=",html)
                 @test occursin("gl.drawArraysInstanced",html) == (target in (:webgl2,:compare))
                 @test occursin("device.createRenderPipeline",html) == (target in (:webgpu,:compare))
                 @test config["labels"] == ["</script>","second"]

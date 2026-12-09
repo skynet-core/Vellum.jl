@@ -85,10 +85,23 @@ function queue_dispatches(words,size)
     ends = filtered_group_ends(words)
     passes = QueueKernel.DrawPass[]
     if isempty(ends)
-        push!(passes,QueueKernel.DrawPass(0,width,height,0,0,0,count,-1,0,0,0,0))
+        push!(passes,QueueKernel.DrawPass(0,width,height,0,0,0,count,-1,0,width,0,0))
         return passes,4*result
     end
     peak = queue_layer!(passes,ends,words,0,count,width,height,0,0,result)
     push!(passes,QueueKernel.DrawPass(4,width,height,0,0,0,0,result,0,0,0,0))
     return passes,4*peak
+end
+
+"""
+    queue_damage_pass(words, damage, width)
+
+Damage-scoped replacement for an unfiltered mode-0 pass: the same command
+stream over a sub-rectangle invocation grid. `x`/`y` offset the physical
+sample coordinates and `stride` carries the full output row width so the
+shader stores each pixel at its physical position.
+"""
+function queue_damage_pass(words,damage,width)
+    left,top,dw,dh = damage
+    return QueueKernel.DrawPass(0,dw,dh,left,top,0,Int(words[5]),-1,0,width,0,0)
 end

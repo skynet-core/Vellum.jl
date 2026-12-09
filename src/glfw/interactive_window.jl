@@ -95,56 +95,24 @@ function input_actions!(input,app,state,x,y,mouse,keys;focused=true)
 end
 
 """
-    run_interactive(app; platform=nothing, target=:cpu, reduced_motion=false, before_swap)
+    run_interactive(app; platform=nothing, target=:cpu, reduced_motion=false, before_swap=nothing)
 
-Open a desktop window for an interactive Vellum drawing. Set `platform` to
-`:wayland` or `:x11` on Linux, or leave it unset for the system default.
-Pointer, keyboard and clock actions use the same transition table as browser Wasm.
-`before_swap(window, state, image)` receives each completed presentation.
+Run an interactive drawing using the default GLFW provider. Forward display,
+renderer, motion and pixel inspection options to the selected host.
 """
 function run_interactive(app;platform=nothing,target=:cpu,reduced_motion=false,before_swap=nothing)
-    width,height = Int.(first(app.frames).size)
-    with_frame_window(width,height,app.title;platform,target) do window,present
-        state = 1
-        input = InputState()
-        delay = app.timers[state][1]
-        deadline = delay == 0 ? Inf : time_ns()/1e6+delay
-        previous = nothing
-        while !should_close(window)
-            poll_events(window)
-            extent = framebuffer_size(window)
-            win = window_size(window)
-            if minimum((extent...,win...)) <= 0
-                wait_events(window,0.05)
-                continue
-            end
-            cx,cy = cursor_position(window)
-            keys = Set(k for k in (32,256,257,258,262,263,340,344) if key_state(window,k) != 0)
-            256 in keys && break
-            focused = ccall(symbol(window.library,:glfwGetWindowAttrib),Cint,(Ptr{Cvoid},Cint),window.handle,0x00020001) != 0
-            actions = input_actions!(input,app,state,cx*width/win[1],cy*height/win[2],
-                mouse_button_state(window,0) != 0,keys;focused)
-            now = time_ns()/1e6
-            isempty(actions) && now >= deadline && push!(actions,app.timers[state][2])
-            if !isempty(actions)
-                for action in actions
-                    state = app.transitions[state,action]
-                end
-                if reduced_motion && app.feedback
-                    seen = Set{Int}()
-                    while app.timers[state][1] > 0 && !(state in seen)
-                        push!(seen,state)
-                        state = app.transitions[state,app.timers[state][2]]
-                    end
-                end
-                delay = app.timers[state][1]
-                deadline = delay == 0 ? Inf : now+delay
-            end
-            if (state,extent) != previous
-                present(app.frames[state];before_swap=isnothing(before_swap) ? nothing : image->before_swap(window,state,image))
-                previous = (state,extent)
-            end
-            wait_events(window,0.012)
-        end
-    end
+    return run_interactive(nothing,app;platform,target,reduced_motion,before_swap)
+end
+
+"""
+    run_interactive(provider::Union{Nothing,Provider}, app; platform=nothing,
+                    target=:cpu, reduced_motion=false, before_swap=nothing)
+
+Run the application on a selected GLFW provider. Use the application's shared
+transition table for pointer, keyboard and timer events. The optional callback
+`before_swap(window, state, image)` inspects the completed frame.
+`reduced_motion=true` settles timed feedback transitions without delay.
+"""
+function run_interactive(provider::Union{Nothing,Provider},app;platform=nothing,target=:cpu,reduced_motion=false,before_swap=nothing)
+    return host_call(provider,:run_interactive,app;platform,target,reduced_motion,before_swap)
 end

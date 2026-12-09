@@ -1,6 +1,24 @@
 Vellum.jl
 Copyright 2026 Vellum.jl contributors
 
+VellumUI bundles font and icon assets in packages/VellumUI/assets.
+
+Ubuntu Light is copyright 2011 Canonical Ltd. See UFL.txt for the Ubuntu
+Font Licence 1.0. Hack Regular includes work by Source Foundry, DejaVu and
+Bitstream. See Hack-Regular.txt for the MIT and Bitstream Vera terms.
+
+The five-glyph egui-icons.ttf subset comes from emoji-icon-font. See
+egui-icons.txt and emoji-icon-font-mit-license.txt. The egui Widget Gallery
+image, Fractal Clock geometry and Dancing Strings adapted from egui are distributed under
+the MIT license. See packages/VellumUI/assets/egui-gallery-icon-MIT.txt.
+
+The generated VellumUI browser module includes the Emscripten Embind runtime.
+See packages/VellumUI/assets/Emscripten-LICENSE.txt.
+
+Noto Emoji and the retained Noto Color Emoji images use the SIL Open Font
+License 1.1. See NotoEmoji-OFL.txt and color-emoji/OFL.txt. The color images'
+source and rendering details are in color-emoji/README.txt.
+
 pixie (https://github.com/treeform/pixie)
 The MIT License (MIT)
 

@@ -1,10 +1,4 @@
-# ---------- geometry (T003) ----------
-# Upstream: pkgs/vmath/src/vmath.nim (GVec2 and GMat3 storage/operators,
-# determinant/inverse/transpose, scale/translate/rotate at ~lines 1291-1590),
-# pkgs/bumpy/src/bumpy.nim (Rect/Circle/Segment/Line/Polygon; rect, xy/wh,
-# `*`//`, `+`, `or`=union, `and`=intersection, circle, line, segment), and
-# pixie/common.nim lines 92-101 (snapToPixels).
-#
+# ---------- geometry ----------
 # This toolchain shadows Base arithmetic instead of extending it when an
 # operator is defined locally (the reason `*` is imported at the top of the
 # module), so import the Base generics whose methods are added here.
@@ -18,7 +12,7 @@ import StaticArrays
 # ---- Vec2 (vmath GVec2[float32]) ----
 
 """
-    Vec2(x, y)
+    Vec2
 
 Store a two-dimensional vector as two `Float32` coordinates, `x` and `y`.
 Real arguments are converted to `Float32`. `Vec2()` creates the zero vector.
@@ -28,109 +22,211 @@ struct Vec2
     y::Float32
 end
 
-"""Zero vector (upstream `vec2()`)."""
+"""
+    Vec2()
+
+Construct a vector whose two components are zero.
+"""
 Vec2() = Vec2(Float32(0), Float32(0))
 
 """
-Construct from ordinary Julia numbers (T014): one `Float32` conversion per
-component, then the specialized constructor. Dispatch prefers the `Float32`
-constructor when both components are already `Float32`, so existing callers
-pay nothing.
+    Vec2(x::Real, y::Real)
+
+Construct a two-dimensional vector, converting both coordinates to `Float32`.
+Conversion errors propagate.
 """
 Vec2(x::Real, y::Real) = Vec2(Float32(x), Float32(y))
 
+"""
+    +(a::Vec2, b::Vec2)
+
+Add the corresponding vector components.
+"""
 function +(a::Vec2, b::Vec2)
     return Vec2(a.x + b.x, a.y + b.y)
 end
 
+"""
+    +(a::Vec2, s::Float32)
+
+Add the scalar to both vector components.
+"""
 function +(a::Vec2, s::Float32)
     return Vec2(a.x + s, a.y + s)
 end
 
+"""
+    +(s::Float32, a::Vec2)
+
+Add the scalar to both vector components.
+"""
 function +(s::Float32, a::Vec2)
     return Vec2(s + a.x, s + a.y)
 end
 
+"""
+    -(a::Vec2, b::Vec2)
+
+Subtract the corresponding components of `b` from `a`.
+"""
 function -(a::Vec2, b::Vec2)
     return Vec2(a.x - b.x, a.y - b.y)
 end
 
+"""
+    -(a::Vec2, s::Float32)
+
+Subtract the scalar from both vector components.
+"""
 function -(a::Vec2, s::Float32)
     return Vec2(a.x - s, a.y - s)
 end
 
+"""
+    -(s::Float32, a::Vec2)
+
+Subtract each vector component from the scalar.
+"""
 function -(s::Float32, a::Vec2)
     return Vec2(s - a.x, s - a.y)
 end
 
-"""Component negation (vmath unary `-(vec)`)."""
+"""
+    -(a::Vec2)
+
+Negate both vector components.
+"""
 function -(a::Vec2)
     return Vec2(-a.x, -a.y)
 end
 
+"""
+    *(a::Vec2, s::Float32)
+
+Scale both vector components by `s`.
+"""
 function *(a::Vec2, s::Float32)
     return Vec2(a.x * s, a.y * s)
 end
 
+"""
+    *(s::Float32, a::Vec2)
+
+Scale both vector components by `s`.
+"""
 function *(s::Float32, a::Vec2)
     return Vec2(s * a.x, s * a.y)
 end
 
+"""
+    /(a::Vec2, s::Float32)
+
+Divide both vector components by `s` using Float32 division.
+"""
 function /(a::Vec2, s::Float32)
     return Vec2(a.x / s, a.y / s)
 end
 
+"""
+    /(s::Float32, a::Vec2)
+
+Divide `s` by each vector component using Float32 division.
+"""
 function /(s::Float32, a::Vec2)
     return Vec2(s / a.x, s / a.y)
 end
 
-"""`(a) == (b)` component equality (both components; mirrors vmath `==`)."""
+"""
+    ==(a::Vec2, b::Vec2)
+
+Return whether both corresponding components are equal.
+"""
 function ==(a::Vec2, b::Vec2)
     return a.x == b.x && a.y == b.y
 end
 
-"""Dot product (vmath `dot`)."""
+"""
+    dot(a::Vec2, b::Vec2)
+
+Return the Float32 sum of the two component products.
+"""
 function dot(a::Vec2, b::Vec2)
     return a.x * b.x + a.y * b.y
 end
 
-"""`sqrt(x^2 + y^2)` (vmath `length`, Float32 arithmetic).
+"""
+    length(v::Vec2)
 
-Legacy Euclidean entry point (upstream vmath's name): `LinearAlgebra.norm`
-is the idiomatic Julia name for the same quantity. `Vec2` deliberately
-is not an `AbstractVector`, so `length` here is not an element count.
+Return the Euclidean magnitude as `Float32`. Widen the calculation when the
+squared length overflows or falls below the normal `Float32` range.
+`LinearAlgebra.norm` uses the same magnitude.
 """
 function length(v::Vec2)
-    return sqrt(v.x * v.x + v.y * v.y)
+    squared = lengthSq(v)
+    if isinf(squared) || squared < floatmin(Float32)
+        return Float32(_wide_vec2_length(v))
+    end
+    return sqrt(squared)
 end
 
-"""`x^2 + y^2` (vmath `lengthSq`)."""
+"""
+    lengthSq(v::Vec2)
+
+Return the sum of the two squared components using Float32 arithmetic.
+Extreme components can overflow or underflow the squared result.
+"""
 function lengthSq(v::Vec2)
     return v.x * v.x + v.y * v.y
 end
 
 """
-`v / length(v)` (vmath `normalize`). Zero vector yields NaN components,
-no guard -- mirrors upstream. `dot` and `normalize` extend the actual
-LinearAlgebra generics (imported in Vellum.jl), so `using Vellum,
-LinearAlgebra` resolves both to the identical binding.
-"""
-normalize(v::Vec2) = v / length(v)
+    _wide_vec2_length(v::Vec2)
 
-# LinearAlgebra entry point (M003): the Euclidean norm through the
-# standard-library generic (same formula as legacy `length`).
+Compute the magnitude in Float64, whose exponent range accommodates the
+squared components of any finite Float32 vector.
+"""
+function _wide_vec2_length(v::Vec2)
+    x,y = Float64(v.x),Float64(v.y)
+    return sqrt(x*x+y*y)
+end
+
+"""
+    normalize(v::Vec2)
+
+Return the unit direction of a nonzero finite vector. Use Float64 arithmetic
+for extreme values to preserve direction across Float32 range.
+A zero vector yields two `NaN` components.
+"""
+function normalize(v::Vec2)
+    squared = lengthSq(v)
+    if isinf(squared) || squared < floatmin(Float32)
+        magnitude = _wide_vec2_length(v)
+        return Vec2(Float64(v.x)/magnitude,Float64(v.y)/magnitude)
+    end
+    return v / sqrt(squared)
+end
+
+"""
+    LinearAlgebra.norm(v::Vec2)
+
+Return the Euclidean magnitude through the standard-library norm API.
+"""
 LinearAlgebra.norm(v::Vec2) = length(v)
 
 """
-90-degree counter-clockwise perpendicular: `(x, y) -> (-y, x)`. Equals
-`rotate(pi/2) * v` for a unit vector (hand-derived; consistent with the
-matrix layout below).
+    perpendicular(v::Vec2)
+
+Return `(-y,x)`, the vector rotated 90 degrees counterclockwise.
 """
 perpendicular(v::Vec2) = Vec2(-v.y, v.x)
 
 # ---- Rect and friends (bumpy) ----
 
-"""`bumpy.Rect`: origin (x, y) and size (w, h) -- the upstream field layout."""
+"""
+    Rect
+
+An origin `(x,y)` and signed size `(w,h)` stored as Float32 coordinates.
+"""
 struct Rect
     x::Float32
     y::Float32
@@ -138,31 +234,96 @@ struct Rect
     h::Float32
 end
 
+"""
+    rect(x::Float32, y::Float32, w::Float32, h::Float32)
+
+Construct a rectangle with the supplied origin and signed size.
+"""
 rect(x::Float32, y::Float32, w::Float32, h::Float32) = Rect(x, y, w, h)
+
+"""
+    rect(pos::Vec2, size::Vec2)
+
+Construct a rectangle from its origin and size vectors.
+"""
 rect(pos::Vec2, size::Vec2) = Rect(pos.x, pos.y, size.x, size.y)
-"""Component-wise number form (T014): converts once, then dispatches."""
+
+"""
+    rect(x::Real, y::Real, w::Real, h::Real)
+
+Construct a rectangle after conversion of all four coordinates to `Float32`.
+"""
 rect(x::Real, y::Real, w::Real, h::Real) =
     Rect(Float32(x), Float32(y), Float32(w), Float32(h))
 
+"""
+    xy(r::Rect)
+
+Return the rectangle's origin as a vector.
+"""
 xy(r::Rect) = Vec2(r.x, r.y)
+
+"""
+    wh(r::Rect)
+
+Return the rectangle's signed width and height as a vector.
+"""
 wh(r::Rect) = Vec2(r.w, r.h)
 
-"""Derived (Flutter-style sugar, not bumpy) edge accessors."""
+"""
+    left(r::Rect)
+
+Return the x coordinate of the origin.
+"""
 left(r::Rect) = r.x
+
+"""
+    top(r::Rect)
+
+Return the y coordinate of the origin.
+"""
 top(r::Rect) = r.y
+
+"""
+    right(r::Rect)
+
+Return the x coordinate of the origin plus the signed width.
+"""
 right(r::Rect) = r.x + r.w
+
+"""
+    bottom(r::Rect)
+
+Return the y coordinate of the origin plus the signed height.
+"""
 bottom(r::Rect) = r.y + r.h
 
-"""All four components scaled (bumpy `*`(Rect, float), here Float32)."""
+"""
+    *(r::Rect, s::Float32)
+
+Multiply both the origin and the signed size by `s`.
+"""
 *(r::Rect, s::Float32) = Rect(r.x * s, r.y * s, r.w * s, r.h * s)
 
-"""All four components divided (bumpy `/`(Rect, float), here Float32)."""
+"""
+    /(r::Rect, s::Float32)
+
+Divide both the origin and the signed size by `s`.
+"""
 /(r::Rect, s::Float32) = Rect(r.x / s, r.y / s, r.w / s, r.h / s)
 
-"""Offset positions, keeps the left rect's size (bumpy `+`)."""
+"""
+    +(a::Rect, b::Rect)
+
+Translate `a` by the origin of `b` and preserve the size of `a`.
+"""
 +(a::Rect, b::Rect) = Rect(a.x + b.x, a.y + b.y, a.w, a.h)
 
-"""Union, exact bumpy `or` formula."""
+"""
+    |(a::Rect, b::Rect)
+
+Return the axis-aligned bounds that enclose two nonnegative rectangles.
+"""
 function |(a::Rect, b::Rect)
     x = min(a.x, b.x)
     y = min(a.y, b.y)
@@ -171,8 +332,10 @@ function |(a::Rect, b::Rect)
 end
 
 """
-Intersection, exact bumpy `and` formula: touching/disjoint rects may yield
-zero or negative w/h -- deliberately not clamped (mirrors upstream).
+    Base.:&(a::Rect, b::Rect)
+
+Intersect the rectangles using their stored edges. Touching or disjoint
+rectangles produce a zero or negative dimension on the separated axis.
 """
 function Base.:&(a::Rect, b::Rect)
     x = max(a.x, b.x)
@@ -181,39 +344,75 @@ function Base.:&(a::Rect, b::Rect)
         min(a.y + a.h, b.y + b.h) - y)
 end
 
-"""`bumpy.Circle` (center + radius); used by circle path/stroke commands."""
+"""
+    Circle
+
+Store a center point and a radius in the same drawing units.
+"""
 struct Circle
     pos::Vec2
     radius::Float32
 end
 
+"""
+    circle(pos::Vec2, radius::Float32)
+
+Construct a circle with the given center and radius.
+"""
 circle(pos::Vec2, radius::Float32) = Circle(pos, radius)
-"""Number form (T014): converts the radius once, then dispatches."""
+
+"""
+    circle(pos::Vec2, radius::Real)
+
+Construct a circle after converting the radius to `Float32`.
+"""
 circle(pos::Vec2, radius::Real) = Circle(pos, Float32(radius))
 
-"""`bumpy.Segment` (stroke geometry)."""
+"""
+    Segment
+
+Store the start and end points of a finite line segment.
+"""
 struct Segment
     at::Vec2
     to::Vec2
 end
 
+"""
+    segment(at::Vec2, to::Vec2)
+
+Construct a finite segment in start-to-end order.
+"""
 segment(at::Vec2, to::Vec2) = Segment(at, to)
 
-"""`bumpy.Line` (clipping/infinite line)."""
+"""
+    Line
+
+Store two points defining a line for clipping and intersection operations.
+"""
 struct Line
     a::Vec2
     b::Vec2
 end
 
+"""
+    line(a::Vec2, b::Vec2)
+
+Construct a line from the supplied point pair.
+"""
 line(a::Vec2, b::Vec2) = Line(a, b)
 
-"""`bumpy.Polygon = seq[Vec2]`."""
+"""
+    Polygon
+
+A mutable vector of polygon vertices in traversal order.
+"""
 const Polygon = Vector{Vec2}
 
 # ---- Mat3 (vmath GMat3[float32]) ----
 
 """
-    Mat3(data::NTuple{9,Float32})
+    Mat3
 
 Store an affine 3 × 3 matrix. The `data` tuple contains its columns in
 order. Read an element as `m[column, row]` with indices from 1 through 3.
@@ -225,9 +424,10 @@ struct Mat3
 end
 
 """
-Element access: `m[i, j]` = column `i`, row `j` (each 1..3). The x
-translation lives at `m[3, 1]`; the point transform is
-`x' = m[1,1]x + m[2,1]y + m[3,1]`, `y' = m[1,2]x + m[2,2]y + m[3,2]`.
+    Base.getindex(m::Mat3, i::Int, j::Int)
+
+Return the element at column `i` and row `j`, with indices from 1 to 3.
+The x translation is at `m[3,1]`. Invalid indices raise `BoundsError`.
 """
 function Base.getindex(m::Mat3, i::Int, j::Int)
     (1 <= i <= 3 && 1 <= j <= 3) ||
@@ -235,30 +435,50 @@ function Base.getindex(m::Mat3, i::Int, j::Int)
     return m.data[(i - 1) * 3 + j]
 end
 
-"""`(a) == (b)` element equality (vmath `==`, used by upstream paths)."""
+"""
+    ==(a::Mat3, b::Mat3)
+
+Test the corresponding matrix coefficients for equality.
+"""
 function ==(a::Mat3, b::Mat3)
     return a.data == b.data
 end
 
-"""Identity matrix (upstream `mat3()`)."""
+"""
+    mat3()
+
+Return the identity transform.
+"""
 mat3() = Mat3(
     (Float32(1), Float32(0), Float32(0),
      Float32(0), Float32(1), Float32(0),
      Float32(0), Float32(0), Float32(1)))
 
-"""Translation matrix (upstream `translate(GVec2)`)."""
+"""
+    translate(v::Vec2)
+
+Build a transform that offsets points by `v` in drawing units.
+"""
 function translate(v::Vec2)
     z = Float32(0)
     return Mat3((Float32(1), z, z, z, Float32(1), z, v.x, v.y, Float32(1)))
 end
 
-"""Scale matrix (upstream `scale(GVec2)`)."""
+"""
+    scale(v::Vec2)
+
+Build a transform that scales the x and y axes by the two components of `v`.
+"""
 function scale(v::Vec2)
     z = Float32(0)
     return Mat3((v.x, z, z, z, v.y, z, z, z, Float32(1)))
 end
 
-"""Rotation matrix (upstream `rotate(angle)`; angle in radians, Float32)."""
+"""
+    rotate(angle::Float32)
+
+Build a Float32 rotation around the origin. The angle is in radians.
+"""
 function rotate(angle::Float32)
     c = cos(angle)
     s = sin(angle)
@@ -266,7 +486,11 @@ function rotate(angle::Float32)
     return Mat3((c, s, z, -s, c, z, z, z, Float32(1)))
 end
 
-"""Rotation matrix from an ordinary number (T014; radians)."""
+"""
+    rotate(angle::Real)
+
+Build a rotation after converting the angle in radians to `Float32`.
+"""
 rotate(angle::Real) = rotate(Float32(angle))
 
 """
@@ -290,13 +514,21 @@ function *(a::Mat3, b::Mat3)
     return Mat3(data)
 end
 
-"""Affine point transform (vmath `*`(GMat3, GVec2))."""
+"""
+    *(m::Mat3, v::Vec2)
+
+Apply the affine transform to a point, including its translation.
+"""
 function *(m::Mat3, v::Vec2)
     return Vec2(m[1, 1] * v.x + m[2, 1] * v.y + m[3, 1],
         m[1, 2] * v.x + m[2, 2] * v.y + m[3, 2])
 end
 
-"""Determinant (vmath formula, ~line 1423)."""
+"""
+    determinant(m::Mat3)
+
+Return the determinant of the three stored columns using Float32 arithmetic.
+"""
 function determinant(m::Mat3)
     return m[1, 1] * (m[2, 2] * m[3, 3] - m[3, 2] * m[2, 3]) -
         m[1, 2] * (m[2, 1] * m[3, 3] - m[2, 3] * m[3, 1]) +
@@ -304,8 +536,9 @@ function determinant(m::Mat3)
 end
 
 """
-Inverse (vmath formula, ~line 1467). Upstream has no singular guard: for a
-zero determinant `1/det` yields ±Inf/NaN elements instead of throwing.
+    inverse(m::Mat3)
+
+Invert the matrix in Float32. A zero determinant yields non-finite elements.
 """
 function inverse(m::Mat3)
     invdet = 1 / determinant(m)
@@ -321,9 +554,19 @@ function inverse(m::Mat3)
         +(m[1, 1] * m[2, 2] - m[2, 1] * m[1, 2]) * invdet))
 end
 
-# Standard-library entry points (M003): same formulas, no singular guard
-# (a singular `Mat3` yields ±Inf/NaN elements, as upstream).
+"""
+    LinearAlgebra.det(m::Mat3)
+
+Compute the determinant through the standard-library interface.
+"""
 LinearAlgebra.det(m::Mat3) = determinant(m)
+
+"""
+    Base.inv(m::Mat3)
+
+Compute the inverse through the standard-library interface. A singular
+matrix yields non-finite elements.
+"""
 Base.inv(m::Mat3) = inverse(m)
 
 """
@@ -337,14 +580,19 @@ function transpose(m::Mat3)
     return Mat3((a, d, g, b, e, h, c, f, i))
 end
 
-"""Apply the matrix to a point (explicit form of `m * v`)."""
+"""
+    transform(m::Mat3, v::Vec2)
+
+Apply the affine transform to a point.
+"""
 function transform(m::Mat3, v::Vec2)
     return m * v
 end
 
 """
-Transform the rect's four corners and return their axis-aligned bounding box
-(a rotated rect grows; the returned box encloses all corners).
+    transform(m::Mat3, r::Rect)
+
+Transform all four corners and return their axis-aligned bounds.
 """
 function transform(m::Mat3, r::Rect)
     p1 = m * Vec2(r.x, r.y)
@@ -358,20 +606,18 @@ function transform(m::Mat3, r::Rect)
     return Rect(xmin, ymin, xmax - xmin, ymax - ymin)
 end
 
-"""`atan2(y, x)` angle of a Vec2 (vmath `angle`, ~line 1852).
+"""
+    angle(v::Vec2)
 
-`atan(y, x)` is the same two-argument form used by strokes.jl `_angle`;
-bare `atan2` is not in Base's export surface in this Julia build.
+Return the direction from the positive x axis in radians using `atan(y,x)`.
 """
 angle(v::Vec2) = atan(v.y, v.x)
 
-# `fixAngle` (vmath L595) is defined in strokes.jl: in the pinned build the
-# PI literal adapts to the Float32 generic context (pinned behavior:
-# fixAngle(PI_F) == PI_F), so the loop compares with Float32 PI_F/TAU_F.
 
 """
-`pixie/common.nim snapToPixels` (lines 92-101):
-`x = floor(xMin)`, `w = ceil(xMax) - x`, same for y/h; Float32 throughout.
+    snapToPixels(r::Rect)
+
+Round nonnegative rectangle bounds outward to integer pixel edges in Float32.
 """
 function snapToPixels(r::Rect)
     x = floor(r.x)

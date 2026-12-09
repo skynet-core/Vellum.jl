@@ -4,7 +4,7 @@ include(joinpath(pkgdir(Vellum),"docs","lessons.jl"))
 """Read every runnable lesson and its teaching comments from the installed checkout."""
 function playground_lessons()
     dir = joinpath(pkgdir(Vellum),"tutorials")
-    return map(tutorial_names(pkgdir(Vellum))) do id
+    return map(browser_tutorial_names(pkgdir(Vellum))) do id
         source = read(joinpath(dir,id*".jl"),String)
         (;id,title=chopprefix(first(split(source,'\n';limit=2)),"# # "),source)
     end

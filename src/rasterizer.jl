@@ -1,37 +1,24 @@
-# ---------- rasterizer (T004, solid fills; T010 overlaps) ----------
-# Upstream: pixie/paths.nim -- PartitionEntry/Partition, shapesToSegments
-# (quantizeY), computeBounds(segments), initPartitionEntry / solveX / solveY /
-# midpointX, requiresAntiAliasing, partitionSegments, maxEntryCount,
-# sortHits, shouldFill, walk, computeCoverage (24.8 fixed point, quality=5
-# AA samples), the trapezoid fast path of fillShapes, fillShapes, overlaps
-# (scanline point-in-path test, T010), and the
-# NormalBlend/OverwriteBlend branches of fillHits / fillCoverage.
-# Helpers from pinned sources: pixie/internal.nim `intersectsInside`,
-# bumpy `intersects(Line, Segment)`, vmath `quantize`.
-#
-# Pinned arithmetic is followed exactly: Float32 throughout, `div` and
-# truncation-toward-zero integer casts (`Int32`, `p ÷ 256`), coverage
-# accumulation in uint8 with wrap (upstream release builds; a scalar build
-# would raise on overflow), epsilon = 0.0001 * pi offsets, and `hasCoverage`
-# with ties-away-from-zero rounding (`roundHalfAway`, not Base round).
-# Upstream UB territory (writes before the clipped row start for paths that
-# extend left of the image) is clipped here instead of written out of bounds.
-# The other blend branches (masks, Paint gradients) come with Paint (T007a,
-# blends.jl) and blender() now dispatches all 20 modes: MaskBlend carries the
-# upstream `clearsUncovered` semantics -- uncovered row parts are cleared,
-# covered parts go through blendMask (paths.nim fillHits/fillCoverage/
-# fillShapes L1466-1591, L1612-1630, L1823-1885, L1926-1928). BlendMode and
-# its constants live in blends.jl (included before this file).
+# ---------- rasterizer ----------
+# Scanline hits use 24.8 fixed point. Antialiasing samples five subrows
+# and accumulates byte coverage. MaskBlend clears uncovered regions.
 
-"""A scanline hit: x in 24.8 fixed point (256 units per pixel) + winding."""
+"""
+    Hit
+
+One edge crossing with an x coordinate in 24.8 fixed point and a signed
+winding contribution.
+"""
 struct Hit
     at::Int32
     winding::Int16
 end
 
-"""One clip of a segment inside a partition (upstream `PartitionEntry`,
-a mutable `var object` whose `segment` is clipped in place):
-m/b are the line x(y) = m * x + b (m = 0 holds vertical lines in b)."""
+"""
+    PartitionEntry
+
+An edge clipped to a scanline partition. `m` and `b` describe `y=m*x+b`.
+For a vertical edge, `m` is zero and `b` stores the constant x coordinate.
+"""
 mutable struct PartitionEntry
     segment::Segment
     m::Float32
@@ -39,7 +26,12 @@ mutable struct PartitionEntry
     winding::Int16
 end
 
-"""A y-clip of segments (upstream `Partition`)."""
+"""
+    Partition
+
+An edge list for zero-based rows from `top` through `bottom-1`. The flags
+select sampled coverage or the shortcut for two ordered spanning edges.
+"""
 mutable struct Partition
     entries::Vector{PartitionEntry}
     requiresAntiAliasing::Bool
@@ -47,11 +39,21 @@ mutable struct Partition
     top::Int
     bottom::Int
 end
+
+"""
+    Partition()
+
+Construct an empty scanline partition with a private edge vector.
+"""
 function Partition()
     return Partition(Vector{PartitionEntry}(), false, false, 0, 0)
 end
 
-"""Build a line representation (upstream `initPartitionEntry`)."""
+"""
+    initPartitionEntry(segment::Segment, winding::Int16)
+
+Store the edge equation in pixel coordinates and its signed winding.
+"""
 function initPartitionEntry(segment::Segment, winding::Int16)
     d = segment.at.x - segment.to.x
     if d == 0f0
@@ -64,19 +66,33 @@ function initPartitionEntry(segment::Segment, winding::Int16)
     return PartitionEntry(segment, m, b, winding)
 end
 
-"""x coordinate of a line at y (upstream `solveX`)."""
+"""
+    solveX(e::PartitionEntry, y::Float32)
+
+Compute the edge crossing at the requested row coordinate in pixels.
+"""
 function solveX(e::PartitionEntry, y::Float32)
     return e.m == 0f0 ? e.b : (y - e.b) / e.m
 end
 
-"""y coordinate of a line at x (upstream `solveY`)."""
+"""
+    solveY(e::PartitionEntry, x::Float32)
+
+Evaluate the nonvertical edge at the specified x coordinate in pixels.
+"""
 solveY(e::PartitionEntry, x::Float32) = e.m * x + e.b
 
-midpointX(s::Segment) = (s.at.x + s.to.x) * 0.5f0 # upstream `midpointX`
+"""
+    midpointX(s::Segment)
+
+Return the segment's mean endpoint x coordinate for scanline sorting.
+"""
+midpointX(s::Segment) = (s.at.x + s.to.x) * 0.5f0
 
 """
-True if the segment needs anti-aliasing (upstream
-`requiresAntiAliasing(segment)`: any non-vertical or fractional coordinate).
+    requiresAASegment(s::Segment)
+
+Test whether the edge is slanted or touches a fractional pixel coordinate.
 """
 function requiresAASegment(s::Segment)
     hasFractional(v::Float32) = (v - trunc(v)) != 0f0
@@ -85,6 +101,11 @@ function requiresAASegment(s::Segment)
         hasFractional(s.at.y) || hasFractional(s.to.y)
 end
 
+"""
+    requiresAAEntries(entries::Vector{PartitionEntry})
+
+Check if the partition contains an edge that needs antialiasing.
+"""
 function requiresAAEntries(entries::Vector{PartitionEntry})
     for e in entries
         requiresAASegment(e.segment) && return true
@@ -93,23 +114,28 @@ function requiresAAEntries(entries::Vector{PartitionEntry})
 end
 
 """
-Quantize y onto the 1/256 grid to prevent leaks (upstream `quantizeY`,
-vmath `quantize(v, n) = trunc(v / n) * n`; the power-of-two ops make this
-identical to `trunc(v * 256) / 256`).
+    quantizeY(v::Vec2)
+
+Quantize y toward zero on a 1/256-pixel grid and preserve x.
 """
 quantizeY(v::Vec2) = Vec2(v.x, trunc(v.y * 256f0) / 256f0)
 
-"""A segment with its winding direction (upstream `(Segment, int16)`)."""
+"""
+    SegW
+
+An edge ordered by ascending y alongside its original winding direction.
+"""
 struct SegW
     segment::Segment
     winding::Int16
 end
 
 """
-Convert the shapes into filtered segments with winding
-(upstream `shapesToSegments`): closing zero-length edges skipped, horizontal
-segments dropped when `skipHorizontal`, downward segments swapped to
-upward with winding -1.
+    shapesToSegments(shapes::Vector{Vector{Vec2}}, skipHorizontal::Bool)
+
+Build a new edge list from the closed contours in pixel coordinates. Skip
+duplicated closing points and omit horizontal segments when requested.
+Store reversed edges with winding -1.
 """
 function shapesToSegments(shapes::Vector{Vector{Vec2}}, skipHorizontal::Bool)
     out = Vector{SegW}()
@@ -138,8 +164,10 @@ function shapesToSegments(shapes::Vector{Vector{Vec2}}, skipHorizontal::Bool)
 end
 
 """
-Bounding box of the segments (upstream `computeBounds(segments)`); with no
-segments or NaN bounds the zero Rect is returned (fillPath then no-ops).
+    computeBoundsOfSegments(segments::Vector{SegW})
+
+Return the edges' enclosing rectangle in pixels. An empty edge list or a
+NaN bound returns the zero rectangle.
 """
 function computeBoundsOfSegments(segments::Vector{SegW})
     isempty(segments) && return Rect(0f0, 0f0, 0f0, 0f0)
@@ -160,11 +188,10 @@ function computeBoundsOfSegments(segments::Vector{SegW})
 end
 
 """
-Put the segments into the partitions they intersect (upstream
-`partitionSegments`): at most `max(1, height ÷ 4)` partitions, at most one
-per two segments, the last one reaching the actual bottom; entries spanning
-an entire partition are clipped to it, and two non-intersecting spanning
-entries set the fast-path flag (ordered left-to-right).
+    partitionSegments(segments::Vector{SegW}, top::Int, height::Int)
+
+Group edges by overlapping zero-based row ranges. Clip spanning entries to
+their partitions. Two ordered, noncrossing spanning edges admit a span fill.
 """
 function partitionSegments(segments::Vector{SegW}, top::Int, height::Int)
     maxPartitions = max(1, height ÷ 4)
@@ -188,8 +215,6 @@ function partitionSegments(segments::Vector{SegW}, top::Int, height::Int)
         parts[1].entries = entries
     else
         partIndex(v::Float32) =
-            # upstream: `max(0, at.y - start).uint32 div partitionHeight`
-            # (0-based); +1 for Julia indexing
             min(max(0, Int(trunc(v - Float32(top)))) ÷ partitionHeight, numPartitions - 1) + 1
         counts = zeros(Int, numPartitions)
         for s in segments
@@ -204,9 +229,6 @@ function partitionSegments(segments::Vector{SegW}, top::Int, height::Int)
         for (k, s) in enumerate(segments)
             e = entries[k]
             for pi in partIndex(s.segment.at.y):partIndex(s.segment.to.y)
-                # fresh wrapper per partition: upstream `add` copies by value,
-                # and the clip below mutates the wrapper in place. (Segment and
-                # Vec2 are immutable, so sharing them is safe.)
                 parts[pi].entries[cursor[pi] + 1] =
                     PartitionEntry(e.segment, e.m, e.b, e.winding)
                 cursor[pi] += 1
@@ -224,11 +246,6 @@ function partitionSegments(segments::Vector{SegW}, top::Int, height::Int)
         botLine = Line(Vec2(0f0, botF), Vec2(1000f0, botF))
         for e in part.entries
             if e.segment.at.y <= topF && e.segment.to.y >= botF
-                # Upstream clips `at` first, then clips `to` against the
-                # *modified* segment (new `at` as start). The two float32
-                # intersection evaluations differ in the last ulp; matching
-                # the order keeps partition-boundary rows on the trapezoid
-                # fast path exactly as upstream does.
                 newAt = lineSegmentPoint(topLine, e.segment)
                 e.segment = Segment(newAt, e.segment.to)
                 newTo = lineSegmentPoint(botLine, e.segment)
@@ -255,7 +272,11 @@ function partitionSegments(segments::Vector{SegW}, top::Int, height::Int)
     return parts
 end
 
-"""Largest partition entry count (upstream `maxEntryCount`)."""
+"""
+    maxEntryCount(parts::Vector{Partition})
+
+Return the largest partition edge count, or zero for an empty list.
+"""
 function maxEntryCount(parts::Vector{Partition})
     m = 0
     for p in parts
@@ -265,9 +286,10 @@ function maxEntryCount(parts::Vector{Partition})
 end
 
 """
-Intersection point of a line with a segment (bumpy
-`intersects(Line, Segment)`); returned point assumes `0 <= u <= 1` (the
-callers here test the span first).
+    lineSegmentPoint(l::Line, s::Segment)
+
+Return the line crossing on the segment in pixel coordinates. A missing
+crossing returns the zero vector. Partition clipping checks the span first.
 """
 function lineSegmentPoint(l::Line, s::Segment)
     s1 = l.b - l.a
@@ -282,8 +304,9 @@ function lineSegmentPoint(l::Line, s::Segment)
 end
 
 """
-True if two segments cross strictly inside (endpoints excluded)
-(upstream `intersectsInside`).
+    intersectsInsideSeg(a::Segment, b::Segment)
+
+Test for a crossing in the open interior of both segments.
 """
 function intersectsInsideSeg(a::Segment, b::Segment)
     s1 = a.to - a.at
@@ -294,15 +317,35 @@ function intersectsInsideSeg(a::Segment, b::Segment)
     return s > 0f0 && s < 1f0 && t > 0f0 && t < 1f0
 end
 
-# ---- 24.8 fixed point (upstream `Fixed32`) -------------------------------
+# ---- 24.8 fixed point -------------------------------
 
-fixed32(f::Float32) = Int32(trunc(f * 256f0)) # float->int32 cast truncates (Nim cast)
+"""
+    fixed32(f::Float32)
 
+Convert a pixel coordinate to a signed 24.8 integer by truncating toward zero.
+Non-representable results raise `InexactError`.
+"""
+fixed32(f::Float32) = Int32(trunc(f * 256f0))
+
+"""
+    fixedInteger(p::Integer)
+
+Return the integer pixel coordinate of a 24.8 position toward zero.
+"""
 fixedInteger(p::Integer) = p ÷ 256
 
+"""
+    fixedTrunc(p::Integer)
+
+Remove the fraction while keeping the position in 24.8 units.
+"""
 fixedTrunc(p::Integer) = (p ÷ 256) * 256
 
-"""Stable insertion sort of hit x positions (upstream `sortHits`)."""
+"""
+    sortHits!(hits::Vector{Hit}, len::Int)
+
+Sort the first `len` crossings by x in place, preserving ties.
+"""
 function sortHits!(hits::Vector{Hit}, len::Int)
     for i in 2:len
         j = i - 1
@@ -318,14 +361,21 @@ function sortHits!(hits::Vector{Hit}, len::Int)
     return nothing
 end
 
-"""True if a fill should render at this winding count (upstream `shouldFill`)."""
+"""
+    shouldFill(rule, count::Int)
+
+Apply the nonzero or even-odd winding test to `count`.
+"""
 function shouldFill(rule, count::Int)
     return rule === NonZero ? (count != 0) : (count % 2 != 0)
 end
 
 """
-Pair up the sorted hits into fill spans (upstream `walk`): returns
-`(prevAt, at, count)` fixed-point spans.
+    walk(hits::Vector{Hit}, numHits::Int, rule)
+
+Build filled spans from the sorted crossings as `(start,end,winding)` tuples.
+The span endpoints are in 24.8 units. Crossings to the left of the image
+contribute winding at its first column.
 """
 function walk(hits::Vector{Hit}, numHits::Int, rule)
     out = Vector{NTuple{3,Int}}()
@@ -361,14 +411,19 @@ function walk(hits::Vector{Hit}, numHits::Int, rule)
     return out
 end
 
-"""`hasCoverage(area)`: non-SIMD upstream variant, `round(area*255) != 0`."""
+"""
+    hasCoverage(area::Float32)
+
+Test whether the coverage fraction rounds to a nonzero pixel byte.
+"""
 hasCoverage(area::Float32) = roundHalfAway(area * Float32(255)) != 0
 
 """
-Sample the scanline and accumulate per-pixel coverage
-(upstream `computeCoverage`): `quality = aa ? 5 : 1` subpixel samples
-(offset `1 / quality`, first sample at `+offset / 2 + epsilon`), hits at
-`min(x, width)`, uint8 coverage accumulations with upstream wrap.
+    computeCoverage!(coverages::Vector{UInt8}, hits::Vector{Hit}, imageWidth::Int, y::Int, startX::Int, part::Partition, entryIndices::Vector{Int}, numEntryIndices::Int, rule)
+
+Sample one row at one or five subrow centers plus epsilon. Update the
+caller's crossing and coverage scratch. X positions are measured in pixels
+and coverage is accumulated in bytes. Return the last sample's hit count.
 """
 function computeCoverage!(coverages::Vector{UInt8}, hits::Vector{Hit}, imageWidth::Int, y::Int, startX::Int, part::Partition, entryIndices::Vector{Int}, numEntryIndices::Int, rule)
     aa = part.requiresAntiAliasing
@@ -376,7 +431,7 @@ function computeCoverage!(coverages::Vector{UInt8}, hits::Vector{Hit}, imageWidt
     sampleCoverage = UInt8(255 ÷ quality)
     cov32 = Float32(sampleCoverage)
     offset = Float32(1) / Float32(quality)
-    initialOffset = offset / 2f0 + PIXIE_EPSILON
+    initialOffset = offset / 2f0 + PATH_EPSILON
     numHits = 0
     yLine = Float32(y) + initialOffset - offset
     for m in 1:quality
@@ -392,7 +447,6 @@ function computeCoverage!(coverages::Vector{UInt8}, hits::Vector{Hit}, imageWidt
         end
         numHits > 1 && sortHits!(hits, numHits)
         if aa
-            # Upstream walks and accumulates per sample row, inside the loop.
             for (prevAt, at, _cnt) in walk(hits, numHits, rule)
                 fillStart = fixedInteger(prevAt)
                 pixelCrossed = fixedInteger(at) != fixedInteger(prevAt)
@@ -418,14 +472,9 @@ function computeCoverage!(coverages::Vector{UInt8}, hits::Vector{Hit}, imageWidt
                 end
                 fillLen = fixedInteger(at) - fillStart
                 if fillLen > 0
-                    # Fill absolute pixels [fillStart, fillStart+fillLen) using the
-                    # same 1-based index mapping as the left/right slivers
-                    # (absolute_pixel - startX + 1); upstream covers exactly fillLen
-                    # pixels: `for j in fillStart ..< fillStart+fillLen`.
                     lo = max(fillStart - startX + 1, 1)
                     hi = min(fillStart + fillLen - startX, length(coverages))
                     for k in lo:hi
-                        # uint8 accumulation wraps (upstream release semantics)
                         coverages[k] = UInt8((Int(coverages[k]) + Int(sampleCoverage)) & 0xff)
                     end
                 end
@@ -436,8 +485,10 @@ function computeCoverage!(coverages::Vector{UInt8}, hits::Vector{Hit}, imageWidt
 end
 
 """
-Write a solid color over the 0-based span `[x0, x1)` of row `y0..y1-1`
-(upstream `fillUnsafe` in scalar form).
+    fillRowRange(image::Image, rgbx::ColorRGBX, x0::Int, y0::Int, x1::Int, y1::Int)
+
+Overwrite the zero-based rectangle `[x0,x1) × [y0,y1)` after clipping it to
+the image. Empty or offscreen rectangles leave it unchanged.
 """
 function fillRowRange(image::Image, rgbx::ColorRGBX, x0::Int, y0::Int, x1::Int, y1::Int)
     xlo = max(x0, 0)
@@ -463,9 +514,10 @@ function fillRowRange(image::Image, rgbx::ColorRGBX, x0::Int, y0::Int, x1::Int, 
 end
 
 """
-Fill the 0-based span `[x0, x1)` of row `y` (upstream `fillHits` span loop
-for Normal/Overwrite/Mask; clamps the span to the image; the mask-mode
-clears for the row's uncovered parts live in `fillShapes`/`fillCoverageLine`)
+    fillHitsLine(image::Image, rgbx::ColorRGBX, y::Int, x0::Int, x1::Int, blendMode)
+
+Blend a full-coverage span `[x0,x1)` clipped to row `y`. Coordinates are
+zero-based. The caller clears uncovered pixels for `MaskBlend`.
 """
 function fillHitsLine(image::Image, rgbx::ColorRGBX, y::Int, x0::Int, x1::Int, blendMode)
     lo = max(x0, 0)
@@ -474,8 +526,6 @@ function fillHitsLine(image::Image, rgbx::ColorRGBX, y::Int, x0::Int, x1::Int, b
         return nothing
     end
     if blendMode === MaskBlend
-        # Upstream skips the write when rgbx.a == 255 (blendMask with an
-        # opaque source is the identity: ch * 255 div 255 == ch).
         rgbx.a == 0xff && return nothing
         for x in lo:(hi - 1)
             backdrop = getColor(image, x + 1, y + 1)
@@ -499,10 +549,11 @@ function fillHitsLine(image::Image, rgbx::ColorRGBX, y::Int, x0::Int, x1::Int, b
 end
 
 """
-Blit a per-pixel coverage row (0-based `x = startX + k`) into the image
-(upstream `fillCoverage`: Normal/Overwrite branches; plus the MaskBlend
-branch where full coverage keeps the pixel, zero coverage clears it, and
-the row's uncovered ends are cleared).
+    fillCoverageLine(image::Image, rgbx::ColorRGBX, startX::Int, y::Int, coverages::Vector{UInt8}, blendMode)
+
+Blend one zero-based coverage row into the destination. `MaskBlend` scales
+the backdrop by the product of source alpha and coverage and clears the
+uncovered parts of the row.
 """
 function fillCoverageLine(image::Image, rgbx::ColorRGBX, startX::Int, y::Int, coverages::Vector{UInt8}, blendMode)
     d = image.data
@@ -510,7 +561,7 @@ function fillCoverageLine(image::Image, rgbx::ColorRGBX, startX::Int, y::Int, co
     if blendMode === MaskBlend
         for k in 1:length(coverages)
             cov = coverages[k]
-            cov == 0xff && continue # full cover: keep the pixel (upstream skip)
+            cov == 0xff && rgbx.a == 0xff && continue
             j = (y * w + (startX + k - 1)) * 4
             backdrop = ColorRGBX(d[j + 1], d[j + 2], d[j + 3], d[j + 4])
             out = blendMask(backdrop, rgbx * cov)
@@ -551,6 +602,12 @@ function fillCoverageLine(image::Image, rgbx::ColorRGBX, startX::Int, y::Int, co
     return nothing
 end
 
+"""
+    _blendFillPixel(image::Image, x0::Int, y0::Int, rgbx::ColorRGBX, area::Float32, blendMode)
+
+Scale the source by the covered fraction of one valid zero-based pixel and
+blend it into the image.
+"""
 function _blendFillPixel(image::Image, x0::Int, y0::Int, rgbx::ColorRGBX, area::Float32, blendMode)
     j = (y0 * image.width + x0) * 4
     d = image.data
@@ -568,11 +625,12 @@ function _blendFillPixel(image::Image, x0::Int, y0::Int, rgbx::ColorRGBX, area::
 end
 
 """
-Trapezoid fast path for a scanline fully inside all edges
-(upstream `fillShapes` trapezoid shortcut): trapezoids at the edges with the
-exact per-pixel coverage area (triangle + rectangle decomposition) and a
-flat fill in between. Returns false if the shortcut's preconditions fail,
-leaving the coverage pass to run instead.
+    fillTrapezoids!(image, rgbx::ColorRGBX, y::Int, part::Partition, entryIndices::Vector{Int}, numEntryIndices::Int, traps::Vector{Segment}, rule, blendMode)
+
+Fill a zero-based scanline using exact per-pixel edge areas and interior spans.
+Integrate visible edge areas from the clipped left pixel boundary. Reorder
+the caller's scratch indices and return `false` when the scanline needs
+the sampled coverage pass.
 """
 function fillTrapezoids!(image, rgbx::ColorRGBX, y::Int, part::Partition, entryIndices::Vector{Int}, numEntryIndices::Int, traps::Vector{Segment}, rule, blendMode)
     W = image.width
@@ -602,7 +660,6 @@ function fillTrapezoids!(image, rgbx::ColorRGBX, y::Int, part::Partition, entryI
     for i in 1:(numEntryIndices - 1)
         l = traps[entryIndices[i]]
         r = traps[entryIndices[i + 1]]
-        # upstream: `leftMaxX.ceil.int > rightMinX.int` (both truncate)
         if Int(ceil(Float32(max(l.at.x, l.to.x)))) > Int(trunc(min(r.at.x, r.to.x)))
             return false
         end
@@ -618,7 +675,7 @@ function fillTrapezoids!(image, rgbx::ColorRGBX, y::Int, part::Partition, entryI
         i += 2
     end
     # Julia `a:b:c` is start:step:stop -- iterate steps of 2 up to numEntryIndices.
-    filledTo = 0 # upstream `filledTo` (last pair's right edge, mask clears)
+    filledTo = 0
     for i in 2:2:numEntryIndices
         left = part.entries[entryIndices[i - 1]]
         right = part.entries[entryIndices[i]]
@@ -627,7 +684,6 @@ function fillTrapezoids!(image, rgbx::ColorRGBX, y::Int, part::Partition, entryI
         leftMaxX = max(tl.at.x, tl.to.x)
         rightMinX = min(tr.at.x, tr.to.x)
         fillBegin = clamp(Int(ceil(leftMaxX)), 0, W)
-        # upstream: `rightMinX.trunc.int`
         fillEnd = clamp(Int(trunc(Float32(rightMinX))), 0, W)
         # Middle: full coverage between the two rounded boundaries
         fillHitsLine(image, rgbx, y, fillBegin, fillEnd, blendMode)
@@ -635,12 +691,11 @@ function fillTrapezoids!(image, rgbx::ColorRGBX, y::Int, part::Partition, entryI
         inverted = tl.at.x < tl.to.x
         sliverStart = min(tl.at.x, tl.to.x)
         rectStart = leftMaxX
-        pen = sliverStart
+        pen = max(sliverStart,0f0)
         prevPen = sliverStart
-        penY = inverted ? Float32(y) : Float32(y + 1)
+        penY = pen > sliverStart ? solveY(left,pen) : (inverted ? scanTop : scanBottom)
         prevPenY = penY
-        # upstream: `for x in sliverStart.int ..< rectStart.ceil.int`
-        for x in Int(trunc(sliverStart)):(Int(ceil(rectStart)) - 1)
+        for x in Int(trunc(pen)):(fillBegin - 1)
             prevPen = pen
             pen = Float32(x + 1)
             rightRectArea = 0f0
@@ -650,50 +705,37 @@ function fillTrapezoids!(image, rgbx::ColorRGBX, y::Int, part::Partition, entryI
             end
             prevPenY = penY
             penY = solveY(left, pen)
-            if x >= 0 && x < W
-                run = pen - prevPen
-                triangleArea = 0.5f0 * run * abs(penY - prevPenY)
-                rectArea = (inverted ? (prevPenY - Float32(y)) :
-                    (Float32(y + 1) - prevPenY)) * run
-                area = triangleArea + rectArea + rightRectArea
-                # upstream: `hasCoverage(area) or clearsUncovered` (MaskBlend
-                # writes even sub-quantized slivers, which clear the pixel)
-                (hasCoverage(area) || blendMode === MaskBlend) &&
-                    _blendFillPixel(image, x, y, rgbx, area, blendMode)
-            end
+            run = pen - prevPen
+            triangleArea = 0.5f0 * run * abs(penY - prevPenY)
+            rectArea = (inverted ? (prevPenY - scanTop) : (scanBottom - prevPenY)) * run
+            area = triangleArea + rectArea + rightRectArea
+            (hasCoverage(area) || blendMode === MaskBlend) &&
+                _blendFillPixel(image, x, y, rgbx, area, blendMode)
         end
         # Right-side partial coverage
         inverted = tr.at.x > tr.to.x
         rectEnd = rightMinX
         sliverEnd = max(tr.at.x, tr.to.x)
-        pen = rectEnd
+        pen = max(rectEnd,0f0)
         prevPen = rectEnd
-        penY = inverted ? Float32(y + 1) : Float32(y)
+        penY = pen > rectEnd ? solveY(right,pen) : (inverted ? scanBottom : scanTop)
         prevPenY = penY
-        # upstream: `for x in rectEnd.int ..< sliverEnd.ceil.int`
-        for x in Int(trunc(rectEnd)):(Int(ceil(sliverEnd)) - 1)
+        for x in fillEnd:(min(Int(ceil(sliverEnd)),W) - 1)
             prevPen = pen
             pen = Float32(x + 1)
-            leftRectArea = abs(prevPen) - trunc(abs(prevPen)) # upstream
-            # `prevPen.fractional` = vmath fract: abs-based, so negative
-            # pens (possible under rotated transforms) stay positive.
+            leftRectArea = prevPen - Float32(x)
             if pen > sliverEnd
                 pen = sliverEnd
             end
             prevPenY = penY
             penY = solveY(right, pen)
-            if x >= 0 && x < W
-                run = pen - prevPen
-                triangleArea = 0.5f0 * run * abs(penY - prevPenY)
-                rectArea = (inverted ? (penY - Float32(y)) :
-                    (Float32(y + 1) - penY)) * run
-                area = leftRectArea + triangleArea + rectArea
-                (hasCoverage(area) || blendMode === MaskBlend) &&
-                    _blendFillPixel(image, x, y, rgbx, area, blendMode)
-            end
+            run = pen - prevPen
+            triangleArea = 0.5f0 * run * abs(penY - prevPenY)
+            rectArea = (inverted ? (penY - scanTop) : (scanBottom - penY)) * run
+            area = leftRectArea + triangleArea + rectArea
+            (hasCoverage(area) || blendMode === MaskBlend) &&
+                _blendFillPixel(image, x, y, rgbx, area, blendMode)
         end
-        # Upstream mask mode: clear the gap between this pair's left edge and
-        # the previous pair's right edge, then advance the frontier.
         if blendMode === MaskBlend
             clearTo = Int(trunc(min(tl.at.x, tl.to.x)))
             fillRowRange(image, ColorRGBX(0x00, 0x00, 0x00, 0x00),
@@ -708,18 +750,17 @@ function fillTrapezoids!(image, rgbx::ColorRGBX, y::Int, part::Partition, entryI
     return true
 end
 
-"""Scanline point test (upstream `overlaps`, paths.nim L2232): a
-horizontal scanline rightward from the test point; hits are 1/256
-fixed-point x's with the segment windings, sorted and walked. A point
-past the last hit is outside (upstream falls through to `false`)."""
+"""
+    overlaps(shapes::Vector{Vector{Vec2}}, test::Vec2, rule)
+
+Test a point in pixel coordinates against the contour winding spans.
+"""
 function overlaps(shapes::Vector{Vector{Vec2}}, test::Vec2, rule)
     hits = Vector{Hit}()
     scanline = Line(Vec2(0f0, test.y), Vec2(1000f0, test.y))
     for sw in shapesToSegments(shapes, true)
         seg = sw.segment
         seg.at.y <= test.y <= seg.to.y || continue
-        # Line/segment intersection (upstream bumpy `intersects`): u is the
-        # parameter along the segment; parallel (denom 0) yields NaN/Inf.
         s1 = scanline.b - scanline.a
         s2 = seg.to - seg.at
         u = (s1.x * (scanline.a.y - seg.at.y) -
@@ -741,13 +782,11 @@ function overlaps(shapes::Vector{Vector{Vec2}}, test::Vec2, rule)
 end
 
 """
-Solid-fill the shapes into the image (upstream `fillShapes` for
-Normal/Overwrite/MaskBlend; the mask mode clears the uncovered parts of the
-row as upstream does): within `snapToPixels(bound)` per partition -- two
-non-intersecting spanning segments take the pixel-aligned fast path, a
-fully-spanning even entry set takes the trapezoid shortcut per scanline,
-otherwise the coverage pass (AA: 5-sampled `computeCoverage` + blended rows;
-no-AA: solid row fills from the integer hit walk).
+    fillShapes(image::Image, shapes::Vector{Vector{Vec2}}, color::ColorRGBX, rule; blendMode=NormalBlend)
+
+Blend closed contours in pixel coordinates into `image`. Use exact span or
+edge coverage where the scanline preconditions hold and sample other rows.
+`MaskBlend` clears destination pixels outside the filled contours.
 """
 
 function fillShapes(image::Image, shapes::Vector{Vector{Vec2}}, color::ColorRGBX, rule; blendMode = NormalBlend)
@@ -764,7 +803,7 @@ function fillShapes(image::Image, shapes::Vector{Vector{Vec2}}, color::ColorRGBX
     if pathWidth == 0
         if blendMode === MaskBlend
             # The path is entirely outside the image horizontally, but a mask
-            # fill still records that: clear the whole image (upstream).
+            # fill still records that: clear the whole image.
             fillRowRange(image, zeroPx, 0, 0, W, H)
         end
         return nothing
@@ -788,19 +827,13 @@ function fillShapes(image::Image, shapes::Vector{Vector{Vec2}}, color::ColorRGBX
         partHeight == 0 && continue
 
         if part.twoNonintersectingSpanningSegments && !part.requiresAntiAliasing
-            # No AA needed: two vertical pixel-aligned lines
-            # upstream casts with `.int` (truncation)
             minX = clamp(Int(trunc(part.entries[1].segment.at.x)), 0, W)
             maxX = clamp(Int(trunc(part.entries[2].segment.at.x)), 0, W)
             skipBlending = blendMode === OverwriteBlend ||
                 (blendMode === NormalBlend && rgbx.a == 0xff)
             if skipBlending && minX == 0 && maxX == W
-                # Greedy: one big multi-row fill (upstream fillUnsafe over
-                # `dataIndex(0, y)` .. `dataIndex(0, y + partitionHeight)`).
                 fillRowRange(image, rgbx, 0, y, W, y + partHeight)
             elseif blendMode === MaskBlend
-                # Upstream fillHits (maskClears): clear both row ends, blend
-                # the span between.
                 for r in 0:(partHeight - 1)
                     fillRowRange(image, zeroPx, 0, y + r, minX, y + r + 1)
                     fillHitsLine(image, rgbx, y + r, minX, maxX, blendMode)
@@ -844,8 +877,6 @@ function fillShapes(image::Image, shapes::Vector{Vector{Vec2}}, color::ColorRGBX
         if part.requiresAntiAliasing
             fillCoverageLine(image, rgbx, startX, y, coverages, blendMode)
         elseif blendMode === MaskBlend
-            # Upstream fillHits (maskClears = true): clear the gap before each
-            # span, blend the span, then clear both ends of the row.
             filledTo = startX
             for (prevAt, at, _cnt) in walk(hits, numHits, rule)
                 fillStart = fixedInteger(prevAt)
@@ -871,8 +902,6 @@ function fillShapes(image::Image, shapes::Vector{Vector{Vec2}}, color::ColorRGBX
         y += 1
     end
 
-    # Upstream: a MaskBlend fill clears the rows fully above and below the
-    # path's bounds, recording that they are uncovered by the clip.
     if blendMode === MaskBlend
         fillRowRange(image, zeroPx, 0, 0, W, startY)
         fillRowRange(image, zeroPx, 0, pathHeight, W, H)
@@ -881,14 +910,14 @@ function fillShapes(image::Image, shapes::Vector{Vector{Vec2}}, color::ColorRGBX
 end
 
 """
-Fill `path` (a `Path` or an SVG path string) with a solid color into
-`image` (upstream `fillPath` solid-paint path): the path is closed into
-shapes, transformed by `transform` (exactly once), and rasterized with
-`windingRule` under `blendMode` (Normal by default, as the documented
-entry point). Colors convert to premultiplied alpha before blending.
-Mutates `image` and returns nothing.
+    fillPath(image::Image, path, color; transform::Mat3=mat3(), windingRule=NonZero, blendMode=NormalBlend)
+
+Fill a `Path` or SVG path string with a solid color after applying `transform`.
+Convert the color to premultiplied alpha and blend using the selected winding
+rule. Transparent overwrite clears the covered shape. A transparent mask
+clears the destination. Mutate `image` and return `nothing`.
 """
-function fillPath(image::Image, path, color, ; transform::Mat3 = mat3(),
+function fillPath(image::Image, path, color; transform::Mat3 = mat3(),
     windingRule = NonZero, blendMode = NormalBlend)
     (windingRule === NonZero || windingRule === EvenOdd) ||
         throw(ArgumentError("windingRule must be NonZero or EvenOdd"))
@@ -896,8 +925,8 @@ function fillPath(image::Image, path, color, ; transform::Mat3 = mat3(),
         color isa ColorRGBA ? rgbx(color) :
         color isa ColorRGB ? rgbx(color) :
         throw(ArgumentError("color must be a ColorRGB, ColorRGBA or ColorRGBX"))
-    if c.a == 0x00
-        return nothing # zero-alpha solid (upstream fillPath gate)
+    if c.a == 0x00 && blendMode !== OverwriteBlend && blendMode !== MaskBlend
+        return nothing
     end
     src = path isa Path ? path :
         path isa String ? parsePath(path) :

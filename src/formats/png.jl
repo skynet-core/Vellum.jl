@@ -1,25 +1,7 @@
-# ---------- PNG (T008) ----------
-# Upstream reference: pixie/fileformats/png.nim (zippy-based, reference-only
-# per D008). The codec itself is the `PNGFiles` package (libpng);
-# this file pins the boundary conversions upstream applies:
-# - decode: PNG straight RGBA -> `toPremultipliedAlpha` (our `rgbx`) into
-#   the stored premultiplied image (upstream `newImage(Png)` L584-593);
-# - encode: stored premultiplied -> `toStraightAlpha` (upstream
-#   `encodePng(Image)` L888-897) before the 8-bit RGBA payload;
-# - dimensions read the IHDR only (upstream `decodePngDimensions` L613-633).
-#
-# Pinned differences (recorded in COMPATIBILITY):
-# - 16-bit samples are explicitly quantized by `(v*255+32767) div 65535`;
-#   PNGFiles retains N0f16 samples. VTR-007 tests both precisions and all
-#   gray/gray-alpha/RGB/RGBA channel layouts, including the B01 regression.
-# - Encode settings: PNGFiles `save` runs with its package defaults
-#   (level Z_BEST_SPEED, strategy Z_RLE, PAETH filter); the measured
-#   alternative filter/strategy combinations were within run-to-run
-#   noise on the benchmark workload, so no override is pinned.
-# - Interlacing/palette/tRNS are handled by libpng exactly per the PNG
-#   spec; upstream's own decoder (png.nim L641-756) produces identical
-#   pixels for valid files.
-#
+# ---------- PNG ----------
+# PNGFiles handles the codec. Decoding premultiplies straight-alpha pixels,
+# and encoding converts them back to straight RGBA. Sixteen-bit samples are
+# quantized by (v*255+32767) div 65535. Dimension reads stop at IHDR.
 
 const _PNGFILES_PKGID = Base.PkgId(
     Base.UUID("f57f5aa1-a3ce-4bc8-8ab9-96f992907883"), "PNGFiles")
@@ -34,7 +16,7 @@ function _pngLoad(data::Vector{UInt8})
 end
 
 """
-Decode PNG bytes into an `Image` (upstream `decodePng(data).convertToImage()`):
+Decode PNG bytes into an `Image`:
 straight RGBA in, premultiplied stored pixels out.
 """
 function decodePNG(data::Vector{UInt8})
@@ -94,11 +76,7 @@ end
 _pngByte(value::UInt8) = value
 _pngByte(value::UInt16) = UInt8((UInt32(value) * 255 + 32767) ÷ 65535)
 
-"""
-Encode an `Image` to PNG bytes (upstream `encodePng(Image)`): premultiplied
-stored pixels are converted to straight RGBA (our `toStraightAlpha`, the
-upstream `toStraightAlpha` path) before encoding.
-"""
+"""Encode an image to PNG after converting stored pixels to straight RGBA."""
 function encodePNG(image::Image)
     png = _requirePngFiles()
     d = image.data
@@ -114,7 +92,6 @@ function encodePNG(image::Image)
             i = srow + 4 * x
             a = d[i + 4]
             k = x * h + y
-            # Opaque pixels need no conversion; share the pinned formula otherwise.
             c = a == 0xff ? ColorRGBA(d[i + 1], d[i + 2], d[i + 3], a) :
                 toStraightAlpha(ColorRGBX(d[i + 1], d[i + 2], d[i + 3], a))
             out[k + 1] = c.r
@@ -135,11 +112,7 @@ function encodePNG(image::Image)
     end
 end
 
-"""
-Read the PNG dimensions from an IHDR header (upstream
-`decodePngDimensions`): magic + first chunk checks, big-endian width/height.
-No codec package needed.
-"""
+"""Read the PNG width and height from the IHDR header."""
 function decodePNGDimensions(data::Vector{UInt8})
     # 8 signature + (4 len + 4 type + 13 IHDR data + 4 CRC) + trailing room.
     length(data) < 8 + (8 + 13 + 4) + 4 &&

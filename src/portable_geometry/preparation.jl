@@ -1,3 +1,10 @@
+"""
+    PreparedGeometry
+
+Contours and conservative bounds in canvas units, together with the fill
+rule and paint mapping. Stroke pieces use the union of all contours.
+A geometry without points has no bounds.
+"""
 struct PreparedGeometry
     contours::Tuple{Vararg{Contour}}
     winding::Symbol
@@ -7,6 +14,12 @@ struct PreparedGeometry
     bounds::Union{Nothing,NTuple{4,Float64}}
 end
 
+"""
+    paint_mapping(paint::PaintDescriptor, transform)
+
+Map canvas points to paint space. Reject a degenerate gradient axis,
+mixed stop spaces or an unsupported paint.
+"""
 function paint_mapping(paint::PaintDescriptor,transform)
     paint isa Solid && return Transform2D()
     paint isa LinearGradient || model_error(:unsupported,"unsupported geometry paint")
@@ -16,38 +29,98 @@ function paint_mapping(paint::PaintDescriptor,transform)
     return inverse_transform(paint.space === :local ? transform*paint.transform : paint.transform)
 end
 
-function prepared(contours,paint,transform,winding,union_pieces,padding,mapping)
-    mapped_contours = Contour[]
+"""
+    MappedContours
+
+Collect final contours in canvas units. Fills and expanded stroke polygons
+share a reusable object-space point buffer for the duration of one lowering.
+"""
+struct MappedContours
+    transform::Transform2D
+    points::Vector{Point}
+    contours::Vector{Contour}
+end
+
+"""
+    finish_contour!(out::MappedContours, points, first_point, closed)
+
+Map the completed contour in place before publishing its immutable points.
+The native collector resets the buffer and starts each contour at index one.
+"""
+function finish_contour!(out::MappedContours, points::Vector{Point}, first_point::Int, closed::Bool)
+    for i in eachindex(points)
+        points[i] = mapped(out.transform, points[i])
+    end
+    return finish_contour!(out.contours, points, first_point, closed)
+end
+
+"""
+    begin_polygon!(out::MappedContours)
+
+Reuse the collector's empty point buffer for the next stroke polygon.
+"""
+begin_polygon!(out::MappedContours) = out.points
+
+"""
+    polygon_vertex!(out::MappedContours, piece, point, work)
+
+Charge one stroke vertex and append its object-space coordinates.
+"""
+polygon_vertex!(::MappedContours, piece::Vector{Point}, point, work) = emit!(piece, point, work)
+
+"""
+    finish_polygon!(out::MappedContours, piece)
+
+Publish a completed stroke polygon and reset its scratch buffer.
+"""
+finish_polygon!(out::MappedContours, piece::Vector{Point}) = finish_contour!(out, piece, 1, true)
+
+"""
+    prepared(out::MappedContours, paint, winding, union_pieces, padding, mapping)
+
+Combine the bounds of the published contours and expand them by the mapped
+object-space padding.
+"""
+function prepared(out::MappedContours,paint,winding,union_pieces,padding,mapping)
     xmin,ymin,xmax,ymax = Inf,Inf,-Inf,-Inf
-    for contour in contours
-        points = Point[]
-        for point in contour.points
-            p = mapped(transform,point)
-            push!(points,p)
-            xmin,ymin = min(xmin,p[1]),min(ymin,p[2])
-            xmax,ymax = max(xmax,p[1]),max(ymax,p[2])
-        end
-        push!(mapped_contours,Contour(Tuple(points),contour.closed))
+    for contour in out.contours
+        left,top,right,bottom = contour.bounds
+        xmin,ymin = min(xmin,left),min(ymin,top)
+        xmax,ymax = max(xmax,right),max(ymax,bottom)
     end
     bounds = if xmin==Inf
         nothing
     else
-        a,b,c,d,_,_ = transform.coefficients
+        a,b,c,d,_,_ = out.transform.coefficients
         px,py = logical((abs(a)+abs(c))*padding),logical((abs(b)+abs(d))*padding)
         (logical(xmin-px),logical(ymin-py),logical(xmax+px),logical(ymax+py))
     end
-    return PreparedGeometry(Tuple(mapped_contours),winding,union_pieces,paint,mapping,bounds)
+    return PreparedGeometry(Tuple(out.contours),winding,union_pieces,paint,mapping,bounds)
 end
 
+"""
+    lower_fill(path::PathData, paint::PaintDescriptor; transform=Transform2D(), winding=:nonzero, tolerance=1/256, max_vertices=1_000_000)
+
+Flatten and transform a filled path, keeping its winding rule. Tolerance
+is in object units. Invalid geometry or exhausted work raises `ModelError`.
+"""
 function lower_fill(path::PathData,paint::PaintDescriptor; transform::Transform2D=Transform2D(),
                     winding::Symbol=:nonzero,tolerance::Real=1/256,max_vertices::Integer=1_000_000)
     option(winding,(:nonzero,:evenodd))
     tol = tolerance_value(tolerance)
     mapping = paint_mapping(paint,transform)
-    contours = flatten_path(path,tol,budget(max_vertices))
-    return prepared(contours,paint,transform,winding,false,path.has_curves ? tol : 0.0,mapping)
+    out = MappedContours(transform,Point[],Contour[])
+    walk_path!(out,out.points,path,tol,budget(max_vertices))
+    return prepared(out,paint,winding,false,path.has_curves ? tol : 0.0,mapping)
 end
 
+"""
+    lower_stroke(path::PathData, paint::PaintDescriptor, style::StrokeStyle=StrokeStyle(); transform=Transform2D(), tolerance=1/256, max_vertices=1_000_000)
+
+Flatten, dash and expand the object-space stroke before transforming it.
+The result contains filled pieces and conservative canvas bounds. Invalid
+geometry or exhausted work raises `ModelError`.
+"""
 function lower_stroke(path::PathData,paint::PaintDescriptor,style::StrokeStyle=StrokeStyle();
                       transform::Transform2D=Transform2D(),tolerance::Real=1/256,
                       max_vertices::Integer=1_000_000)
@@ -59,7 +132,7 @@ function lower_stroke(path::PathData,paint::PaintDescriptor,style::StrokeStyle=S
         model_error(:resource_limit,"stroke half-width below representable precision")
     work = budget(max_vertices)
     contours = flatten_path(path,tol,work)
-    pieces = Contour[]
+    pieces = MappedContours(transform,Point[],Contour[])
     if style.width > 0
         for contour in contours
             fragments = isempty(style.dashes) ? (contour,) : dashed(contour,style,work)
@@ -69,18 +142,28 @@ function lower_stroke(path::PathData,paint::PaintDescriptor,style::StrokeStyle=S
         end
     end
     padding = path.has_curves || style.cap===:round || style.join===:round ? tol : 0.0
-    result = prepared(pieces,paint,transform,:nonzero,true,padding,mapping)
+    result = prepared(pieces,paint,:nonzero,true,padding,mapping)
     if path.has_curves && result.bounds !== nothing
         # Control hull plus maximum cap/miter reach also bounds the unflattened stroke.
         reach = logical(style.width/2*max(1,style.miter_limit,sqrt(2)))
         a,b,c,d,_,_ = transform.coefficients
         px,py = logical((abs(a)+abs(c))*reach),logical((abs(b)+abs(d))*reach)
         xmin,ymin,xmax,ymax = result.bounds
-        for command in path.commands
-            for i in 2:2:length(command)-1
-                p = mapped(transform,(command[i],command[i+1]))
+        for cmd in path._commands
+            op = cmd.opcode
+            op == Int32(5) && continue
+            p = mapped(transform, cmd.a)
+            xmin,ymin = min(xmin,logical(p[1]-px)),min(ymin,logical(p[2]-py))
+            xmax,ymax = max(xmax,logical(p[1]+px)),max(ymax,logical(p[2]+py))
+            if op >= Int32(3)
+                p = mapped(transform, cmd.b)
                 xmin,ymin = min(xmin,logical(p[1]-px)),min(ymin,logical(p[2]-py))
                 xmax,ymax = max(xmax,logical(p[1]+px)),max(ymax,logical(p[2]+py))
+                if op == Int32(4)
+                    p = mapped(transform, cmd.c)
+                    xmin,ymin = min(xmin,logical(p[1]-px)),min(ymin,logical(p[2]-py))
+                    xmax,ymax = max(xmax,logical(p[1]+px)),max(ymax,logical(p[2]+py))
+                end
             end
         end
         result = PreparedGeometry(result.contours,result.winding,true,paint,mapping,(xmin,ymin,xmax,ymax))
@@ -88,21 +171,78 @@ function lower_stroke(path::PathData,paint::PaintDescriptor,style::StrokeStyle=S
     return result
 end
 
+"""
+    lower_geometry(op::FillPath; kwargs...)
+
+Prepare a fill using its captured paint, winding and transform.
+"""
 lower_geometry(op::FillPath; kwargs...) = lower_fill(op.path,op.state.fill;
     transform=op.state.transform,winding=op.winding,kwargs...)
+"""
+    lower_geometry(op::StrokePath; kwargs...)
+
+Prepare a stroke using its captured paint, style and transform.
+"""
 lower_geometry(op::StrokePath; kwargs...) = lower_stroke(op.path,op.state.stroke,
     op.state.stroke_style;transform=op.state.transform,kwargs...)
+"""
+    geometry_bounds(geometry::PreparedGeometry)
+
+Return conservative canvas bounds as `(xmin, ymin, xmax, ymax)` or
+`nothing` when the geometry is empty.
+"""
 geometry_bounds(geometry::PreparedGeometry) = geometry.bounds
 
+"""
+    ORIENTATION_WORDS
+
+Number of 64-bit words in the exact signed orientation accumulator.
+"""
 const ORIENTATION_WORDS=67 # 4288 two's-complement bits; |determinant| < 2^4199.
 # Includes conservative scalar/call-state storage; see the liveness table in the geometry reference.
+"""
+    ORIENTATION_STATE_BYTES
+
+Reserved bytes for the exact predicate's scalar and call state.
+"""
 const ORIENTATION_STATE_BYTES=1024
+"""
+    ORIENTATION_BYTES
+
+Total reserved byte cost of one exact orientation workspace.
+"""
 const ORIENTATION_BYTES=ORIENTATION_WORDS*sizeof(UInt64)+ORIENTATION_STATE_BYTES
+"""
+    ORIENTATION_PRIMITIVE_BOUND
+
+Conservative primitive work charge for one exact orientation predicate.
+"""
 const ORIENTATION_PRIMITIVE_BOUND=32768
+"""
+    orientation_workspace()
+
+Allocate a reusable zeroed accumulator for exact orientation.
+"""
 orientation_workspace()=zeros(UInt64,ORIENTATION_WORDS)
+"""
+    RenderCancelled
+
+Signal a cancellation observed during geometry evaluation.
+"""
 struct RenderCancelled <: Exception end
+"""
+    orientation_cancel(token)
+
+Raise `RenderCancelled` when the caller's optional cancellation flag is set.
+"""
 orientation_cancel(token)=token!==nothing && token.requested[] ? throw(RenderCancelled()) : nothing
 
+"""
+    orientation_parts(x::Float64)
+
+Split a finite coordinate into its binary significand, exponent offset
+and sign for integer accumulation.
+"""
 @inline function orientation_parts(x::Float64)
     bits=reinterpret(UInt64,x)
     exponent=Int((bits>>52)&0x7ff)
@@ -111,6 +251,12 @@ orientation_cancel(token)=token!==nothing && token.requested[] ? throw(RenderCan
      exponent==0 ? 0 : exponent-1,bits>>63!=0)
 end
 
+"""
+    orientation_product!(words, a, b, subtract)
+
+Accumulate the exact signed product of two binary64 coordinates into
+the word buffer. The caller chooses whether to subtract the product.
+"""
 function orientation_product!(words,a,b,subtract)
     am,ae,an=orientation_parts(a)
     bm,be,bn=orientation_parts(b)
@@ -140,6 +286,12 @@ function orientation_product!(words,a,b,subtract)
     nothing
 end
 
+"""
+    orientation_exact(a, b, p, words=orientation_workspace())
+
+Reset the integer workspace and evaluate the determinant sign of
+`a → b` and `a → p` exactly for finite Float64 points.
+"""
 function orientation_exact(a,b,p,words=orientation_workspace())
     length(words)==ORIENTATION_WORDS || model_error(:invalid_state,"invalid orientation workspace")
     fill!(words,0)
@@ -155,6 +307,12 @@ function orientation_exact(a,b,p,words=orientation_workspace())
 end
 
 # `nothing` means the floating-point sign is uncertified, never "on the edge".
+"""
+    orientation_filter(a, b, p)
+
+Certify the orientation sign with range and rounding-error bounds.
+Return `nothing` when the exact fallback is needed.
+"""
 @inline function orientation_filter(a,b,p)
     Base.JLOptions().fast_math==1 && return nothing
     if a[1]==b[1]
@@ -174,6 +332,12 @@ end
     abs(determinant)>bound ? (determinant>0 ? 1 : -1) : nothing
 end
 
+"""
+    orientation_sign(a, b, p, workspace=nothing, token=nothing)
+
+Return the exact sign of the oriented triangle. Reuse the supplied
+workspace on fallback and check the optional cancellation flag.
+"""
 @inline function orientation_sign(a,b,p,workspace=nothing,token=nothing)
     orientation_cancel(token)
     result=orientation_filter(a,b,p)
@@ -185,6 +349,12 @@ end
     result
 end
 
+"""
+    winding_workspace(contour, point, workspace, token)
+
+Count signed ray crossings at a canvas point. Return the count and the
+workspace allocated or reused by exact predicates.
+"""
 function winding_workspace(contour,point,workspace,token)
     orientation_cancel(token)
     result = 0
@@ -205,8 +375,19 @@ function winding_workspace(contour,point,workspace,token)
     end
     return result,workspace
 end
+"""
+    winding_at(contour, point)
+
+Return the signed ray-crossing count for one contour at a canvas point.
+"""
 winding_at(contour,point)=first(winding_workspace(contour,point,nothing,nothing))
 
+"""
+    contains(geometry::PreparedGeometry, point::Tuple{Real,Real}, workspace=nothing, token=nothing)
+
+Test a canvas point with the geometry's winding rule or union of pieces.
+The caller may supply a reusable accumulator and cancellation token.
+"""
 function contains(geometry::PreparedGeometry,point::Tuple{Real,Real},workspace=nothing,token=nothing)
     p = map(logical,point)
     winding=0
@@ -221,9 +402,20 @@ function contains(geometry::PreparedGeometry,point::Tuple{Real,Real},workspace=n
     return geometry.winding === :nonzero ? winding!=0 : isodd(winding)
 end
 
+"""
+    premultiplied(color)
+
+Return the color's premultiplied red, green, blue and alpha channels.
+"""
 premultiplied(color) = (color.channels[1]*color.channels[4],
     color.channels[2]*color.channels[4],color.channels[3]*color.channels[4],color.channels[4])
 
+"""
+    paint_color(geometry::PreparedGeometry, point::Tuple{Real,Real})
+
+Evaluate the solid color or interpolate the gradient at a canvas point.
+Return premultiplied channels and clamp the gradient to its endpoint stops.
+"""
 function paint_color(geometry::PreparedGeometry,point::Tuple{Real,Real})
     p = map(logical,point)
     paint = geometry.paint
@@ -246,7 +438,12 @@ function paint_color(geometry::PreparedGeometry,point::Tuple{Real,Real})
     return ntuple(i -> a[i]*(1-weight)+b[i]*weight,4)
 end
 
-"""Rebase before narrowing; reject unrepresentable output rather than emit infinities."""
+"""
+    rebase(geometry::PreparedGeometry, origin::Tuple{Real,Real}; max_error=1/256)
+
+Subtract a canvas origin before narrowing vertices to Float32. Check
+finite output and the maximum absolute coordinate error in canvas units.
+"""
 function rebase(geometry::PreparedGeometry,origin::Tuple{Real,Real};max_error::Real=1/256)
     offset = map(logical,origin)
     limit = tolerance_value(max_error)

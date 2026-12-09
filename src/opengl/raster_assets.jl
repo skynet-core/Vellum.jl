@@ -66,18 +66,20 @@ Collect distinct visible-use payloads in drawing order, including child
 groups. Throw on an unsupported image or a fifth distinct payload.
 """
 function collect_assets!(items::Vector{Vellum.ImageData}, frame::Vellum.Frame, nodes,capacity=SLOT_COUNT,max_side=MAX_SIDE)
-    for node in nodes
+    Base.@nospecialize nodes
+    Vellum.foreach_node(nodes) do node
         op = node.operation
         if op isa Vellum.CompositeGroup
             collect_assets!(items, frame, op.nodes,capacity,max_side)
         elseif op isa Vellum.ImageRegion && drawable(op)
             resource = Vellum.resource(frame, op.image)
-            resource isa Vellum.RasterReference && continue
+            resource isa Vellum.RasterReference && return nothing
             asset = validate_asset(resource,max_side)
-            any(item -> item === asset, items) && continue
+            any(item -> item === asset, items) && return nothing
             length(items) < capacity || throw(ArgumentError("native image slot limit exceeded"))
             push!(items, asset)
         end
+        return nothing
     end
     return nothing
 end

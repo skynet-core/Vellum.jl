@@ -7,16 +7,22 @@ end
 _TextPreparation(budget::Int) = _TextPreparation(budget,0,Set{Any}())
 const _TEXT_PREPARATION_KEY = :vellum_text_preparation
 
-function _fontWork!(bytes::Integer)
-    bytes >= 0 || throw(ArgumentError("Invalid font allocation count"))
+"""Return the active task's text preparation budget tracker, or `nothing`."""
+@inline function _currentTextPreparation()
     work = get(task_local_storage(),_TEXT_PREPARATION_KEY,nothing)
-    if work !== nothing
-        value = Int128(work.charged)+bytes
-        value <= work.budget || throw(ArgumentError("CPU cumulative text preparation budget exceeded"))
-        work.charged = Int(value)
-    end
-    nothing
+    return work isa _TextPreparation ? work : nothing
 end
+
+@inline function _fontWork!(work::Union{Nothing,_TextPreparation}, bytes::Integer)
+    bytes >= 0 || throw(ArgumentError("Invalid font allocation count"))
+    work === nothing && return nothing
+    value = Int128(work.charged)+bytes
+    value <= work.budget || throw(ArgumentError("CPU cumulative text preparation budget exceeded"))
+    work.charged = Int(value)
+    return nothing
+end
+
+_fontWork!(bytes::Integer) = _fontWork!(_currentTextPreparation(), bytes)
 
 function _withTextPreparation(callback,work)
     storage = task_local_storage()
@@ -35,8 +41,10 @@ end
 
 function _reserveTextFont!(key,bytes)
     work = get(task_local_storage(),_TEXT_PREPARATION_KEY,nothing)
-    if work !== nothing && !(key in work.fonts)
+    work isa _TextPreparation || return nothing
+    if !(key in work.fonts)
         _fontWork!(Int128(bytes)+256)
         push!(work.fonts,key)
     end
+    return nothing
 end

@@ -1,5 +1,5 @@
 """Connect market and input events to the chart model. Vellum owns every drawing operation."""
-const start_chart = @browser host -> begin
+const start_chart = @browser (host,candleAt,containsButton) -> begin
     @var cfg = host.config
     @var canvas = host.canvas
     @var plot = cfg.plot
@@ -69,8 +69,8 @@ const start_chart = @browser host -> begin
         @var ticks = n ? [0,0.25,0.5,0.75,1].map(v->d(fraction=v,label=price(high+pad-v*span))) : []
         @var times = n ? Array.from(@new Set([0,Math.floor((n-1)/2),n-1])).map(i->d(index=i,label=stamp(rows[i][0]).slice(11))) : []
         @var cursor = []
-        @var i = Math.floor((cursorX-plot.left)*n/(plot.right-plot.left))
-        if i>=0 && i<n && cursorY>=plot.top && cursorY<=plot.volume_bottom
+        @var i = candleAt(Math.floor,plot,n,cursorX,cursorY)
+        if i>=0
             @var b = rows[i]
             cursor.push(d(index=i,y=cursorY,stamp=stamp(b[0])+" UTC",ohl="O   "+price(b[1])+"    H   "+price(b[2]),
                 lcl="L   "+price(b[3])+"    C   "+price(b[4]),vol="Vol   "+b[5]+"   ·   "+(b[7] ? "Closed" : "Open")))
@@ -100,7 +100,7 @@ const start_chart = @browser host -> begin
         @var r = canvas.getBoundingClientRect()
         return [(ev.clientX-r.left)*plot.width/r.width,(ev.clientY-r.top)*plot.height/r.height]
     end
-    @var buttonAt = p->cfg.controls.findIndex(b->b.x<=p[0] && p[0]<b.x+b.w && b.y<=p[1] && p[1]<b.y+b.h)
+    @var buttonAt = p->cfg.controls.findIndex(b->containsButton(b,p[0],p[1]))
     canvas.addEventListener("wheel",ev->begin
         ev.preventDefault()
         zoom(ev.deltaY<0 ? 0.75 : 1.5,Math.max(0,Math.min(1,(point(ev)[0]-plot.left)/(plot.right-plot.left))))

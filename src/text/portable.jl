@@ -6,6 +6,27 @@ function _text_script(script::Symbol, node)
     foldl((value,byte) -> (value<<8)|UInt32(byte),codeunits(tag);init=UInt32(0))
 end
 
+"""Validate the portable font size before hashing its bytes or entering the parser."""
+function _textFaceBytes(data::FontData)
+    length(data.data) <= 16*1024*1024 ||
+        throw(ArgumentError("CPU text font exceeds 16 MiB profile limit"))
+    return data.data.bytes
+end
+
+"""Parse validated portable font bytes under the cumulative text preparation budget."""
+function _parseTextFace(bytes::String)
+    _fontWork!(ncodeunits(bytes))
+    return parseTtf(collect(codeunits(bytes)))
+end
+
+"""Resolve a parsed face through its owner's cache, or parse it for one capture."""
+function _parsedTextFace(bytes,key,cache)
+    cache === nothing && return _parseTextFace(bytes)
+    return _captured_cached!(cache,(:face,key)) do
+        _parseTextFace(bytes)
+    end
+end
+
 function _textFaces(run,resources,canvas,node,cache)
     refs = (run.state.font,run.fallback_fonts...)
     length(refs) <= 64 || throw(ArgumentError("CPU text exceeds 64 declared faces"))
@@ -19,15 +40,14 @@ function _textFaces(run,resources,canvas,node,cache)
         push!(seen,reference)
         data = resolve_resource(resources,reference)
         data isa FontData || throw(CapabilityError(node,:text_font))
-        length(data.data) <= 16*1024*1024 ||
-            throw(ArgumentError("CPU text font exceeds 16 MiB profile limit"))
-        key = (reference,data.data.bytes)
-        _reserveTextFont!(key,length(data.data))
-        build = () -> begin
-            _fontWork!(length(data.data))
-            parseTtf(collect(codeunits(data.data.bytes)))
-        end
-        face = cache === nothing ? build() : _captured_cached!(build,cache,(:face,key))
+        bytes = _textFaceBytes(data)
+        # The reference pins one immutable resource revision, so the raw font
+        # bytes stay out of the cache key: hashing them on every lookup and
+        # glyph dominated repeated text work. The bytes still bound, charge
+        # and parse the face on a miss.
+        key = (reference,)
+        _reserveTextFont!(key,ncodeunits(bytes))
+        face = _parsedTextFace(bytes,key,cache)
         16 <= face.opentype.head.unitsPerEm <= 16384 &&
             0 < face.opentype.hhea.numberOfHMetrics <= face.opentype.maxp.numGlyphs ||
             throw(ArgumentError("Invalid text font metrics"))
@@ -52,14 +72,15 @@ function _textLayout(run,faces,keys,node,cache)
         font = newFont(face)
         font.size = run.state.font_size
         direction = run.state.direction === :rtl ? RightToLeft : LeftToRight
-        layout = layoutParagraph(newParagraph(run.text,font;dir=direction,script,language,features=run.features))
+        text = newParagraph(run.text,font;dir=direction,script,language,features=run.features)
+        layout = Base.invokelatest(_shapeTextLines,text,_TextRunLines())
         (layout,faces)
     end
     cache === nothing ? build() : _captured_cached!(build,cache,key)
 end
 
-function _foreachTextGlyph(callback,run,layout,faces,keys)
-    _fontWork!(Int128(ncodeunits(run.text))*16+4096)
+function _foreachTextGlyph(callback,run,layout,faces,keys,work=_currentTextPreparation())
+    _fontWork!(work, Int128(ncodeunits(run.text))*16+4096)
     starts = _charStarts(run.text)
     indices = IdDict(face.opentype => i for (i,face) in enumerate(faces))
     baseline = first(layout.shapedPos).baselineY
@@ -80,7 +101,7 @@ function _foreachTextGlyph(callback,run,layout,faces,keys)
             cluster = layout.clusters[line.order[slot]]
             byte = UInt32(starts[cluster.first]-1)
             for (gid,xpos,ypos,advance) in position.glyphs
-                _fontWork!(256)
+                _fontWork!(work, 256)
                 callback(index,gid,logical(alignment+xpos),
                     logical(shift+(line.baselineY-baseline)+ypos),byte)
             end
@@ -89,7 +110,7 @@ function _foreachTextGlyph(callback,run,layout,faces,keys)
     nothing
 end
 
-function _text_outline!(commands,face,gid,x,y,factor,max_commands;cache=nothing,key=nothing)
+function _text_outline!(commands,face,gid,x,y,factor,max_commands;cache=nothing,key=nothing,work=_currentTextPreparation())
     0 < gid < face.opentype.maxp.numGlyphs ||
         throw(ArgumentError("Missing or out-of-face captured text glyph"))
     path = if cache === nothing
@@ -99,22 +120,36 @@ function _text_outline!(commands,face,gid,x,y,factor,max_commands;cache=nothing,
             glyphPathByGid(face,Int(gid))
         end
     end # Unscaled, y-down font units.
+    cmds = path.commands
+    n = length(cmds)
     i = 1
-    while i <= length(path.commands)
-        _fontWork!(256)
-        kind = PathCommandKind(Int(path.commands[i]))
-        tag = kind === Move ? :move : kind === LineTo ? :line :
-              kind === Quad ? :quad : kind === Cubic ? :cubic :
-              kind === Close ? :close : nothing
-        tag === nothing && throw(ArgumentError("Unsupported text outline command"))
+    while i <= n
+        _fontWork!(work, 256)
+        kind = PathCommandKind(Int(cmds[i]))
+        opcode = kind === Move ? Int32(1) : kind === LineTo ? Int32(2) :
+                 kind === Quad ? Int32(3) : kind === Cubic ? Int32(4) :
+                 kind === Close ? Int32(5) : Int32(0)
+        opcode == 0 && throw(ArgumentError("Unsupported text outline command"))
         count = parameterCount(kind)
         length(commands) < max_commands ||
             throw(ArgumentError("CPU text outline exceeds command budget"))
-        coordinates = ntuple(count) do k
-            origin = isodd(k) ? x : y
-            logical(origin + factor*Float64(path.commands[i+k]))
+        if count == 0
+            push!(commands, PathCommand(5, _ZERO_POINT, _ZERO_POINT, _ZERO_POINT))
+        elseif count == 2
+            a = (logical(x+factor*Float64(cmds[i+1])), logical(y+factor*Float64(cmds[i+2])))
+            push!(commands, PathCommand(opcode, a, _ZERO_POINT, _ZERO_POINT))
+        elseif count == 4
+            a = (logical(x+factor*Float64(cmds[i+1])), logical(y+factor*Float64(cmds[i+2])))
+            b = (logical(x+factor*Float64(cmds[i+3])), logical(y+factor*Float64(cmds[i+4])))
+            push!(commands, PathCommand(3, a, b, _ZERO_POINT))
+        elseif count == 6
+            a = (logical(x+factor*Float64(cmds[i+1])), logical(y+factor*Float64(cmds[i+2])))
+            b = (logical(x+factor*Float64(cmds[i+3])), logical(y+factor*Float64(cmds[i+4])))
+            c = (logical(x+factor*Float64(cmds[i+5])), logical(y+factor*Float64(cmds[i+6])))
+            push!(commands, PathCommand(4, a, b, c))
+        else
+            throw(ArgumentError("Unsupported text outline command"))
         end
-        push!(commands,(tag,coordinates...))
         i += count+1
     end
 end
@@ -149,7 +184,10 @@ function _portable_text_path_impl(run::TextRun, frame::Frame, node::UInt64;
     face,key = faces[1],keys[1]
     factor = state.font_size / Float64(scale(face))
     isfinite(factor) && factor > 0 || throw(ArgumentError("Invalid text font scale"))
-    commands = Tuple[]
+    # Size the outline scratch once: flat PathCommand vector avoids boxed tuples.
+    commands = PathCommand[]
+    sizehint!(commands, 32*length(run.glyphs)+32)
+    work = _currentTextPreparation()
     if captured
         length(run.glyphs) <= max_commands ||
             throw(ArgumentError("CPU captured glyph count exceeds command budget"))
@@ -163,21 +201,21 @@ function _portable_text_path_impl(run::TextRun, frame::Frame, node::UInt64;
                 x isa Real && y isa Real && isfinite(x) && isfinite(y) ||
                 throw(ArgumentError("Invalid captured glyph/UTF-8 cluster"))
             _text_outline!(commands,face,gid,logical(run.position[1]+x),
-                logical(run.position[2]+y),factor,max_commands;cache,key)
+                logical(run.position[2]+y),factor,max_commands;cache,key,work)
         end
-        return PathData(commands)
+        return _freeze_path_data(commands; validate=false)
     end
     layout,faces = _textLayout(run,faces,keys,node,cache)
     count = 0
-    _foreachTextGlyph(run,layout,faces,keys) do index,gid,x,y,byte
+    _foreachTextGlyph(run,layout,faces,keys,work) do index,gid,x,y,byte
         count += 1
         count <= max_commands || throw(ArgumentError("CPU shaped glyph count exceeds command budget"))
         face = faces[index]
         factor = state.font_size/Float64(scale(face))
         _text_outline!(commands,face,gid,logical(run.position[1]+x),
-            logical(run.position[2]+y),factor,max_commands;cache,key=keys[index])
+            logical(run.position[2]+y),factor,max_commands;cache,key=keys[index],work)
     end
-    return PathData(commands)
+    return _freeze_path_data(commands; validate=false)
 end
 include("cache.jl")
 include("capture.jl")

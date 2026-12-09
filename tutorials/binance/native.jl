@@ -41,10 +41,16 @@ function chart_model(symbol,rows,status;interval="1m",latest=isempty(rows) ? not
     return (;header,buttons,bars,ticks,times,last_price,cursor,count,low,span,maxvolume=maximum((b.volume for b in rows);init=1e-8))
 end
 
-"""Connect the native window's market and input events to Vellum's frame presenter."""
+"""
+    native_window(symbol, view, platform; renderer=:cpu, before_swap=nothing)
+
+Connect market data and input to Vellum's frame presenter. A `before_swap` callback can inspect the window,
+visible candles, drawing model and completed image. A two-argument callback receives the window and candles.
+"""
 function native_window(symbol,view,platform;renderer=:cpu,before_swap=nothing)
     H = Vellum.GLHost
-    H.with_frame_window(plot.width,plot.height,symbol*" · Spot";platform,target=renderer) do window,present
+    host = H.glfw_host()
+    H.with_frame_window(host,plot.width,plot.height,symbol*" · Spot";platform,target=renderer) do window,present
         bars = NamedTuple[]
         interval,request_interval = "1m",""
         visible,anchor,previous_mouse,drag = 48,nothing,false,nothing
@@ -86,7 +92,7 @@ function native_window(symbol,view,platform;renderer=:cpu,before_swap=nothing)
                 lastindex = isnothing(anchor) ? length(bars) : count(b->b.time<=anchor,bars)
                 mouse = H.mouse_button_state(window,0)!=0
                 if mouse && !previous_mouse
-                    button = findfirst(b->b.x<=x<b.x+b.w && b.y<=y<b.y+b.h,controls)
+                    button = findfirst(b->button_hit(b,x,y),controls)
                     if button !== nothing
                         if button<=4 && interval!=intervals[button]
                             interval = intervals[button]
@@ -100,7 +106,7 @@ function native_window(symbol,view,platform;renderer=:cpu,before_swap=nothing)
                         elseif button==7
                             anchor = nothing
                         end
-                    elseif plot.left<=x<plot.right && plot.top<=y<=plot.volume_bottom
+                    elseif candle_hit(floor,plot,1,x,y)>=0
                         drag = (x,lastindex)
                     end
                 elseif mouse && drag!==nothing && !isempty(bars)
@@ -112,12 +118,18 @@ function native_window(symbol,view,platform;renderer=:cpu,before_swap=nothing)
                 previous_mouse = mouse
                 stop = isnothing(anchor) ? length(bars) : clamp(count(b->b.time<=anchor,bars),min(visible,length(bars)),length(bars))
                 shown = @view bars[max(1,stop-visible+1):stop]
-                index = plot.top<=y<=plot.volume_bottom && plot.left<=x<plot.right ? floor(Int,(x-plot.left)*length(shown)/(plot.right-plot.left)) : -1
+                index = candle_hit(value->floor(Int,value),plot,length(shown),x,y)
                 key = (refreshed,interval,visible,anchor,index,index>=0 ? round(Int,y) : 0,extent)
                 if key != previous
                     latest = isempty(bars) ? nothing : last(bars)
                     model = chart_model(symbol,shown,status;interval,latest,index,y,following=isnothing(anchor))
-                    hook = isnothing(before_swap) ? nothing : image->before_swap(window,shown)
+                    hook = isnothing(before_swap) ? nothing : image->begin
+                        if applicable(before_swap,window,shown,model,image)
+                            before_swap(window,shown,model,image)
+                        else
+                            before_swap(window,shown)
+                        end
+                    end
                     present(drawing(view,model);before_swap=hook)
                     previous = key
                 end

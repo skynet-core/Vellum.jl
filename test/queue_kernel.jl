@@ -19,6 +19,7 @@ function render_kernel(frame,size)
         isnothing(source) || append!(texels,reinterpret(UInt32,codeunits(source.pixels.bytes)))
     end
     passes,bytes = Vellum.VulkanBackend.queue_dispatches(packet.words,size)
+    Vellum.VulkanBackend.append_queue_edge_rows!(packet.words,passes,Packed.FrameCurves.QUEUE_LIMITS.bytes)
     data = (;packet.words,texels,base,pixels=zeros(UInt32,bytes÷4))
     for pass in passes, y in 0:Int(pass.height)-1, x in 0:Int(pass.width)-1
         if pass.mode == 0
@@ -43,6 +44,66 @@ function compare(frame)
         @test maximum(difference)<=1
     end
 end
+
+"""Bound allocations for a warmed submission containing 256 clear rectangles."""
+function test_rectangle_packing_allocations()
+    frame = drawing(size=(256,256)) do edit
+        for i in 0:255
+            clear_region!(edit,(16*mod(i,16),16*div(i,16),15,15))
+        end
+    end
+    workspace = Packed.FrameCurves.Workspace()
+    limits = Packed.FrameCurves.QUEUE_LIMITS
+    previous = Packed.pack_frame(frame,(256,256);workspace,limits)
+    # The workspace owns the packet's words: keep a copy before repacking so
+    # the determinism comparison below stays meaningful.
+    previous_words = copy(previous.words)
+    pack() = Packed.pack_frame(frame,(256,256);workspace,limits,shapes=previous.shapes)
+    @test pack().words == previous_words
+    # Julia 1.10 allocates more in the surrounding packet construction than 1.13.
+    budget = VERSION < v"1.13" ? 1152 * 1024 : 512 * 1024
+    @test (@allocated pack()) <= budget
+end
+
+"""
+    test_edge_rows()
+
+Check the row indexes for a long self-intersecting contour and a group of
+contours under both fill rules, including negative filter-halo rows.
+"""
+function test_edge_rows()
+    vk = Vellum.VulkanBackend
+    kernel = vk.QueueKernel
+    points = [(-1+18cos(3t/128*2π),13+17sin(2t/128*2π)) for t in 0:127]
+    path = PathData(((:move,first(points)...),((:line,p...) for p in points[2:end])...,(:close,)))
+    contours = PathData(Tuple(Iterators.flatten(
+        ((:move,-2,y),(:line,24,y),(:line,24,y+1.5),(:line,-2,y+1.5),(:close,)) for y in -3:25)))
+    for (outline,direction) in ((path,1),(contours,-1)), winding in (:nonzero,:evenodd)
+        size = (32,24)
+        frame = drawing(;size) do edit
+            with_group(edit;effect=BoxBlur(3,4)) do layer
+                configure!(layer;fill=Solid(0.2,0.6,0.9))
+                draw(layer,outline;winding)
+            end
+        end
+        packet = Packed.pack_frame(frame,size;limits=Packed.FrameCurves.QUEUE_LIMITS)
+        passes,_ = vk.queue_dispatches(packet.words,size)
+        baseline = (;packet.words)
+        indexed = (words=copy(baseline.words),)
+        tables = kernel.packet_tables(baseline)
+        vk.append_queue_edge_rows!(indexed.words,passes,sizeof(indexed.words))
+        @test indexed.words == baseline.words
+        vk.append_queue_edge_rows!(indexed.words,passes,Packed.FrameCurves.QUEUE_LIMITS.bytes)
+        @test sign(indexed.words[tables.shape+8]) == direction
+        @test length(indexed.words) > length(baseline.words)
+        sample = (x,y) -> kernel.PointD(x/4+0.125,y/4+0.125)
+        @test all(kernel.inside_shape(indexed,tables,0,sample(x,y)) ==
+                  kernel.inside_shape(baseline,tables,0,sample(x,y))
+                  for y in -16:111 for x in -12:139)
+        compare(frame)
+    end
+end
+
 end
 
 """Exercise nested and sibling box filters, off-target source geometry and translucent group composition."""
@@ -100,6 +161,10 @@ function queue_paints_frame()
             configure!(child;stroke=Solid(1,0.4,0.8),stroke_style=StrokeStyle(width=1.75,join=:round))
             draw(child,PathData(((:move,3,21),(:line,15,3),(:quad,19,8,29,20)));mode=:stroke)
         end
+        with_state(e;transform=Transform2D(-1,0.5,0.25,1,19,1)) do transformed
+            clear_region!(transformed,(1,2,4,3))
+            clear_region!(transformed,(6,1,0,8))
+        end
         clip(e,rectangle_path(12,9,3.5,4))
         clear_region!(e,(10,8,8,8))
     end
@@ -118,7 +183,11 @@ function test_queue_window_geometry()
     @test vk.fitted_rect((1,1000),(3,2)) == (x=1,y=0,width=1,height=2)
     @test vk.fitted_rect((1000,1),(2,3)) == (x=0,y=1,width=2,height=1)
     @test vk.window_buffer_scale(nothing,(21,13)) === nothing
-    @test vk.window_buffer_scale(Int32(2),(20,12)) === 2
+    if Sys.islinux()
+        @test vk.window_buffer_scale(Int32(2),(20,12)) === 2
+    else
+        @test_throws "explicit Wayland buffer scaling requires Linux" vk.window_buffer_scale(Int32(2),(20,12))
+    end
     for scale in (0,2.5,-1,true,UInt64(typemax(Cint))+1)
         @test_throws ArgumentError vk.window_buffer_scale(scale,(20,12))
     end
@@ -141,4 +210,13 @@ function test_queue_atlas()
     compact = vk.atlas_for_sources(full,[nothing,(width=4096,height=4096)])
     @test compact.capacities == [0,4096^2]
     @test_throws ArgumentError vk.atlas_for_sources(full,fill((width=4096,height=4096),2))
+
+    pages = Vellum.OpenGLBackend.RasterPages
+    streamed = vk.QueueAtlas(pages.STREAM_SLOTS,[20,5,0];streamed=true)
+    @test streamed.words == 2(20+5)
+    @test vk.atlas_location(vk.atlas_offset(streamed,0,1)) == (1,80)
+    @test vk.atlas_location(vk.atlas_offset(streamed,3,0)) == (2,0)
+    @test vk.atlas_location(vk.atlas_offset(streamed,3+pages.STREAM_ACTIVE,0)) == (3,0)
+    @test vk.atlas_location(vk.atlas_offset(streamed,3+pages.STREAM_SLOTS-1,0)) ==
+        (3,4(vk.STREAM_BUFFER_WORDS-pages.SIDE^2))
 end

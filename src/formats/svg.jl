@@ -1,37 +1,40 @@
-# ---------- SVG (T008) ----------
-# Upstream: pixie/fileformats/svg.nim -- xmlSignature/svgSignature (L9-11),
-# Svg/SvgProperties/LinearGradient (L13-35), parseSvgProperties (L54-300),
-# parseSvgElement (L302-503), parseSvg (L505-558), newImage(Svg) (L560-611).
-#
-# Porting notes:
-# - Upstream `parseFloat` is Float64; every value enters our Float32
-#   geometry/paint types at the same point the upstream float32 fields do
-#   (implicit widening->narrowing at assignment).
-# - Upstream `mat3()` fields are assigned as `m[row, col]`; our row-major
-#   `Mat3` data layout maps SVG `matrix(a b c d e f)` to
-#   (a, b, 0, c, d, 0, e, f, 1) (x' = ax + cy + e, y' = bx + dy + f).
-# - The XML document model is a small `SvgNode` (tag/attrs/children). The
-#   `parseSvg(root)` entry point is pure core; `parseSvg(data::String)`
-#   builds the tree from the `XML` package (pixie's xmlparser/
-#   xmltree are reference-only dependencies, per D008/D014).
-# - `defs` children are NOT recursed into (upstream `parseSvgElement` case
-#   "defs": no recursion) -- gradients must be direct children of `<g>` or
-#   `<svg>`, pinned behavior.
-# - Invalid input raises `ArgumentError` with the upstream message
-#   (upstream `PixieError`).
+# ---------- SVG ----------
+# XML input is parsed into a small element tree. Numbers are parsed as
+# Float64 and converted at the Float32 geometry and paint boundaries.
+# Supported linear gradients may appear in defs or directly in the scene.
 
+"""
+    SVG_XML_SIGNATURE
+
+Byte prefix of an SVG file with an XML declaration.
+"""
 const SVG_XML_SIGNATURE = "<?xml"
+
+"""
+    SVG_SIGNATURE
+
+Byte prefix of an SVG file beginning with its root element.
+"""
 const SVG_SIGNATURE = "<svg"
 
-"""Small XML element DOM node used by the SVG port (upstream `XmlNode`)."""
+"""
+    SvgNode
+
+Parsed XML element with its tag, ordered attribute pairs and element children.
+"""
 struct SvgNode
     tag::String
     attrs::Vector{Tuple{String,String}}
     children::Vector{SvgNode}
 end
 
-"""Upstream `SvgProperties` (attribute-derived element properties)."""
-# mutable: parseSvgProperties updates fields in place (upstream Nim object).
+"""
+    SvgProperties
+
+Resolved paint, stroke and display properties for an SVG element.
+Geometry uses SVG user units and opacity values are fractions in [0, 1].
+The element owns its dash vector. Its transform includes ancestor transforms.
+"""
 mutable struct SvgProperties
     display::Bool
     fillRule::WindingRule
@@ -48,7 +51,12 @@ mutable struct SvgProperties
     strokeOpacity::Float32
 end
 
-"""Upstream `LinearGradient` (only `gradientUnits = "userSpaceOnUse"`)."""
+"""
+    SvgLinearGradient
+
+Linear gradient endpoints in user units and owned stops in document order.
+Each stop has a clamped offset and a straight RGBA color.
+"""
 struct SvgLinearGradient
     x1::Float32
     y1::Float32
@@ -57,13 +65,23 @@ struct SvgLinearGradient
     stops::Vector{ColorStop}
 end
 
-"""Begin or finish an isolated opacity group before the indexed SVG element."""
+"""
+    SvgGroupBoundary
+
+An isolated layer event before the one-based element `index`. A finite opacity
+opens the layer. `nothing` closes it and composites its pixels.
+"""
 struct SvgGroupBoundary
     index::Int
     opacity::Union{Float32,Nothing}
 end
 
-"""Parsed elements, their compositing groups and the gradient table."""
+"""
+    Svg
+
+Parsed SVG drawing with integer output dimensions in pixels, owned element
+paths, isolated layer events and linear gradients keyed by resource ID.
+"""
 struct Svg
     width::Int
     height::Int
@@ -71,25 +89,41 @@ struct Svg
     linearGradients::Dict{String,SvgLinearGradient}
     groups::Vector{SvgGroupBoundary}
 end
+
+"""
+    Svg(w, h, elements, gradients)
+
+Construct an SVG drawing from the supplied paths and gradient tables.
+Keep the supplied storage and create an empty isolated layer table.
+"""
 Svg(w,h,elements,gradients) = Svg(w,h,elements,gradients,SvgGroupBoundary[])
 
+"""
+    _svgFail()
+
+Raise `ArgumentError` for invalid SVG data.
+"""
 function _svgFail()
     throw(ArgumentError("Invalid SVG data"))
 end
 
-# Julia struct assignment aliases (this build has no `copy` for structs);
-# upstream Nim copies `SvgProperties` by value in `result = inherited`.
+"""
+    _svgCopyProps(p::SvgProperties)
+
+Copy the resolved attributes for a descendant with independent dash storage.
+"""
 function _svgCopyProps(p::SvgProperties)
-    # strokeDashArray is copied (upstream `result = inherited` value-copies
-    # the seq); appending child values must not reach the parent's list.
     return SvgProperties(p.display, p.fillRule, p.fill, p.stroke,
         p.strokeWidth, p.strokeLineCap, p.strokeLineJoin, p.strokeMiterLimit,
         copy(p.strokeDashArray), p.transform, p.opacity, p.fillOpacity,
         p.strokeOpacity)
 end
 
-"""Upstream `attrOrDefault`: missing attributes and empty values both
-read as the default."""
+"""
+    _svgAttr(node::SvgNode, name::String, default="")
+
+Return a nonempty attribute by name or `default`.
+"""
 function _svgAttr(node::SvgNode, name::String, default = "")
     for (k, v) in node.attrs
         k == name && return isempty(v) ? default : v
@@ -97,39 +131,46 @@ function _svgAttr(node::SvgNode, name::String, default = "")
     return default
 end
 
-"""Upstream `parseFloat`: Float64 parse; failures are `Invalid SVG data`.
-AbstractString because `split` yields SubStrings in this build."""
-function _svgParseFloat(text::AbstractString)
-    try
-        return parse(Float64, text)
-    catch
-        _svgFail()
-    end
-end
+"""
+    _svgParseFloat(text::AbstractString)
 
-"""Upstream `parseInt` (viewBox only); failures are `Invalid SVG data`.
-AbstractString because `split` yields SubStrings in this build."""
-function _svgParseInt(text::AbstractString)
-    try
-        return parse(Int, text)
-    catch
-        _svgFail()
-    end
+Parse a finite Float64 SVG number. Invalid input raises `ArgumentError`.
+"""
+function _svgParseFloat(text::AbstractString)
+    value = tryparse(Float64, text)
+    (value !== nothing && isfinite(value)) || _svgFail()
+    return value
 end
 
 """
-Upstream `splitArgs` (inside `parseSvgProperties`): commas become spaces,
-whitespace split, empty entries dropped.
+    _svgParseInt(text::AbstractString)
+
+Parse one integer viewBox component. Invalid input raises `ArgumentError`.
+"""
+function _svgParseInt(text::AbstractString)
+    value = tryparse(Int, text)
+    value === nothing && _svgFail()
+    return value
+end
+
+"""
+    _svgSplitArgs(s::AbstractString)
+
+Return nonempty argument strings separated by commas or whitespace.
 """
 function _svgSplitArgs(s::AbstractString)
     out = String[]
-    for part in split(replace(s, ',' => ' '), ' ')
-        !isempty(part) && push!(out, part)
+    for part in split(replace(s, ',' => ' '))
+        push!(out, part)
     end
     return out
 end
 
-"""Upstream `initSvgProperties` (L44-52)."""
+"""
+    svgDefaultProperties()
+
+Create default SVG properties with black fill, no stroke and full opacity.
+"""
 function svgDefaultProperties()
     return SvgProperties(
         true, NonZero, "black",
@@ -140,73 +181,62 @@ function svgDefaultProperties()
 end
 
 """
-Upstream `parseSvgProperties` (L54-300): node attributes first, then the
-`style` attribute fills in any property the element did not set itself;
-empty values inherit from the parent.
+    _svgStyle(node::SvgNode)
+
+Collect inline declarations with trimmed names and values. The last
+declaration for a property wins.
+"""
+function _svgStyle(node::SvgNode)
+    style = Dict{String,String}()
+    for declaration in split(_svgAttr(node, "style"), ';')
+        parts = split(declaration, ':'; limit=2)
+        length(parts) == 2 || continue
+        key, value = strip(parts[1]), strip(parts[2])
+        isempty(value) || (style[key] = value)
+    end
+    return style
+end
+
+"""
+    _svgFraction(text::AbstractString)
+
+Read a number or percentage as a Float32 fraction clamped to [0, 1].
+"""
+function _svgFraction(text::AbstractString)
+    value = strip(text)
+    if endswith(value, '%')
+        return Float32(clamp(_svgParseFloat(chop(value))/100, 0.0, 1.0))
+    end
+    return Float32(clamp(_svgParseFloat(value), 0.0, 1.0))
+end
+
+"""
+    parseSvgProperties(node::SvgNode, inherited::SvgProperties)
+
+Apply inline declarations and presentation attributes to a copy of the
+parent properties. An ancestor with display disabled suppresses descendants.
 """
 function parseSvgProperties(node::SvgNode, inherited::SvgProperties)
-    # Upstream `result = inherited` copies the Nim object by value; Julia
-    # would alias the mutable struct, and every element in the tree would
-    # render with the last-written values.
     result = _svgCopyProps(inherited)
+    style = _svgStyle(node)
+    property(name, fallback="") = get(style, name, _svgAttr(node, name, fallback))
 
-    fillRule = _svgAttr(node, "fill-rule")
-    fill = _svgAttr(node, "fill")
-    stroke = _svgAttr(node, "stroke")
-    strokeWidth = _svgAttr(node, "stroke-width")
-    strokeLineCap = _svgAttr(node, "stroke-linecap")
-    strokeLineJoin = _svgAttr(node, "stroke-linejoin")
-    strokeMiterLimit = _svgAttr(node, "stroke-miterlimit")
-    strokeDashArray = _svgAttr(node, "stroke-dasharray")
+    fillRule = property("fill-rule")
+    fill = property("fill")
+    stroke = property("stroke")
+    strokeWidth = property("stroke-width")
+    strokeLineCap = property("stroke-linecap")
+    strokeLineJoin = property("stroke-linejoin")
+    strokeMiterLimit = property("stroke-miterlimit")
+    strokeDashArray = property("stroke-dasharray")
     transform = _svgAttr(node, "transform")
-    style = _svgAttr(node, "style")
-    display = _svgAttr(node, "display")
-    opacity = _svgAttr(node, "opacity")
-    fillOpacity = _svgAttr(node, "fill-opacity")
-    strokeOpacity = _svgAttr(node, "stroke-opacity")
+    display = property("display")
+    opacity = property("opacity")
+    fillOpacity = property("fill-opacity", get(style, "fillOpacity", ""))
+    strokeOpacity = property("stroke-opacity", get(style, "strokeOpacity", ""))
 
-    for pair in split(style, ';')
-        parts = split(pair, ':')
-        if length(parts) == 2
-            # Do not override element properties (upstream).
-            # String(): split/strip yield SubStrings; properties are String.
-            key = String(strip(parts[1]))
-            value = String(strip(parts[2]))
-            if key == "fill-rule"
-                isempty(fillRule) && (fillRule = value)
-            elseif key == "fill"
-                isempty(fill) && (fill = value)
-            elseif key == "stroke"
-                isempty(stroke) && (stroke = value)
-            elseif key == "stroke-linecap"
-                isempty(strokeLineCap) && (strokeLineCap = value)
-            elseif key == "stroke-linejoin"
-                isempty(strokeLineJoin) && (strokeLineJoin = value)
-            elseif key == "stroke-width"
-                isempty(strokeWidth) && (strokeWidth = value)
-            elseif key == "stroke-miterlimit"
-                isempty(strokeMiterLimit) && (strokeMiterLimit = value)
-            elseif key == "stroke-dasharray"
-                isempty(strokeDashArray) && (strokeDashArray = value)
-            elseif key == "display"
-                isempty(display) && (display = value)
-            elseif key == "opacity"
-                isempty(opacity) && (opacity = value)
-            elseif key == "fillOpacity"
-                isempty(fillOpacity) && (fillOpacity = value)
-            elseif key == "strokeOpacity"
-                isempty(strokeOpacity) && (strokeOpacity = value)
-            end
-        end
-    end
-
-    if !isempty(display)
-        result.display = strip(display) != "none"
-    end
-
-    if !isempty(opacity)
-        result.opacity = Float32(clamp(_svgParseFloat(opacity), 0.0, 1.0))
-    end
+    result.display = inherited.display && strip(display) != "none"
+    isempty(opacity) || (result.opacity = _svgFraction(opacity))
 
     if fillRule == ""
         # Inherit.
@@ -237,13 +267,11 @@ function parseSvgProperties(node::SvgNode, inherited::SvgProperties)
     end
 
     if !isempty(fillOpacity)
-        result.fillOpacity =
-            Float32(clamp(_svgParseFloat(fillOpacity), 0.0, 1.0))
+        result.fillOpacity = _svgFraction(fillOpacity)
     end
 
     if !isempty(strokeOpacity)
-        result.strokeOpacity =
-            Float32(clamp(_svgParseFloat(strokeOpacity), 0.0, 1.0))
+        result.strokeOpacity = _svgFraction(strokeOpacity)
     end
 
     if strokeWidth == ""
@@ -253,9 +281,6 @@ function parseSvgProperties(node::SvgNode, inherited::SvgProperties)
             strokeWidth = strokeWidth[1:(length(strokeWidth) - 2)]
         end
         result.strokeWidth = Float32(_svgParseFloat(strokeWidth))
-        if result.stroke == ColorRGBX(0x00, 0x00, 0x00, 0x00)
-            result.stroke = ColorRGBX(0x00, 0x00, 0x00, 0xff)
-        end
     end
 
     if strokeLineCap == ""
@@ -290,24 +315,23 @@ function parseSvgProperties(node::SvgNode, inherited::SvgProperties)
         result.strokeMiterLimit = Float32(_svgParseFloat(strokeMiterLimit))
     end
 
-    if strokeDashArray != ""
+    if strokeDashArray == "none"
+        empty!(result.strokeDashArray)
+    elseif !isempty(strokeDashArray) && strokeDashArray != "inherit"
         values = _svgSplitArgs(strokeDashArray)
-        # Upstream appends the child's values onto the inherited list
-        # (pinned quirk: parent [1,2] + child [3,4] -> [1,2,3,4]).
-        append!(result.strokeDashArray,
-            [Float32(_svgParseFloat(v)) for v in values])
+        result.strokeDashArray = [Float32(_svgParseFloat(value)) for value in values]
     end
 
     if transform == ""
         # Inherit.
     else
-        remaining = transform
+        remaining = strip(transform)
         while !isempty(remaining)
             closeAt = findfirst(')', remaining)
             closeAt === nothing &&
                 throw(ArgumentError("Unsupported SVG transform: $transform"))
             f = strip(remaining[1:closeAt])
-            remaining = remaining[closeAt + 1:end]
+            remaining = strip(remaining[closeAt + 1:end])
 
             if startswith(f, "matrix(")
                 arr = _svgSplitArgs(f[8:end - 1])
@@ -325,6 +349,7 @@ function parseSvgProperties(node::SvgNode, inherited::SvgProperties)
                 result.transform = result.transform * m
             elseif startswith(f, "translate(")
                 components = _svgSplitArgs(f[11:end - 1])
+                length(components) in (1,2) || throw(ArgumentError("Unsupported SVG transform: $transform"))
                 tx = Float32(_svgParseFloat(components[1]))
                 ty = length(components) == 1 ? Float32(0) :
                     Float32(_svgParseFloat(components[2]))
@@ -332,6 +357,7 @@ function parseSvgProperties(node::SvgNode, inherited::SvgProperties)
                     result.transform * translate(Vec2(tx, ty))
             elseif startswith(f, "rotate(")
                 values = _svgSplitArgs(f[8:end - 1])
+                length(values) in (1,3) || throw(ArgumentError("Unsupported SVG transform: $transform"))
                 angle = Float32(_svgParseFloat(values[1]) * pi / 180)
                 cx = length(values) > 1 ?
                     Float32(_svgParseFloat(values[2])) : Float32(0)
@@ -343,6 +369,7 @@ function parseSvgProperties(node::SvgNode, inherited::SvgProperties)
                     translate(Vec2(-cx, -cy))
             elseif startswith(f, "scale(")
                 values = _svgSplitArgs(f[7:end - 1])
+                length(values) in (1,2) || throw(ArgumentError("Unsupported SVG transform: $transform"))
                 sx = Float32(_svgParseFloat(values[1]))
                 sy = length(values) > 1 ?
                     Float32(_svgParseFloat(values[2])) : sx
@@ -357,7 +384,57 @@ function parseSvgProperties(node::SvgNode, inherited::SvgProperties)
 end
 
 """
-Upstream `parseSvgElement` (L302-503): returns the `(Path, SvgProperties)`
+    _svgLinearGradient!(gradients, node::SvgNode)
+
+Read a user-space linear gradient with numeric endpoints. Collect stops in
+document order and raise a descending offset to the previous offset.
+"""
+function _svgLinearGradient!(gradients, node::SvgNode)
+    id = _svgAttr(node, "id")
+    units = _svgAttr(node, "gradientUnits")
+    units == "userSpaceOnUse" || throw(ArgumentError("Unsupported gradient units: $units"))
+    transform = _svgAttr(node, "gradientTransform")
+    isempty(transform) || throw(ArgumentError("Unsupported gradient transform: $transform"))
+    coordinates = map(name -> Float32(_svgParseFloat(_svgAttr(node, name))),
+                      ("x1","y1","x2","y2"))
+    stops = ColorStop[]
+    for child in node.children
+        child.tag == "stop" || continue
+        style = _svgStyle(child)
+        color = parseHtmlColor(get(style, "stop-color", _svgAttr(child, "stop-color", "black")))
+        opacity = _svgFraction(get(style, "stop-opacity", _svgAttr(child, "stop-opacity", "1")))
+        alpha = UInt8(roundHalfAway(color.a * opacity))
+        offset = _svgFraction(_svgAttr(child, "offset", "0"))
+        previous = isempty(stops) ? 0f0 : last(stops).position
+        push!(stops, ColorStop(ColorRGBA(color.r, color.g, color.b, alpha), max(previous, offset)))
+    end
+    gradients[id] = SvgLinearGradient(coordinates..., stops)
+    return nothing
+end
+
+"""
+    _svgDefinitions!(gradients, node::SvgNode)
+
+Collect supported paint resources from a definition subtree without
+admitting any shapes to the drawing.
+"""
+function _svgDefinitions!(gradients, node::SvgNode)
+    for child in node.children
+        if child.tag == "linearGradient"
+            _svgAttr(child, "gradientUnits") == "userSpaceOnUse" || continue
+            isempty(_svgAttr(child, "gradientTransform")) || continue
+            _svgLinearGradient!(gradients, child)
+        elseif child.tag in ("defs", "g")
+            _svgDefinitions!(gradients, child)
+        end
+    end
+    return nothing
+end
+
+"""
+    parseSvgElement(node::SvgNode, gradients::Dict{String,SvgLinearGradient}, propertiesStack::Vector{SvgProperties}, groups=nothing, offset=0)
+
+Return the `(Path, SvgProperties)`
 elements for `node` and, for groups, its descendants. Unsupported tags are
 skipped; `linearGradient` fills the gradient table.
 """
@@ -373,7 +450,7 @@ function parseSvgElement(
     end
 
     if node.tag == "defs"
-        # Upstream: no recursion into defs (pinned behavior).
+        _svgDefinitions!(gradients, node)
         return out
     end
 
@@ -513,61 +590,20 @@ function parseSvgElement(
     end
 
     if node.tag == "linearGradient"
-        id = _svgAttr(node, "id")
-        gradientUnits = _svgAttr(node, "gradientUnits")
-        gradientTransform = _svgAttr(node, "gradientTransform")
-
-        if gradientUnits != "userSpaceOnUse"
-            throw(ArgumentError("Unsupported gradient units: $gradientUnits"))
-        end
-        if gradientTransform != ""
-            throw(ArgumentError("Unsupported gradient transform: $gradientTransform"))
-        end
-
-        x1 = Float32(_svgParseFloat(_svgAttr(node, "x1")))
-        y1 = Float32(_svgParseFloat(_svgAttr(node, "y1")))
-        x2 = Float32(_svgParseFloat(_svgAttr(node, "x2")))
-        y2 = Float32(_svgParseFloat(_svgAttr(node, "y2")))
-
-        stops = Vector{ColorStop}()
-        for child in node.children
-            if child.tag == "stop"
-                color = _svgAttr(child, "stop-color")
-                if color == ""
-                    style = _svgAttr(child, "style")
-                    for pair in split(style, ';')
-                        parts = split(pair, ':')
-                        if length(parts) == 2
-                            if strip(parts[1]) == "stop-color"
-                                if color == ""
-                                    # Widen: strip of a SubString stays a
-                                    # SubString, and colorStop wants String.
-                                    color = String(strip(parts[2]))
-                                end
-                            end
-                        end
-                    end
-                end
-                if color == ""
-                    throw(ArgumentError("Invalid SVG gradient, missing stop-color"))
-                end
-                push!(stops, colorStop(
-                    color, Float32(_svgParseFloat(_svgAttr(child, "offset")))))
-            end
-        end
-
-        gradients[id] = SvgLinearGradient(x1, y1, x2, y2, stops)
+        _svgLinearGradient!(gradients, node)
         return out
     end
 
-    # Skip unsupported tags (mask, filter, text, ...) and continue (upstream).
+    # Skip unsupported tags (mask, filter, text, ...) and continue.
     return out
 end
 
 """
-Parse an SVG document tree (upstream `parseSvg(root: XmlNode, width,
-height)`): defaults to the viewBox size; explicit (width, height) adds the
-box scale to the root transform.
+    parseSvg(root::SvgNode, width::Int=0, height::Int=0)
+
+Read an SVG element tree using its integer viewBox extent by default.
+Supply positive output width and height in pixels to scale the viewBox.
+Invalid roots and extents raise `ArgumentError`.
 """
 function parseSvg(root::SvgNode, width::Int = 0, height::Int = 0)
     if root.tag != "svg"
@@ -575,12 +611,14 @@ function parseSvg(root::SvgNode, width::Int = 0, height::Int = 0)
     end
 
     viewBox = _svgAttr(root, "viewBox")
-    box = split(viewBox, ' ')
-    length(box) < 4 && _svgFail()
+    box = _svgSplitArgs(viewBox)
+    length(box) == 4 || _svgFail()
     viewBoxMinX = _svgParseInt(box[1])
     viewBoxMinY = _svgParseInt(box[2])
     viewBoxWidth = _svgParseInt(box[3])
     viewBoxHeight = _svgParseInt(box[4])
+    viewBoxWidth > 0 && viewBoxHeight > 0 || _svgFail()
+    (width == 0 && height == 0 || width > 0 && height > 0) || _svgFail()
 
     rootProps = svgDefaultProperties()
     rootProps = parseSvgProperties(root, rootProps)
@@ -607,6 +645,13 @@ function parseSvg(root::SvgNode, width::Int = 0, height::Int = 0)
     return Svg(w, h, elements, gradients,groups)
 end
 
+"""
+    _svgChildren(node, props, gradients, stack, groups, offset)
+
+Traverse children in document order while temporarily pushing their inherited
+properties. Collect gradient definitions and optional isolated group events.
+`offset` counts the preceding drawable elements. Unwind the stack on error.
+"""
 function _svgChildren(node,props,gradients,stack,groups,offset)
     elements = Tuple{Path,SvgProperties}[]
     isolated = groups !== nothing && props.opacity != 1f0
@@ -627,9 +672,11 @@ function _svgChildren(node,props,gradients,stack,groups,offset)
 end
 
 """
-Render a parsed SVG (upstream `newImage(svg)`): each element is filled with
-its paint (first element overwrites, later ones composite normally) and
-stroked when the stroke color/width are set.
+    newImage(svg::Svg)
+
+Render SVG fills and strokes to an owned premultiplied raster. Composite
+isolated groups at their opacity and resolve supported local gradient URLs.
+Malformed and missing resource references raise `ArgumentError`.
 """
 function newImage(svg::Svg)
     result = newImage(svg.width, svg.height)
@@ -664,27 +711,17 @@ function newImage(svg::Svg)
             opacity = isolate_element ? 1f0 : props.opacity
             if props.fill != "none"
                 paint = if startswith(props.fill, "url(")
-                    # First ')' at 1-based position >= 6 (this build has no
-                    # 3-arg findfirst): search the tail, offset by +5.
-                    closingParen = findfirst(')', props.fill[6:end])
-                    if closingParen === nothing
-                        throw(ArgumentError(
-                            "Malformed fill: $(props.fill)"))
-                    end
-                    id = props.fill[6:(closingParen + 4)]
-                    if haskey(svg.linearGradients, id)
-                        linearGradient = svg.linearGradients[id]
-                        p = newPaint(LinearGradientPaint)
-                        p.gradientHandlePositions = [
-                            props.transform *
-                                Vec2(linearGradient.x1, linearGradient.y1),
-                            props.transform *
-                                Vec2(linearGradient.x2, linearGradient.y2)]
-                        p.gradientStops = linearGradient.stops
-                        p
-                    else
-                        throw(ArgumentError("Missing SVG resource $id"))
-                    end
+                    url = match(r"^url\(\s*#([^\s()]+)\s*\)", props.fill)
+                    url === nothing && throw(ArgumentError("Malformed fill: $(props.fill)"))
+                    id = only(url.captures)
+                    gradient = get(svg.linearGradients, id, nothing)
+                    gradient === nothing && throw(ArgumentError("Missing SVG resource $id"))
+                    p = newPaint(LinearGradientPaint)
+                    p.gradientHandlePositions = [
+                        props.transform * Vec2(gradient.x1, gradient.y1),
+                        props.transform * Vec2(gradient.x2, gradient.y2)]
+                    p.gradientStops = gradient.stops
+                    p
                 else
                     Paint(rgbx(parseHtmlColor(props.fill)))
                 end
@@ -703,11 +740,6 @@ function newImage(svg::Svg)
 
             if has_stroke
                 p = Paint(props.stroke)
-                # Upstream: stroke color alpha is float32 end to end --
-                # `(a/255) * (opacity*strokeOpacity)` then `round(*255)` at the
-                # Color->ColorRGBX boundary. Truncating instead shifts the
-                # alpha by 1 whenever the product hits a .5 (e.g.
-                # stroke-opacity 0.5), moving AA stroke pixels by ±1.
                 sa = Float32(p.color.a) / Float32(255)
                 sa = sa * (opacity * props.strokeOpacity)
                 p.color = ColorRGBA(
@@ -734,26 +766,34 @@ end
 
 # ---------- XML backend ----------
 
+"""
+    _XML_PKGID
+
+Package identifier for the lazy SVG XML parser.
+"""
 const _XML_PKGID = Base.PkgId(
     Base.UUID("72c71f33-b9b6-44de-8c94-c961784809e2"), "XML")
 
-"""Load the packaged XML dependency on first use."""
+"""
+    _requireXml()
+
+Load and return the packaged XML parser on first use.
+"""
 _requireXml() = Base.require(_XML_PKGID)
 
-"""True for `XML` element nodes (text/comments/xml-decl are skipped).
-Only Element nodes carry a non-`nothing` `tag` (verified on XML v0.4.7;
-this build materializes `NodeType` enum values without named constants,
-so the tag check is the discriminator)."""
+"""
+    _isXmlElement(el)
+
+Return whether the XML node carries an element tag.
+"""
 function _isXmlElement(el)
     return el.tag !== nothing
 end
 
 """
-Collapse whitespace runs to single spaces. Upstream's Nim xmlparser
-normalizes each space/tab/CR/LF in quoted attribute values to a space
-(without collapsing runs); XML.jl preserves them as-is. Collapsing is
-observationally equivalent for our parsers: their tokenizers
-(`splitArgs`, path/points splitting) drop empty fields either way.
+    _svgCollapseWs(s::String)
+
+Replace runs of XML whitespace in an attribute with one ASCII space.
 """
 function _svgCollapseWs(s::String)
     if isempty(s)
@@ -775,7 +815,11 @@ function _svgCollapseWs(s::String)
     return join(out)
 end
 
-"""Build an `SvgNode` tree from an `XML` element node (skipping text)."""
+"""
+    _svgNodeFrom(el)
+
+Recursively copy an XML element, its normalized attributes and its element children.
+"""
 function _svgNodeFrom(el)
     attrs = el.attributes
     attrList = if attrs === nothing
@@ -793,8 +837,10 @@ function _svgNodeFrom(el)
 end
 
 """
-Parse SVG data (upstream `parseSvg(data: string, width, height)`): XML parse
-(`XML` package) then the core `parseSvg(root)`.
+    parseSvg(data::String, width::Int=0, height::Int=0)
+
+Parse SVG XML and return its drawing at the viewBox size or the supplied
+positive pixel dimensions. Invalid XML or SVG data raises `ArgumentError`.
 """
 function parseSvg(data::String, width::Int = 0, height::Int = 0)
     xml = _requireXml()

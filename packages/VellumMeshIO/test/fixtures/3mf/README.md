@@ -1,0 +1,3 @@
+`box.3mf` is the unmodified 10 × 20 × 30 millimeter core example from the 3MF Consortium, pinned to commit `665e20dc4d7777fd4c9702bca86a2d4028440337`. The accompanying BSD 2-Clause license covers redistribution. [Upstream example](https://github.com/3MFConsortium/3mf-samples/blob/665e20dc4d7777fd4c9702bca86a2d4028440337/examples/core/box.3mf)
+
+`uuid-components.3mf` is a Vellum-generated single-model surface triangle inside a component assembly. Its build, item, both objects and component have distinct fixed Production UUIDs; it is used to qualify UUID-preserving lib3mf writer and strict-reader interoperability.

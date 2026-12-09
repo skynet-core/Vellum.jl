@@ -3,7 +3,7 @@ Lower Vellum's bounded BoxBlur effect into the OpenGL vector packet.
 """
 module BoxBlurPlan
 
-using ...Vellum: BoxBlur, CompositeGroup, Frame, SemanticNode, CPUBackend
+using ...Vellum: BoxBlur, CompositeGroup, Frame, SemanticNode, CPUBackend, SceneTree, SceneNodes, foreach_node, _nodes_has_effect
 using ..FrameCurves: FrameCurves
 
 """Physical kernel radius supported by bridges that predate the radius query."""
@@ -27,18 +27,23 @@ Count nonzero effects and admit a single top-level BoxBlur. Reject any
 nested nonzero effect or more than one root effect with ArgumentError.
 """
 function validate(nodes,depth=0)
-    count = 0
-    for node in nodes
+    depth == 0 && !has_effect(nodes) && return 0
+    count = Ref(0)
+    validate_nodes!(count,nodes,depth)
+    return count[]
+end
+function validate_nodes!(count::Base.RefValue{Int},nodes,depth::Int)
+    foreach_node(nodes) do node
         op = node.operation
-        op isa CompositeGroup || continue
+        op isa CompositeGroup || return nothing
         if nonzero(op.effect)
-            depth == 0 && count == 0 ||
+            depth == 0 && count[] == 0 ||
                 throw(ArgumentError("one top-level nonzero BoxBlur is supported"))
-            count += 1
+            count[] += 1
         end
         validate(op.nodes,depth+1)
+        return nothing
     end
-    return count
 end
 
 """
@@ -53,7 +58,7 @@ function strip_effects(nodes)
         op = node.operation
         op isa CompositeGroup || return node
         SemanticNode(node.id,node.revision,
-            CompositeGroup(strip_effects(op.nodes),op.opacity,op.blend,nothing))
+            CompositeGroup(strip_effects(op.nodes),op.opacity,op.blend,nothing,op.offset,op.clips))
     end,collect(nodes)))
 end
 
@@ -63,13 +68,12 @@ end
 Detect effects, including zero-radius effects, in an immutable node graph.
 Retains no storage and does not replace the separate placement validation.
 """
+has_effect(nodes::SceneTree) = _nodes_has_effect(nodes)
+has_effect(::Nothing) = false
+has_effect(nodes::SceneNodes) = _nodes_has_effect(nodes)
 function has_effect(nodes)
-    for node in nodes
-        op = node.operation
-        op isa CompositeGroup || continue
-        (op.effect !== nothing || has_effect(op.nodes)) && return true
-    end
-    return false
+    Base.@nospecialize nodes
+    return _nodes_has_effect(nodes)
 end
 
 """

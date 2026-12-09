@@ -1,4 +1,8 @@
-"""Present completed CPU surfaces through borrowed Wayland shared-memory windows."""
+"""
+    WaylandSHM
+
+Present completed CPU surfaces through borrowed Wayland shared-memory windows.
+"""
 module WaylandSHM
 
 import Libdl
@@ -6,35 +10,41 @@ import ..Vellum
 import ..Vellum.CPUBackend: CPUSurface
 import ..Vellum: present!
 
-"""Maximum mapped physical extent per shared-memory slot, in pixels."""
+"""
+    MAX_EXTENT
+
+Maximum mapped physical extent per shared-memory slot, in pixels.
+"""
 const MAX_EXTENT = (4096, 2160)
 
-"""Entry points required of the supplied shared-memory bridge."""
+"""
+    ENTRY_POINTS
+
+Mandatory operations of the supplied legacy shared-memory bridge.
+"""
 const ENTRY_POINTS = (:open, :present, :detach, :stats, :capture, :close)
 
-"""Ordered names of the native counters and current buffer state."""
+"""
+    STATS
+
+Ordered names of the native counters and current buffer state.
+"""
 const STATS = (:revision, :commits, :staged_bytes, :releases, :in_flight, :mapped_bytes,
     :buffer_objects, :width, :height, :detached, :damage_x, :damage_y, :damage_width,
     :damage_height, :copied_pixels, :slot, :connection_failed, :protocol_buffer_damage)
 
-"""A thread-owned presenter for a borrowed Wayland surface."""
+"""
+    Presenter
+
+A thread-owned presenter for a borrowed Wayland surface.
+"""
 abstract type Presenter <: Vellum.Presenter end
 
 """
-    Presenter(library, display, shm, surface; max_size) <: Vellum.Presenter
+    BridgePresenter
 
-Bind a Linux `wl_surface*` to a two-slot Wayland shared-memory pool. Pass
-an absolute bridge path and live `wl_display*`, `wl_shm*`, and `wl_surface*`
-handles as `Ptr{Cvoid}`. All handles must belong to the same host connection.
-`max_size=(width,height)` reserves two packed four-byte buffers of that
-physical size. The surface must be configured by the host and exclusive
-to this graphics adapter. The toolkit owns surface scaling, display I/O
-and the event queue. Dispatch this presenter's Wayland events on the same
-thread that created it. Keep the host handles alive through `close`.
-
-Invalid arguments throw `ArgumentError`. Missing bridge symbols, file or
-Wayland allocation failures, exhausted budgets, or duplicate bindings
-throw before returning a usable presenter.
+Own the loaded legacy bridge and its native shared-memory context. The Wayland
+display, pool factory and surface remain borrowed from the host.
 """
 mutable struct BridgePresenter <: Presenter
     library::Ptr{Cvoid}
@@ -43,15 +53,21 @@ mutable struct BridgePresenter <: Presenter
     owner::Int
     limit::NTuple{2,Int}
 
+    """
+        BridgePresenter(library::AbstractString, display::Ptr{Cvoid}, shm::Ptr{Cvoid}, surface::Ptr{Cvoid}; max_size::Tuple{Integer,Integer}, lookup=Libdl.dlsym)
+
+    Resolve the six required entry points with `lookup` before opening the
+    bridge context. Release the library if symbol lookup or startup fails.
+    """
     function BridgePresenter(library::AbstractString, display::Ptr{Cvoid}, shm::Ptr{Cvoid}, surface::Ptr{Cvoid};
-                       max_size::Tuple{Integer,Integer})
+                       max_size::Tuple{Integer,Integer}, lookup=Libdl.dlsym)
         Sys.islinux() || throw(ArgumentError("the Wayland SHM bridge requires Linux"))
         isabspath(library) && isfile(library) || throw(ArgumentError("provide an absolute Wayland SHM bridge path"))
         all(!=(C_NULL), (display, shm, surface)) || throw(ArgumentError("Wayland handles must be non-null"))
         all(1 .<= max_size .<= MAX_EXTENT) || throw(ArgumentError("Wayland SHM extent outside profile"))
         lib = Libdl.dlopen(library)
         try
-            entry = NamedTuple{ENTRY_POINTS}(map(name -> Libdl.dlsym(lib, Symbol("vetra_wl_", name)), ENTRY_POINTS))
+            entry = NamedTuple{ENTRY_POINTS}(map(name -> lookup(lib, Symbol("vetra_wl_", name)), ENTRY_POINTS))
             handle = ccall(entry.open, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Cint, Cint),
                 display, shm, surface, max_size[1], max_size[2])
             handle != C_NULL || error("Wayland SHM rejected the surface, owner, or mapping budget")
@@ -63,11 +79,24 @@ mutable struct BridgePresenter <: Presenter
     end
 end
 
+"""
+    Presenter(library::AbstractString, display, shm, surface; max_size) -> Presenter
+
+Bind a Linux `wl_surface*` to the legacy bridge's two-slot shared-memory pool.
+Pass an absolute bridge path and live `wl_display*`, `wl_shm*` and `wl_surface*`
+handles as `Ptr{Cvoid}` from the same host connection. `max_size=(width,height)`
+reserves two packed four-byte buffers at that physical size. The host owns
+scaling, display I/O and the event queue. Dispatch the presenter's events on
+the owner thread and keep the borrowed handles alive through `close`.
+
+Invalid arguments raise `ArgumentError`. Missing symbols, allocation failures,
+and a surface already bound by the bridge prevent opening the presenter.
+"""
 Presenter(library::AbstractString, display, shm, surface; max_size) =
     BridgePresenter(library, display, shm, surface; max_size)
 
 """
-    handle(presenter) -> Ptr{Cvoid}
+    handle(presenter::BridgePresenter) -> Ptr{Cvoid}
 
 Return the live bridge context on its owner thread. Closed or cross-thread
 access raises `ArgumentError` before calling Wayland.
@@ -79,15 +108,15 @@ function handle(presenter::BridgePresenter)
 end
 
 """
-    present!(presenter, source::CPUSurface, revision; damage=nothing) -> Symbol
+    present!(presenter::BridgePresenter, source::CPUSurface, revision::Integer; damage=nothing) -> Symbol
 
 Queue the completed CPU image under `revision` for this window. Use
 monotonic revisions from one logical view. `damage` is a zero-based physical
 pixel rectangle `(left, top, width, height)` relative to the last accepted
 presentation. It must cover every changed pixel. Initial, resized and skipped
 revisions always stage the full image. A reusable buffer may also need pixels
-    from previous edits. The source lock protects the mutable image during staging.
-    A Wayland surface older than version 4 receives a full-surface damage notice.
+from previous edits. The source lock protects the mutable image during staging.
+A Wayland surface older than version 4 receives a full-surface damage notice.
 
 Return `:accepted` for a queued Wayland commit, `:busy` when both slots await
 release, and `:unchanged` for the same revision and physical extent. The host
@@ -120,7 +149,7 @@ function present!(presenter::BridgePresenter, source::CPUSurface, revision::Inte
 end
 
 """
-    detach!(presenter) -> nothing
+    detach!(presenter::BridgePresenter) -> nothing
 
 Queue a null attachment and reject any future buffer offers. Idempotent
 while open. The app dispatches releases before closing the presenter and
@@ -133,7 +162,7 @@ function detach!(presenter::BridgePresenter)
 end
 
 """
-    statistics(presenter) -> NamedTuple
+    statistics(presenter::BridgePresenter) -> NamedTuple
 
 Return queued commits, observed releases, bytes written, mapped bytes,
 live occupancy and the latest device-pixel damage rectangle. `copied_pixels` includes
@@ -150,7 +179,7 @@ function statistics(presenter::BridgePresenter)
 end
 
 """
-    capture(presenter) -> Vellum.Image
+    capture(presenter::BridgePresenter) -> Vellum.Image
 
 Explicitly copy the last committed client buffer to a detached premultiplied
 RGBA image for diagnostics. Throws before the first commit or on invalid
@@ -167,7 +196,7 @@ function capture(presenter::BridgePresenter)
 end
 
 """
-    close(presenter) -> nothing
+    close(presenter::BridgePresenter) -> nothing
 
 Destroy adapter resources after `detach!` and compositor release. A live
 connection with unreleased buffers raises `ArgumentError`, preserving

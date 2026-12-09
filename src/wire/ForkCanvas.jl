@@ -95,6 +95,9 @@ function fork_nodes!(edit::V.CanvasEdit, nodes, refs::Dict{V.ResourceRef,V.Resou
             V.edit_layer!(edit, id) do child
                 fork_nodes!(child, op.nodes, refs)
             end
+            if op.offset != (0.0, 0.0) || !isempty(op.clips)
+                V.update_node!(edit, id; offset=op.offset, clips=op.clips)
+            end
             continue
         end
         state = op.state

@@ -52,6 +52,9 @@ word_float(x::UInt32) = reinterpret(Float32,x)
 """Preserve the bits of one floating-point channel between Vulkan dispatches."""
 float_word(x::Float32) = reinterpret(UInt32,x)
 
+"""Read a packed source word from the CPU runner's linear array."""
+atlas_texel(data,offset) = at_offset(data.texels,offset)
+
 """
     at_offset(buffer,i)
 
@@ -88,6 +91,46 @@ pack_color(p) = sum(i -> round(UInt32,255*clamp(p[i],0,1)) << (8(i-1)),1:4)
     end
 
     """
+        edge_winding(a::PointD, b::PointD, p::PointD)::Int
+
+    Return the signed ray crossing for an edge at the subpixel sample.
+    """
+    function edge_winding(a::PointD,b::PointD,p::PointD)::Int
+        if (a.y>p.y)!=(b.y>p.y)
+            side::Float64 = (b.x-a.x)*(p.y-a.y)-(p.x-a.x)*(b.y-a.y)
+            if b.y>a.y && side>0
+                return 1
+            elseif b.y<a.y && side<0
+                return -1
+            end
+        end
+        return 0
+    end
+
+    """
+        indexed_contour_winding(data, index::Int, p::PointD)::Int
+
+    Sum the original ordered edge crossings that can touch the sample's physical row.
+    """
+    function indexed_contour_winding(data,index::Int,p::PointD)::Int
+        row::Int = floor_point(p).y-intword(data,index)
+        if row<0 || row>=intword(data,index+1)
+            return 0
+        end
+        start::Int = intword(data,index+2+row)
+        count::Int = (intword(data,index+3+row)-start)÷2
+        winding::Int = 0
+        for i in 0:(count-1)
+            edge::Int = start+2*i
+            a::Int = intword(data,edge)
+            b::Int = intword(data,edge+1)
+            winding+=edge_winding(PointD(at_offset(data.words,a),at_offset(data.words,a+1)),
+                                  PointD(at_offset(data.words,b),at_offset(data.words,b+1)),p)
+        end
+        return winding
+    end
+
+    """
         inside_shape(data,t::PacketTables,index::Int,p::PointD)::Bool
 
     Test contour winding at a subpixel. Expanded strokes take the union of their component contours.
@@ -101,10 +144,25 @@ pack_color(p) = sum(i -> round(UInt32,255*clamp(p[i],0,1)) << (8(i-1)),1:4)
         total::Int = 0
         mode::Int = intword(data,shape+2)
         first::Int = intword(data,shape)
-        for i in first:(first+intword(data,shape+1)-1)
-            c::Int = t.contour+6*i
+        indexed::Int = intword(data,shape+7)
+        contours::Int = intword(data,shape+1)
+        if indexed<0
+            directory::Int = -indexed
+            row::Int = floor_point(p).y-intword(data,directory)
+            if row<0 || row>=intword(data,directory+1)
+                return false
+            end
+            first=intword(data,directory+2+row)
+            contours=intword(data,directory+3+row)-first
+        end
+        for i in first:(first+contours-1)
+            c::Int = indexed<0 ? intword(data,i) : t.contour+6*i
             if p.x<at_offset(data.words,c+2) || p.x>at_offset(data.words,c+4) || p.y<at_offset(data.words,c+3) || p.y>=at_offset(data.words,c+5)
                 continue
+            end
+            if indexed>0
+                total=indexed_contour_winding(data,indexed,p)
+                break
             end
             start::Int = t.point+2*intword(data,c)
             count::Int = intword(data,c+1)
@@ -114,14 +172,7 @@ pack_color(p) = sum(i -> round(UInt32,255*clamp(p[i],0,1)) << (8(i-1)),1:4)
             for j in 0:(count-1)
                 k::Int = start+2*j
                 b::PointD = PointD(at_offset(data.words,k),at_offset(data.words,k+1))
-                if (a.y>p.y)!=(b.y>p.y)
-                    side::Float64 = (b.x-a.x)*(p.y-a.y)-(p.x-a.x)*(b.y-a.y)
-                    if b.y>a.y && side>0
-                        winding+=1
-                    elseif b.y<a.y && side<0
-                        winding-=1
-                    end
-                end
+                winding+=edge_winding(a,b,p)
                 a=b
             end
             if mode==2 && winding!=0
@@ -200,7 +251,7 @@ pack_color(p) = sum(i -> round(UInt32,255*clamp(p[i],0,1)) << (8(i-1)),1:4)
             x-=64*px
             y-=64*py
         end
-        return unpack_color(at_offset(data.texels,Int(at_offset(data.base,slot))+y*stride+x))
+        return unpack_color(atlas_texel(data,Int(at_offset(data.base,slot))+y*stride+x))
     end
 
     """
@@ -251,7 +302,8 @@ pack_color(p) = sum(i -> round(UInt32,255*clamp(p[i],0,1)) << (8(i-1)),1:4)
         stop::Int = point+2*intword(data,7)
         raster::Int = stop+5*intword(data,8)
         page::Int = 0
-        if intword(data,0)==20261123
+        magic::Int = intword(data,0)
+        if magic==20261123 || magic==20261124 || magic==20261125
             page=raster+2+14*intword(data,raster)
             raster+=2
         end

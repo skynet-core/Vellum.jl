@@ -15,6 +15,17 @@ const controls = [(label=name,x=14+64(i-1),y=62,w=60,h=28) for (i,name) in pairs
 """Logical chart dimensions and price/volume plot bounds."""
 const plot = (width=704,height=420,left=12,right=624,top=112,bottom=307,volume_top=320,volume_bottom=360)
 
+"""Shared zero-based candle hit test. Each host supplies its integer floor operation."""
+const candle_hit_source = :((down,area,count,x,y)->
+    count>0 && area.left<=x && x<area.right && area.top<=y && y<=area.volume_bottom ?
+    down((x-area.left)*count/(area.right-area.left)) : -1)
+"""Shared half-open rectangle hit test for toolbar controls."""
+const button_hit_source = :((b,x,y)->b.x<=x && x<b.x+b.w && b.y<=y && y<b.y+b.h)
+"""Find the hovered candle for the native host."""
+const candle_hit = eval(candle_hit_source)
+"""Check a pointer against a toolbar control on the native host."""
+const button_hit = eval(button_hit_source)
+
 """Return the public REST and WebSocket endpoints for the requested Spot instrument and interval."""
 function endpoints(symbol;interval="1m",limit=capacity)
     occursin(r"^[A-Z0-9]{2,20}$",symbol) || throw(ArgumentError("invalid Binance symbol"))
@@ -87,15 +98,18 @@ end
 include("browser.jl")
 include("native.jl")
 
+"""Bind the browser chart to the same authored hit tests used by the native presenter."""
+const chart_driver = "(host=>($start_chart)(host,$(Vellum._browser_expr(candle_hit_source)),$(Vellum._browser_expr(button_hit_source))))"
+
 """
-    launch(symbol="BTCUSDT"; host=:browser, renderer, directory=pwd())
+    launch(symbol="BTCUSDT"; host=:browser, renderer, directory=joinpath(pkgdir(Vellum),"tutorials","output"))
 
 Open the chart on a native host or write an independent live browser application.
 Browser renderers include Canvas, WebGL2 and WebGPU. Native renderers include CPU,
 OpenGL and Vulkan. The data source and drawing definition are shared.
 """
 function launch(symbol="BTCUSDT";view=chart_view(),host=:browser,renderer=host===:browser ? :webgl2 : :cpu,
-                directory=get(ENV,"VELLUM_TUTORIAL_OUTPUT",pwd()))
+                directory=get(ENV,"VELLUM_TUTORIAL_OUTPUT",joinpath(pkgdir(Vellum),"tutorials","output")))
     urls = endpoints(symbol;limit=240)
     host in (:wayland,:x11) && return native_window(symbol,view,host;renderer)
     host === :browser || throw(ArgumentError("expected :browser, :wayland or :x11"))
@@ -103,7 +117,7 @@ function launch(symbol="BTCUSDT";view=chart_view(),host=:browser,renderer=host==
     path = joinpath(directory,"candlesticks.html")
     bundled_font_notice = read(joinpath(pkgdir(Vellum),"test","fixtures","LiberationSans-LICENSE.txt"),String)
     config = (;symbol,urls...,controls,intervals,plot,bundled_font_notice)
-    savehtml(path,view;target=renderer,config,driver=start_chart,module_path=joinpath(directory,"candlesticks.wasm"))
+    savehtml(path,view;target=renderer,config,driver=chart_driver,module_path=joinpath(directory,"candlesticks.wasm"))
     if isdefined(Main,:IJulia) && Main.IJulia.inited
         src = "data:text/html;base64,"*base64encode(read(path))
         display(MIME"text/html"(),"""<iframe title="Live Binance candlesticks" style="width:100%;max-width:790px;height:510px;border:0" src="$src"></iframe>""")

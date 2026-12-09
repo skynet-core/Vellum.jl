@@ -37,9 +37,12 @@
 #   _HB_MIRROR_PAIRS:  Bidi_Mirroring (BidiMirroring.txt),
 #     (codepoint, mirror) pairs, ascending by codepoint.
 
-"""A shaped glyph: font GID plus font-unit
-metrics as reported by the shaper (advance/offsets scale like
-`getAdvance`; multiply by `scale(font)` for pixels)."""
+"""
+    ShapedGlyph
+
+One glyph ID with the horizontal advance and X/Y offsets reported by the
+shaper. The metrics use font units. Multiply by `scale(font)` for pixels.
+"""
 struct ShapedGlyph
     gid::Int
     advance::Float32
@@ -49,9 +52,19 @@ end
 
 # ---------- provider loading (D028/D033) ----------
 
+"""
+    _HB_PKGID
+
+Package identity of the lazily loaded HarfBuzz library.
+"""
 const _HB_PKGID = Base.PkgId(
     Base.UUID("2e76f6c2-a576-52d4-95c1-20adfe4de566"), "HarfBuzz_jll")
 
+"""
+    _HB_SYMBOLS
+
+C entry points resolved together before publishing a HarfBuzz provider.
+"""
 const _HB_SYMBOLS = (
     :hb_blob_create, :hb_blob_destroy, :hb_blob_get_empty,
     :hb_face_create, :hb_face_destroy, :hb_face_get_empty, :hb_face_make_immutable,
@@ -64,14 +77,29 @@ const _HB_SYMBOLS = (
     :hb_language_from_string, :hb_buffer_add, :hb_shape_full,
     :hb_buffer_get_glyph_infos, :hb_buffer_get_glyph_positions)
 
-global _HB_FUNCS = nothing # Dict{Symbol,Ptr{Cvoid}}, once loaded
-const _HB_LIBRARY = Ref{Ptr{Cvoid}}(C_NULL) # Exact resident provider, also used by evidence.
+"""
+    _HB_FUNCS
+
+Function pointers into the resident provider, initialized under `_HB_POOL.guard`.
+"""
+global _HB_FUNCS = nothing
+"""
+    _HB_LIBRARY
+
+The resident library handle. Shaping and provider evidence use the same
+instance. A null handle marks the state before provider initialization.
+"""
+const _HB_LIBRARY = Ref{Ptr{Cvoid}}(C_NULL)
 include("../text/native.jl")
 include("../text/bidi.jl")
 include("../text/features.jl")
 
-"""Destroy a cached (blob, face, font) triple (font, face, blob order —
-each destroy frees only its own allocation)."""
+"""
+    _hbDestroyTriple(st)
+
+Release the cached blob, face and font handles in reverse creation order.
+Null handles represent allocations that were never acquired.
+"""
 function _hbDestroyTriple(st)
     blob, face, font = st
     font !== C_NULL && ccall(_HB_FUNCS[:hb_font_destroy], Cvoid,
@@ -83,7 +111,12 @@ function _hbDestroyTriple(st)
     return nothing
 end
 
-"""Load the packaged HarfBuzz provider on first use."""
+"""
+    _requireHarfBuzz()
+
+Load the packaged provider on first use and publish its function table
+once all required symbols resolve. Release the library on resolution failure.
+"""
 function _requireHarfBuzz()
     lock(_HB_POOL.guard) do
     global _HB_FUNCS
@@ -112,9 +145,20 @@ function _requireHarfBuzz()
     end
 end
 
-_hbLibPath(m) = m.libharfbuzz # String path (JLLWrappers 1.7 style)
+"""
+    _hbLibPath(m)
 
-"""Create one native triple; publication/reservations/pinning live in text/native.jl."""
+Return the HarfBuzz shared library path from the loaded JLL module.
+"""
+_hbLibPath(m) = m.libharfbuzz
+
+"""
+    _hbCreateFace(ot::OtcOpenType)
+
+Copy the font bytes into a native blob and create an immutable face and font.
+The caller owns the returned handles and manages their publication in the
+cache. Creation errors release partial results.
+"""
 function _hbCreateFace(ot::OtcOpenType)
     # HarfBuzz 15.1.0 constructors never return NULL on failure: they
     # return the published singleton empty object (`*_get_empty`), so
@@ -149,9 +193,12 @@ function _hbCreateFace(ot::OtcOpenType)
     end
 end
 
-"""Raise when `buf` is harfbuzz's empty-buffer sentinel or reported a
-failed allocation — the documented failure signal for buffers
-(`hb_buffer_create` itself never returns NULL)."""
+"""
+    _hbBufferOK(buf)
+
+Check the provider's buffer allocation flag. A failed allocation raises an
+`ErrorException` before the caller reads shaped output.
+"""
 function _hbBufferOK(buf)
     ccall(_HB_FUNCS[:hb_buffer_allocation_successful], Cint,
         (Ptr{Cvoid},), buf) == 0 &&
@@ -159,9 +206,14 @@ function _hbBufferOK(buf)
     return nothing
 end
 
-"""Shape one run of codepoints against `ot`'s raw bytes. Returns the
-buffer-order glyph arrays `(gids, clusters, xadv, xoff, yoff)` in font
-units; `clusters` are 0-based indices into `codepoints`."""
+"""
+    _hbShape(ot::OtcOpenType, codepoints::Vector{UInt32}, script::UInt32, direction::UInt32, lang::String, features=(); pool=_HB_POOL)
+
+Shape one run against the native face leased from `pool`. Return the
+buffer-order arrays `(gids, clusters, xadv, xoff, yoff)` with metrics in
+font units and zero-based cluster indices. Release the native buffer before
+returning or propagating a provider error.
+"""
 function _hbShape(ot::OtcOpenType, codepoints::Vector{UInt32},
     script::UInt32, direction::UInt32, lang::String, features=();pool=_HB_POOL)
     length(codepoints) <= 1_000_000 || throw(ArgumentError("Shaping input exceeds codepoint budget"))
@@ -244,7 +296,12 @@ end
 
 # ---------- script / bidi / mirroring (vendored tables below) ----------
 
-"""UAX#24 4-byte script tag of `cp` (BMP table; astral → Zyyy)."""
+"""
+    _hbScript(cp::UInt32)
+
+Return the four-byte script tag from the bundled basic-plane table, with
+`Zyyy` for values outside its ranges.
+"""
 function _hbScript(cp::UInt32)
     cp > 0xffff && return 0x5a797979 # Zyyy
     vals = _HB_SCRIPT_RANGES
@@ -265,8 +322,12 @@ function _hbScript(cp::UInt32)
     return 0x5a797979
 end
 
-"""Script of a run: first non-neutral codepoint (Zyyy/Zinh are neutral —
-§5.4); Zyyy when none."""
+"""
+    _hbScriptOf(codepoints)
+
+Return the first script other than Common or Inherited, or Common for an
+entirely neutral run.
+"""
 function _hbScriptOf(codepoints)
     for cp in codepoints
         s = _hbScript(cp)
@@ -275,8 +336,12 @@ function _hbScriptOf(codepoints)
     return 0x5a797979
 end
 
-"""Default language per script (§5.4: "language defaults to the script's
-default"); en elsewhere."""
+"""
+    _hbDefaultLanguage(script::UInt32)
+
+Choose the default language tag for the four-byte script code. Arabic,
+Devanagari and Han use `ar`, `hi` and `zh`. Other scripts use `en`.
+"""
 function _hbDefaultLanguage(script::UInt32)
     script == 0x41726162 && return "ar" # Arab
     script == 0x44657661 && return "hi" # Deva
@@ -285,7 +350,12 @@ function _hbDefaultLanguage(script::UInt32)
     return "en"
 end
 
-"""UAX#9 Bidi_Category code of `cp` (BMP table; astral → ON)."""
+"""
+    _hbBidiClass(cp::UInt32)
+
+Look up the bidirectional class in the bundled basic-plane table. Return
+the neutral class code 9 for values outside its ranges.
+"""
 function _hbBidiClass(cp::UInt32)
     cp > 0xffff && return 9
     vals = _HB_BIDI_RANGES
@@ -306,10 +376,13 @@ function _hbBidiClass(cp::UInt32)
     return 9
 end
 
-"""Simplified UAX#9 (v1, §5.3): strong clusters take their own
-direction (L/EN/AN → 4, R/AL → 5); neutrals, controls, and astral
-codepoints take the paragraph base direction. No explicit controls
-(RLO/LRI/…) in v1 — documented limit."""
+"""
+    _hbResolvedDir(codepoints, baseDir::UInt32)
+
+Resolve a cluster with the legacy bidi table. The first left-to-right or
+number class yields 4. The first right-to-left or Arabic letter class
+yields 5. Clusters without one of those classes use `baseDir`.
+"""
 function _hbResolvedDir(codepoints, baseDir::UInt32)
     dir = baseDir
     for cp in codepoints
@@ -325,7 +398,12 @@ function _hbResolvedDir(codepoints, baseDir::UInt32)
     return dir
 end
 
-"""Bidi_Mirroring (UAX#9 L2) of `cp`; identity when not mirrored."""
+"""
+    _hbMirror(cp::UInt32)
+
+Return the paired codepoint in the bundled bidi mirroring table. An
+unpaired codepoint returns its original value.
+"""
 function _hbMirror(cp::UInt32)
     cp > 0xffff && return cp
     vals = _HB_MIRROR_PAIRS
@@ -348,8 +426,7 @@ end
 # ---------- public shaper interface (§5.1) ----------
 
 """
-shapeText(tf, codepoints; script = nothing, direction = LeftToRight,
-language = nothing)
+    shapeText(tf::Typeface, codepoints::Vector{UInt32}; script=nothing, direction=LeftToRight, language=nothing, features=())
 
 Shaper interface: consumes `tf`'s raw font
 bytes plus one run's codepoints, a script, language, and direction;
@@ -360,9 +437,9 @@ entry the glyphs keep the shaper's buffer order. `script` is a UAX#24
 4-byte tag (UInt32, e.g. `0x41726162` "Arab"); it defaults to the first
 non-neutral codepoint of the run (§5.4). `language` must be a non-empty
 ASCII string (ArgumentError otherwise; no full BCP47 validation is
-performed — harfbuzz normalizes the tag itself, and would silently
-sanitize non-ASCII input); it defaults to the script's default. Raises
-the D033 install hint when the provider is not installed.
+performed). It defaults to the script's default. `features` selects the
+supported OpenType kerning and ligature overrides. Invalid scalars, tags
+and feature inputs raise `ArgumentError`.
 """
 function shapeText(tf::Typeface, codepoints::Vector{UInt32};
     script::Union{UInt32, Nothing} = nothing,
@@ -385,6 +462,12 @@ function shapeText(tf::Typeface, codepoints::Vector{UInt32};
         UInt32(direction === RightToLeft ? 5 : 4), language,features)
 end
 
+"""
+    _shapeTextKernel(tf, codepoints, script, direction, language, features=())
+
+Group the native glyphs by source cluster. Return groups in logical input
+order while retaining native glyph ordering within each group.
+"""
 function _shapeTextKernel(tf, codepoints, script, direction, language,features=())
     (gids, clusters, xadv, xoff, yoff) =
         _hbShape(tf.opentype, codepoints, script, direction, language,features)
@@ -411,7 +494,7 @@ function _shapeTextKernel(tf, codepoints, script, direction, language,features=(
 end
 
 """
-glyphPathByGid(tf, gid)
+    glyphPathByGid(tf::Typeface, gid::Int)
 
 GID → native outline (§5.1): reads the glyf table by index through the
 existing internal reader (no cmap); `gid` < 0, ≥ the font's glyph count,
@@ -434,6 +517,12 @@ end
 #   (Bidi_Category), BidiMirroring.txt. UAX#24 tags matched case-
 #   insensitively against harfbuzz 15.1.0's hb-script-list.h.
 
+"""
+    _HB_SCRIPT_RANGES
+
+Inclusive Unicode 16.0.0 basic-plane script ranges with four-byte tags,
+ordered by first codepoint.
+"""
 const _HB_SCRIPT_RANGES = UInt32[
     0x0000, 0x0040, 0x5a797979, 0x0041, 0x005a, 0x4c61746e,
     0x005b, 0x0060, 0x5a797979, 0x0061, 0x007a, 0x4c61746e,
@@ -710,6 +799,12 @@ const _HB_SCRIPT_RANGES = UInt32[
 
 # UAX#9 Bidi_Category (UnicodeData.txt field 5), BMP; class codes:
 #   1=L 2=R 3=AL 4=EN 5=AN 6=CS 7=ES 8=ET 9=ON 10=BN 11=NSM 12=B 13=S 14=RLO 15=LRO 16=LRE 17=LRI 18=RRI 19=PDF 20=FSI 21=PDI 22=WS 23=RLE 24=RLI
+"""
+    _HB_BIDI_RANGES
+
+Inclusive Unicode 16.0.0 basic-plane bidi ranges with class codes,
+ordered by first codepoint.
+"""
 const _HB_BIDI_RANGES = UInt32[
     0x0000, 0x0008, 0x000a, 0x0009, 0x0009, 0x000d,
     0x000a, 0x000a, 0x000c, 0x000b, 0x000b, 0x000d,
@@ -1178,6 +1273,11 @@ const _HB_BIDI_RANGES = UInt32[
     0xfff9, 0xfffd, 0x0009,
 ]
 
+"""
+    _HB_MIRROR_PAIRS
+
+Unicode 16.0.0 basic-plane mirroring pairs, ordered by source codepoint.
+"""
 const _HB_MIRROR_PAIRS = UInt32[
     0x0028, 0x0029, 0x0029, 0x0028, 0x003c, 0x003e, 0x003e, 0x003c,
     0x005b, 0x005d, 0x005d, 0x005b, 0x007b, 0x007d, 0x007d, 0x007b,
@@ -1292,8 +1392,12 @@ const _HB_MIRROR_PAIRS = UInt32[
 # ---------- shaped paragraph layout (§5.3, §2.1) ----------
 # (_ShapedEntryPos/_ShapedLinePos live in paragraph.jl — see there.)
 
-"""A logical entry: kept codepoints, span index, and the entry's
-codepoint range in the span text `[first, last)` (the Cluster fields)."""
+"""
+    _ShapedEntry
+
+Kept codepoints, owning span and selected font for one grapheme. The
+one-based range `[first, last)` indexes codepoints in the original span.
+"""
 struct _ShapedEntry
     cps::Vector{UInt32}
     span::Int
@@ -1302,10 +1406,23 @@ struct _ShapedEntry
     font::Int
 end
 
+"""
+    _MissingShapedGrapheme
+
+Carry the missing grapheme's span, original codepoint range and rejected
+face for each whole-grapheme retry.
+"""
 struct _MissingShapedGrapheme <: Exception
     items::Vector{Tuple{Int,Int,Int,OtcOpenType}}
 end
 
+"""
+    _checkShapedGlyphs(gids, clusters, owners, entries, fonts)
+
+Map zero-based native cluster indices to their owning entries. Invalid
+indices raise `ErrorException`. Collect entries with missing or out-of-range
+glyph IDs and request one retry per affected grapheme.
+"""
 function _checkShapedGlyphs(gids,clusters,owners,entries,fonts)
     missing = Tuple{Int,Int,Int,OtcOpenType}[]
     seen = Set{Int}()
@@ -1323,8 +1440,19 @@ function _checkShapedGlyphs(gids,clusters,owners,entries,fonts)
     isempty(missing) || throw(_MissingShapedGrapheme(missing))
 end
 
+"""
+    _isNL(e::_ShapedEntry)
+
+Return whether the normalized entry contains exactly one hard line break.
+"""
 _isNL(e::_ShapedEntry) = length(e.cps) == 1 && e.cps[1] == 0x0a
 
+"""
+    _entryContentWidth(entries, advances, line)
+
+Sum advances in layout units through the last entry with non-wrapping
+content. Trailing wrapping whitespace and hard breaks add no width.
+"""
 function _entryContentWidth(entries, advances, line)
     stop = findlast(k -> !_isNL(entries[k]) && !all(_canWrap,entries[k].cps),line)
     stop === nothing && return 0f0
@@ -1335,6 +1463,13 @@ function _entryContentWidth(entries, advances, line)
     return width
 end
 
+"""
+    _clusterTypeface(tf::Typeface, cps, excluded=nothing)
+
+Walk the ordered fallback graph once per distinct face. Skip excluded
+faces and choose one covering the grapheme. Defer presentation-sequence
+validation to the native shaper. Raise `ArgumentError` when no face qualifies.
+"""
 function _clusterTypeface(tf::Typeface, cps,excluded=nothing)
     pending = Typeface[tf]
     seen = IdSet{Typeface}()
@@ -1355,8 +1490,12 @@ function _clusterTypeface(tf::Typeface, cps,excluded=nothing)
     throw(ArgumentError("No font in the fallback chain covers grapheme $(repr(String(Char.(cps))))"))
 end
 
-"""One empty shaped line (no kept codepoints; box from the first
-layout span's font, as the legacy empty-paragraph case)."""
+"""
+    _shapedEmptyLayout(p::Paragraph, spans)
+
+Return one empty shaped line. Use the first span's font for its line box,
+when a span is available.
+"""
 function _shapedEmptyLayout(p::Paragraph, spans)
     asc = Float32(0)
     desc = Float32(0)
@@ -1372,16 +1511,52 @@ function _shapedEmptyLayout(p::Paragraph, spans)
         Tuple{UnitRange{Int}, Int}[], [Int[]], [slp], shapedFonts)
 end
 
-"""Lay out a paragraph through the shaper (both directions).
-Wrapping uses the full-paragraph shaped advances; each line is then
-re-shaped (contextual forms at line ends — §2.1/§5.2).
-Ellipsis is applied by the caller after measuring this unclipped layout."""
-function _shapedLayout(p::Paragraph)
+"""
+    _textLines(::_TextRunLines, entries, advances)
+
+Return one vector of logical entry indices per line, including a trailing
+empty line after a final newline. Keep the separator on the preceding line.
+"""
+function _textLines(::_TextRunLines,entries,advances)
+    lines = Vector{Int}[]
+    start = 1
+    for i in eachindex(entries)
+        if _isNL(entries[i])
+            push!(lines,collect(start:i))
+            start = i+1
+        end
+    end
+    push!(lines,collect(start:length(entries)))
+    lines
+end
+
+"""
+    _textLineX(::_TextRunLines, width)
+
+Use the natural horizontal origin for a portable text line.
+"""
+_textLineX(::_TextRunLines,width) = 0f0
+
+"""
+    _textBlockY(::_TextRunLines, lines, entries, fonts, baselines)
+
+Use the natural vertical origin for a portable text run.
+"""
+_textBlockY(::_TextRunLines,lines,entries,fonts,baselines) = 0f0
+
+"""
+    _shapeTextLines(p::Paragraph, policy)
+
+Resolve fallback and bidirectional runs, break them into lines through
+`policy`, then reshape and position each line in context. Retry whole
+graphemes whose chosen faces failed to supply glyphs.
+"""
+function _shapeTextLines(p::Paragraph,policy)
     rejected = Dict{Tuple{Int,Int,Int},Set{OtcOpenType}}()
     for _ in 1:64
         _fontWork!(4096)
         try
-            return _shapedLayoutKernel(p,rejected)
+            return _shapeTextLinesKernel(p,rejected,policy)
         catch error
             error isa _MissingShapedGrapheme || rethrow()
             for (span,first,last,face) in error.items
@@ -1392,7 +1567,14 @@ function _shapedLayout(p::Paragraph)
     throw(ArgumentError("Whole-grapheme font retry budget exhausted"))
 end
 
-function _shapedLayoutKernel(p::Paragraph,rejected)
+"""
+    _shapeTextLinesKernel(p::Paragraph, rejected, policy)
+
+Build the paragraph layout from normalized graphemes. Apply fallback,
+resolve bidi order, reshape line runs, and place glyphs in layout units.
+Each rejected range maps to the faces already tried for that grapheme.
+"""
+function _shapeTextLinesKernel(p::Paragraph,rejected,policy)
     _requireHarfBuzz()
     spans = _layoutSpans(p)
     baseDir = UInt32(p.dir === RightToLeft ? 5 : 4)
@@ -1404,6 +1586,7 @@ function _shapedLayoutKernel(p::Paragraph,rejected)
     for (s, span) in enumerate(spans)
         cps = _otCodepoints(span.text)
         _convertTextCase(cps,span.font.textCase)
+        preceding_face = span.font.typeface
         for cluster in _clustersInSpan(s,span.text)
             kept = UInt32[]
             for cp in cps[cluster.first:cluster.last-1]
@@ -1418,9 +1601,14 @@ function _shapedLayoutKernel(p::Paragraph,rejected)
             length(kept) == 2 && kept[1] == _LF_RUNE && kept[2] == _LF_RUNE &&
                 resize!(kept,1) # CRLF is one break.
             isempty(kept) && continue
+            excluded = get(rejected,(s,cluster.first,cluster.last),nothing)
+            # A word separator stays with the preceding run's face when
+            # that face supplies it. New spans and hard breaks end that run.
+            inherit_space = length(kept) == 1 && only(kept) == _SP_RUNE &&
+                (excluded === nothing || !(preceding_face.opentype in excluded)) &&
+                hasGlyph(preceding_face,_SP_RUNE)
             tf = try
-                _clusterTypeface(span.font.typeface,kept,
-                    get(rejected,(s,cluster.first,cluster.last),nothing))
+                inherit_space ? preceding_face : _clusterTypeface(span.font.typeface,kept,excluded)
             catch error
                 error isa ArgumentError || rethrow()
                 throw(ArgumentError("Missing font/presentation at span $s codepoints "*
@@ -1433,6 +1621,11 @@ function _shapedLayoutKernel(p::Paragraph,rejected)
                 length(fonts)
             end
             push!(entries, _ShapedEntry(kept,s,cluster.first,cluster.last,fi))
+            if length(kept) == 1 && only(kept) == _LF_RUNE
+                preceding_face = span.font.typeface
+            elseif !all(_bidiControl,kept)
+                preceding_face = tf
+            end
         end
     end
     n = length(entries)
@@ -1463,7 +1656,7 @@ function _shapedLayoutKernel(p::Paragraph,rejected)
         entryDir[i] = isodd(bidi.levels[bidi.starts[i]]) ? UInt32(5) : UInt32(4)
     end
 
-    # ---- advance per entry (wrap estimate, full-paragraph context);
+    # ---- advance per entry in full context for font fallback and line breaking;
     #      each (span, script, dir) run shapes exactly once ----
     entryAdv = Vector{Float32}(undef, n)
     i = 1
@@ -1505,48 +1698,7 @@ function _shapedLayoutKernel(p::Paragraph,rejected)
         i = j + 1
     end
 
-    # ---- wrap (typeset rules, §2.1, in cluster units) ----
-    lines = Vector{Vector{Int}}()
-    begin
-        cur = Int[]
-        pen = Float32(0)
-        lastWS = 0
-        for idx in 1:n
-            if _isNL(entries[idx])
-                push!(cur, idx)
-                push!(lines, cur)
-                cur = Int[]
-                pen = Float32(0)
-                lastWS = 0
-                continue
-            end
-            adv = entryAdv[idx]
-            allWS = all(c -> _canWrap(c), entries[idx].cps)
-            spOnly = allWS && all(c -> c == 0x20, entries[idx].cps)
-            if p.width > 0 && !spOnly && pen + adv > p.width && !isempty(cur)
-                if lastWS > 0
-                    push!(lines, cur[1:lastWS])
-                    keep = cur[lastWS + 1:end]
-                    pen = Float32(0)
-                    for k in keep
-                        pen += entryAdv[k]
-                    end
-                    cur = keep
-                else
-                    push!(lines, cur)
-                    cur = Int[]
-                    pen = Float32(0)
-                end
-                lastWS = 0
-            end
-            push!(cur, idx)
-            pen += adv
-            if allWS
-                lastWS = length(cur)
-            end
-        end
-        push!(lines, cur)
-    end
+    lines = _textLines(policy,entries,entryAdv)
 
     # ---- line boxes and baselines (typeset's vertical pass, §2.4) ----
     nLines = length(lines)
@@ -1587,28 +1739,7 @@ function _shapedLayoutKernel(p::Paragraph,rejected)
         baselines[li] = baseline
     end
 
-    # ---- vertical alignment (typeset's final pass) ----
-    yAdj = Float32(0)
-    if p.height > 0
-        lastLine = lines[end]
-        lastIdx = isempty(lastLine) ? 0 : lastLine[end]
-        while lastIdx > 0 && _isNL(entries[lastIdx])
-            lastIdx -= 1
-        end
-        if lastIdx > 0
-            f = fonts[entries[lastIdx].font]
-            offset = Float32(roundHalfAway((ascent(f.typeface) +
-                lineGap(f) / Float32(2)) * scale(f)))
-            lh = f.lineHeight >= 0 ? f.lineHeight : defaultLineHeight(f)
-            furthestY = baselines[end] - offset + lh
-            if p.vAlign === MiddleAlign
-                yAdj = Float32(roundHalfAway((p.height - furthestY) /
-                    Float32(2)))
-            elseif p.vAlign === BottomAlign
-                yAdj = p.height - furthestY
-            end
-        end
-    end
+    yAdj = _textBlockY(policy,lines,entries,fonts,baselines)
 
     # ---- per-line re-shaping and placement ----
     shapedPos = Vector{_ShapedLinePos}(undef, nLines)
@@ -1651,9 +1782,7 @@ function _shapedLayoutKernel(p::Paragraph,rejected)
         #   x = pen + Σ(adv of earlier glyphs) + xoff
         pos = Vector{_ShapedEntryPos}(undef, length(order))
         vSpans = Vector{Int}(undef, length(order))
-        pen = p.width <= 0 ? 0f0 :
-            p.hAlign === CenterAlign ? (p.width-cw)/2f0 :
-            p.hAlign === RightAlign ? p.width-cw : 0f0
+        pen = _textLineX(policy,cw)
         v = 1
         while v <= length(order)
             e0 = order[v]
@@ -1735,10 +1864,13 @@ function _shapedLayoutKernel(p::Paragraph,rejected)
         shapedPerm, shapedPos, fonts)
 end
 
-"""Shape one (span, script, dir) run of a line (entries r0..r1) and
-record each entry's glyphs `(gid, xoff*s, -yoff*s, xadv*s)` (buffer
-order, scaled to the entry's font) under its entry index. NL entries
-never shape."""
+"""
+    _shapedRunGlyphs(runGlyphs, fonts, entries, entryScript, entryDir, r0::Int, r1::Int, language=nothing, features=())
+
+Shape the line run `r0:r1`. Write each glyph's ID, X/Y offsets and advance
+into `runGlyphs` for the owning entry. The metrics are scaled to layout
+units with Y pointing down. Skip hard breaks and bidi controls.
+"""
 function _shapedRunGlyphs(runGlyphs, fonts, entries, entryScript,
     entryDir, r0::Int, r1::Int, language=nothing,features=())
     if _isNL(entries[r0])
@@ -1772,7 +1904,12 @@ function _shapedRunGlyphs(runGlyphs, fonts, entries, entryScript,
     return nothing
 end
 
-"""Sum of glyph advances in `glyphs[lo:hi]` (0 when lo > hi)."""
+"""
+    _sumAdv(glyphs, lo::Int, hi::Int)
+
+Sum horizontal advances in layout units over the inclusive index range.
+An empty range returns zero.
+"""
 function _sumAdv(glyphs, lo::Int, hi::Int)
     lo > hi && return Float32(0)
     a = Float32(0)
@@ -1784,11 +1921,14 @@ end
 
 # ---------- shaped rendering ----------
 
-"""Render the shaped lines of a layout into `target` (fill or stroke),
-one path per touched span so per-run paints apply (as `computePaths`
-does for the legacy path). Decorations use the cluster selection
-rects (§5.1); the whitespace entry at a line end is undecorated (the
-legacy rule)."""
+"""
+    _shapedUber(target::Image, l::ParagraphLayout, mat::Mat3, stroke::Bool; strokeWidth=Float32(1), lineCap=ButtCap, lineJoin=MiterJoin, miterLimit=defaultMiterLimit, dashes=Vector{Float32}())
+
+Fill or stroke positioned glyph outlines and decorations into `target`.
+Apply the paint for each touched span and transform the resulting path by
+`mat`. Decorations follow the cluster selection rectangles and end before
+the final whitespace entry of a line.
+"""
 function _shapedUber(target::Image, l::ParagraphLayout, mat::Mat3,
     stroke::Bool; strokeWidth::Float32 = Float32(1),
     lineCap::LineCap = ButtCap, lineJoin::LineJoin = MiterJoin,

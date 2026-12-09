@@ -12,3 +12,4 @@
 /tutorials/*.png
 reports/
 profiles/
+.clice/

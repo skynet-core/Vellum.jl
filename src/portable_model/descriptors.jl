@@ -140,32 +140,217 @@ struct LinearGradient <: PaintDescriptor
 end
 
 """
+    Point
+
+Logical coordinate pair. Defined here so `PathCommand` (and the packed
+`PathData` commands) predate every geometry consumer.
+"""
+const Point = NTuple{2,Float64}
+
+"""
+    PathCommand
+
+Internal fixed-width command used by portable geometry sources. Opcode values
+1 through 5 mean move, line, quadratic, cubic and close. The final active
+point is the destination. The command source validates opcode and coordinates.
+
+`PathData` stores its commands in this isbits form; the tagged
+`:move`/`:line`/`:quad`/`:cubic`/`:close` tuple exists only as a rebuilt view
+for legacy and wire consumers.
+"""
+struct PathCommand
+    opcode::Int32
+    a::Point
+    b::Point
+    c::Point
+end
+
+"""
+    path_command(command::Tuple)::PathCommand
+
+Decode a validated command with zero pairs for inactive coordinates.
+"""
+const _ZERO_POINT = (0.0, 0.0)
+
+function path_command(command::Tuple)::PathCommand
+    tag = first(command)
+    tag === :close && return PathCommand(5, _ZERO_POINT, _ZERO_POINT, _ZERO_POINT)
+    a = (command[2], command[3])
+    if tag === :move || tag === :line
+        return PathCommand(tag === :move ? 1 : 2, a, _ZERO_POINT, _ZERO_POINT)
+    end
+    b = (command[4], command[5])
+    tag === :quad && return PathCommand(3, a, b, _ZERO_POINT)
+    return PathCommand(4, a, b, (command[6], command[7]))
+end
+
+"""
+    path_command(command::PathCommand)
+
+Return a fixed-width command that has already been validated.
+"""
+path_command(command::PathCommand) = command
+
+"""Immutable tuple-compatible view over `PathData._commands`."""
+struct _PathCommandView <: AbstractVector{Tuple}
+    commands::Vector{PathCommand}
+end
+
+Base.size(v::_PathCommandView) = (length(v.commands),)
+Base.IndexStyle(::Type{_PathCommandView}) = IndexLinear()
+Base.:(==)(a::_PathCommandView, b::_PathCommandView) = a.commands == b.commands
+
+@inline function Base.getindex(v::_PathCommandView, i::Int)
+    cmd = v.commands[i]
+    opcode = cmd.opcode
+    if opcode == Int32(1)
+        return (:move, cmd.a[1], cmd.a[2])
+    elseif opcode == Int32(2)
+        return (:line, cmd.a[1], cmd.a[2])
+    elseif opcode == Int32(3)
+        return (:quad, cmd.a[1], cmd.a[2], cmd.b[1], cmd.b[2])
+    elseif opcode == Int32(4)
+        return (:cubic, cmd.a[1], cmd.a[2], cmd.b[1], cmd.b[2], cmd.c[1], cmd.c[2])
+    end
+    return (:close,)
+end
+
+@inline function _hash_coord(x::Float64, h::UInt)
+    return hash(x + 0.0, h)
+end
+
+@inline function _hash_command(cmd::PathCommand, h::UInt)
+    h = hash(cmd.opcode, h)
+    op = cmd.opcode
+    op == Int32(5) && return h
+    h = _hash_coord(cmd.a[1], h)
+    h = _hash_coord(cmd.a[2], h)
+    if op >= Int32(3)
+        h = _hash_coord(cmd.b[1], h)
+        h = _hash_coord(cmd.b[2], h)
+        if op == Int32(4)
+            h = _hash_coord(cmd.c[1], h)
+            h = _hash_coord(cmd.c[2], h)
+        end
+    end
+    return h
+end
+
+"""
     PathData(commands)
 
-Capture a sequence of vector commands. The `commands` tuple holds the
-validated `:move`, `:line`, `:quad`, `:cubic`, and `:close` records.
-The `has_curves` flag identifies paths with quadratic or cubic segments.
-Nonempty paths begin with a move. Invalid commands, arity, or nonfinite
-coordinates raise `ModelError`.
+Capture a sequence of vector commands in compact fixed-width `PathCommand`
+storage (`_commands`). Accessing `.commands` exposes a lazy tuple view for
+compatibility with legacy consumers. `has_curves` flags quadratic or cubic
+segments. Nonempty paths begin with `:move`. Invalid commands, arity, or
+nonfinite coordinates raise `ModelError`.
 """
 struct PathData <: ResourcePayload
-    commands::Tuple
+    _commands::Vector{PathCommand}
     has_curves::Bool
-    function PathData(commands)
-        # Validate vector inputs before freezing them into a heterogeneous tuple.
-        source = commands isa Vector ? commands : Tuple(commands)
-        result = map(source) do command
-            command isa Tuple && !isempty(command) || model_error(:invalid_input, "invalid path command")
-            kind = command[1]
-            count = kind === :move || kind === :line ? 2 :
-                    kind === :quad ? 4 : kind === :cubic ? 6 : kind === :close ? 0 : -1
-            count >= 0 && length(command) == count+1 ||
-                model_error(:invalid_input, "invalid path command or arity")
-            return (kind, map(logical,Base.tail(command))...)
-        end
-        isempty(result) || result[1][1] === :move || model_error(:invalid_input, "path must start with move")
-        return new(Tuple(result),any(command -> command[1] in (:quad,:cubic),result))
+    bounds::Union{Nothing,NTuple{4,Float64}}
+    _hash::UInt
+    function PathData(_commands::Vector{PathCommand}, has_curves::Bool, bounds::Union{Nothing,NTuple{4,Float64}}, _hash::UInt, ::Nothing)
+        return new(_commands, has_curves, bounds, _hash)
     end
+    function PathData(commands)
+        commands isa PathData && return commands
+        if commands isa Vector{PathCommand}
+            return _freeze_path_data(copy(commands); validate=true)
+        elseif commands isa _PathCommandView
+            return _freeze_path_data(copy(commands.commands); validate=true)
+        end
+        result = PathCommand[]
+        (commands isa Tuple || commands isa AbstractArray) && sizehint!(result, length(commands))
+        for item in commands
+            if item isa PathCommand
+                op = item.opcode
+                1 <= op <= 5 || model_error(:invalid_input, "invalid path command")
+                a = op == 5 ? _ZERO_POINT : (logical(item.a[1]), logical(item.a[2]))
+                b = op >= 3 && op != 5 ? (logical(item.b[1]), logical(item.b[2])) : _ZERO_POINT
+                c = op == 4 ? (logical(item.c[1]), logical(item.c[2])) : _ZERO_POINT
+                push!(result, PathCommand(op, a, b, c))
+            else
+                item isa Tuple && !isempty(item) || model_error(:invalid_input, "invalid path command")
+                kind = item[1]
+                count = kind === :move || kind === :line ? 2 :
+                        kind === :quad ? 4 : kind === :cubic ? 6 : kind === :close ? 0 : -1
+                count >= 0 && length(item) == count+1 ||
+                    model_error(:invalid_input, "invalid path command or arity")
+                if kind === :close
+                    push!(result, PathCommand(5, _ZERO_POINT, _ZERO_POINT, _ZERO_POINT))
+                elseif kind === :move || kind === :line
+                    op = kind === :move ? Int32(1) : Int32(2)
+                    a = (logical(item[2]), logical(item[3]))
+                    push!(result, PathCommand(op, a, _ZERO_POINT, _ZERO_POINT))
+                elseif kind === :quad
+                    a = (logical(item[2]), logical(item[3]))
+                    b = (logical(item[4]), logical(item[5]))
+                    push!(result, PathCommand(3, a, b, _ZERO_POINT))
+                else
+                    a = (logical(item[2]), logical(item[3]))
+                    b = (logical(item[4]), logical(item[5]))
+                    c = (logical(item[6]), logical(item[7]))
+                    push!(result, PathCommand(4, a, b, c))
+                end
+            end
+        end
+        return _freeze_path_data(result; validate=false)
+    end
+end
+
+function _freeze_path_data(cmds::Vector{PathCommand}; validate::Bool=false)
+    isempty(cmds) || cmds[1].opcode == Int32(1) || model_error(:invalid_input, "path must start with move")
+    xmin = Inf; ymin = Inf; xmax = -Inf; ymax = -Inf
+    has_curves = false
+    h = hash(length(cmds))
+    @inbounds for cmd in cmds
+        op = cmd.opcode
+        if validate
+            1 <= op <= 5 || model_error(:invalid_input, "invalid path command")
+        end
+        if op == Int32(3) || op == Int32(4)
+            has_curves = true
+        end
+        if op != Int32(5)
+            ax = validate ? logical(cmd.a[1]) : cmd.a[1]
+            ay = validate ? logical(cmd.a[2]) : cmd.a[2]
+            xmin = min(xmin, ax); ymin = min(ymin, ay)
+            xmax = max(xmax, ax); ymax = max(ymax, ay)
+            if op >= Int32(3)
+                bx = validate ? logical(cmd.b[1]) : cmd.b[1]
+                by = validate ? logical(cmd.b[2]) : cmd.b[2]
+                xmin = min(xmin, bx); ymin = min(ymin, by)
+                xmax = max(xmax, bx); ymax = max(ymax, by)
+                if op == Int32(4)
+                    cx = validate ? logical(cmd.c[1]) : cmd.c[1]
+                    cy = validate ? logical(cmd.c[2]) : cmd.c[2]
+                    xmin = min(xmin, cx); ymin = min(ymin, cy)
+                    xmax = max(xmax, cx); ymax = max(ymax, cy)
+                end
+            end
+        end
+        h = _hash_command(cmd, h)
+    end
+    bounds = xmin == Inf ? nothing : (xmin, ymin, xmax, ymax)
+    return PathData(cmds, has_curves, bounds, h, nothing)
+end
+
+Base.getproperty(p::PathData, name::Symbol) =
+    name === :commands ? _PathCommandView(getfield(p, :_commands)) : getfield(p, name)
+
+Base.hash(p::PathData, h::UInt) = hash(p._hash, h)
+
+function Base.:(==)(a::PathData, b::PathData)
+    a === b && return true
+    return a._hash == b._hash && a.has_curves == b.has_curves &&
+           a.bounds == b.bounds && a._commands == b._commands
+end
+
+function Base.isequal(a::PathData, b::PathData)
+    a === b && return true
+    return a.has_curves == b.has_curves && isequal(a.bounds, b.bounds) &&
+           isequal(a._commands, b._commands)
 end
 
 """
@@ -177,7 +362,15 @@ including computed endpoints, raise `ModelError`.
 """
 function rectangle_path(x::Real, y::Real, width::Real, height::Real)
     x,y,w,h = logical(x),logical(y),nonnegative(width),nonnegative(height)
-    return PathData(((:move,x,y),(:line,x+w,y),(:line,x+w,y+h),(:line,x,y+h),(:close,)))
+    x2,y2 = logical(x+w),logical(y+h)
+    cmds = PathCommand[
+        PathCommand(1, (x, y), _ZERO_POINT, _ZERO_POINT),
+        PathCommand(2, (x2, y), _ZERO_POINT, _ZERO_POINT),
+        PathCommand(2, (x2, y2), _ZERO_POINT, _ZERO_POINT),
+        PathCommand(2, (x, y2), _ZERO_POINT, _ZERO_POINT),
+        PathCommand(5, _ZERO_POINT, _ZERO_POINT, _ZERO_POINT),
+    ]
+    return _freeze_path_data(cmds; validate=false)
 end
 
 """
@@ -363,7 +556,10 @@ function portable_payload(value)
         return all(portable_payload,value)
     elseif value isa ResourceRef
         return true
-    elseif value isa Union{ResourcePayload,Transform2D,Color,PaintDescriptor,GradientStop,StrokeStyle,BoxBlur} &&
+    elseif value isa PathData
+        return all(c -> portable_payload(c), value._commands) &&
+               (value.bounds === nothing || all(isfinite, value.bounds))
+    elseif value isa Union{ResourcePayload,Transform2D,Color,PaintDescriptor,GradientStop,StrokeStyle,BoxBlur,PathCommand} &&
            !ismutabletype(typeof(value))
         return all(i -> portable_payload(getfield(value,i)),1:fieldcount(typeof(value)))
     end
@@ -402,8 +598,8 @@ paint types, clips, or numeric values raise `ModelError`.
 - `baseline`, `alignment`, and `direction` control text placement and flow.
 """
 struct DrawingState
-    fill::PaintDescriptor
-    stroke::PaintDescriptor
+    fill::Union{Solid,LinearGradient}
+    stroke::Union{Solid,LinearGradient}
     transform::Transform2D
     clips::Tuple
     opacity::Float64
@@ -416,7 +612,7 @@ struct DrawingState
     baseline::Symbol
     alignment::Symbol
     direction::Symbol
-    function DrawingState(; fill::PaintDescriptor=Solid(0,0,0), stroke::PaintDescriptor=Solid(0,0,0),
+    function DrawingState(; fill::Union{Solid,LinearGradient}=Solid(0,0,0), stroke::Union{Solid,LinearGradient}=Solid(0,0,0),
                           transform::Transform2D=Transform2D(), clips::Tuple=(), opacity::Real=1,
                           blend::Symbol=:source_over, profile::Symbol=:portable2d, sampling::Symbol=:linear,
                           stroke_style::StrokeStyle=StrokeStyle(), font::Union{Nothing,ResourceRef}=nothing,
@@ -430,6 +626,10 @@ struct DrawingState
                    option(sampling,(:nearest,:linear)),stroke_style,font,nonnegative(font_size),
                    option(baseline,(:top,:hanging,:middle,:alphabetic,:ideographic,:bottom)),
                    option(alignment,(:left,:center,:right)),option(direction,(:ltr,:rtl)))
+    end
+    global function _translated_state(s::DrawingState, transform::Transform2D, clips::Tuple)
+        return new(s.fill,s.stroke,transform,clips,s.opacity,s.blend,s.profile,s.sampling,
+                   s.stroke_style,s.font,s.font_size,s.baseline,s.alignment,s.direction)
     end
 end
 
@@ -484,10 +684,16 @@ struct CompositeGroup <: SemanticOperation
     opacity::Float64
     blend::Symbol
     effect::Union{Nothing,BoxBlur}
-    function CompositeGroup(nodes::Union{Tuple,SceneNodes}, opacity::Real, blend::Symbol, effect=nothing)
+    offset::NTuple{2,Float64}
+    clips::Tuple
+    function CompositeGroup(nodes::Union{Tuple,SceneNodes}, opacity::Real, blend::Symbol, effect=nothing,
+                            offset::Tuple{Real,Real}=(0.0,0.0), clips=())
         effect === nothing || effect isa BoxBlur ||
             model_error(:unsupported,"unsupported group effect; expected nothing or BoxBlur")
-        new(nodes,unit_interval(opacity),option(blend,(:source_over,:multiply)),effect)
+        off = (logical(offset[1]),logical(offset[2]))
+        cl = clips isa Tuple ? clips : Tuple(clips)
+        all(c -> c isa CapturedClip,cl) || model_error(:invalid_input,"invalid group clip")
+        new(nodes,unit_interval(opacity),option(blend,(:source_over,:multiply)),effect,off,cl)
     end
 end
 

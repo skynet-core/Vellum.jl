@@ -1,13 +1,30 @@
-"""Open an owned polygon for native stroke expansion."""
+"""
+    begin_polygon!(out::Vector{Contour})
+
+Create an empty vertex buffer for one native stroke polygon.
+"""
 begin_polygon!(out::Vector{Contour}) = Point[]
 
-"""Append one point and charge the shared stroke work budget."""
+"""
+    polygon_vertex!(out::Vector{Contour}, piece::Vector{Point}, point, work)
+
+Append a point to the polygon buffer and charge one stroke vertex.
+"""
 polygon_vertex!(out::Vector{Contour}, piece::Vector{Point}, point, work) = emit!(piece,point,work)
 
-"""Publish a closed contour into the native stroke pieces."""
+"""
+    finish_polygon!(out::Vector{Contour}, piece::Vector{Point})
+
+Freeze the vertices and append their closed contour to `out`.
+"""
 finish_polygon!(out::Vector{Contour}, piece::Vector{Point}) = push!(out,Contour(Tuple(piece),true))
 
-"""Build one closed polygon through the output's point sink."""
+"""
+    polygon!(out, points, work)
+
+Append one closed polygon through the output's vertex sink. Exhausting
+`work` raises `ModelError`.
+"""
 function polygon!(out, points, work)
     piece = begin_polygon!(out)
     for point in points
@@ -16,6 +33,13 @@ function polygon!(out, points, work)
     finish_polygon!(out,piece)
 end
 
+"""
+    disk!(out, p, r, tolerance, work)
+
+Approximate a radius-`r` disk, including all four cardinal extrema.
+The object-space tolerance bounds the chord error. A depleted budget
+or an unrepresentably small tolerance raises `ModelError`.
+"""
 function disk!(out,p,r,tolerance,work)
     # Sagitta bound; quarter-circle minimum keeps cardinal extrema in the polygon.
     angle = acos(clamp(1-tolerance/r,-1,1))
@@ -32,6 +56,12 @@ function disk!(out,p,r,tolerance,work)
     finish_polygon!(out,piece)
 end
 
+"""
+    cap!(out, p, direction, r, cap, tolerance, work)
+
+Add a round disk or square extension at an open endpoint. `direction`
+is the outward unit tangent and `r` is the object-space half-width.
+"""
 function cap!(out,p,direction,r,cap,tolerance,work)
     if cap === :round
         disk!(out,p,r,tolerance,work)
@@ -43,6 +73,13 @@ function cap!(out,p,direction,r,cap,tolerance,work)
     end
 end
 
+"""
+    join!(out, p, u, v, r, style, tolerance, work)
+
+Fill the outer corner between incoming and outgoing unit tangents. Use a
+bevel when a miter exceeds the style's limit. Charge each emitted vertex
+against `work` and raise `ModelError` if round geometry exceeds its budget.
+"""
 function join!(out,p,u,v,r,style,tolerance,work)
     turn = cross(u,v)
     if style.join === :round
@@ -83,6 +120,13 @@ function join!(out,p,u,v,r,style,tolerance,work)
     end
 end
 
+"""
+    expand!(out, contour, style, tolerance, work)
+
+Expand a flattened centerline into closed pieces with segment strips, joins
+and open caps. Collapse adjacent duplicate points and cap isolated open
+points according to the style. Input points are in object-space units.
+"""
 function expand!(out, contour, style, tolerance, work)
     points = Point[]
     for p in contour.points
@@ -119,14 +163,19 @@ function expand!(out, contour, style, tolerance, work)
     end
 end
 
-"""An owned painted run of a dashed path, with its original closure when applicable."""
+"""
+    DashRun
+
+Owned points of one painted dash interval. `closed` marks an interval that
+traverses the entire closed centerline.
+"""
 struct DashRun
     points::Vector{Point}
     closed::Bool
 end
 
 """
-    dash_runs(points, closed, dashes, offset, work) -> Vector{DashRun}
+    dash_runs(points::Vector{Point}, closed::Bool, dashes::Vector{Float64}, offset::Float64, work::Budget) -> Vector{DashRun}
 
 Split one flattened centerline into painted intervals in object-space arc
 length. Odd patterns run twice before repeating. Zero on lengths may
@@ -232,7 +281,12 @@ floating-point progress or exhausted work raise ModelError.
     return fragments
 end
 
-"""Adapt native tuple-backed contours and styles to the shared dash traversal."""
+"""
+    dashed(contour, style, work)
+
+Copy tuple-backed points and dash lengths into the shared traversal and
+return the owned painted runs.
+"""
 function dashed(contour,style,work)
     return dash_runs(Point[contour.points...],contour.closed,Float64[style.dashes...],
                      style.dash_offset,work)

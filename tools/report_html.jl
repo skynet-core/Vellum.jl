@@ -41,18 +41,34 @@ function report_header(io, title)
     </style><h1>$(html_escape(title))</h1>""")
 end
 
-"""Write source-line coverage for the selected unit or desktop integration workload."""
-function coverage_html(path, files, root; integration=false)
+"""Write coverage totals, run provenance and highlighted source lines for one workload class."""
+function coverage_html(path,files,packages,bundle)
     hits, total = CoverageTools.get_summary(files)
+    integration = bundle["mode"] == "integration"
     open(path,"w") do io
-        report_header(io,integration ? "Vellum desktop integration and unit coverage" : "Vellum unit test coverage")
-        println(io,"<p><strong>",round(100hits/total;digits=2),"%</strong> of executable source lines covered (",
-                hits," of ",total,"). ",integration ? "Includes live X11, OpenGL and Wayland checks." :
-                "Unit-test release minimum: 95%.","</p>")
+        report_header(io,integration ? "Vellum real-driver integration coverage" : "Vellum unit test coverage")
+        ratio = total == 0 ? "—" : string(round(100hits/total;digits=2),"%")
+        println(io,"<p><strong>",ratio,"</strong> of executable source lines covered (",
+                hits," of ",total,"). ",integration ? "Driver workloads." : "Unit-test release minimum: 95%.","</p>")
+        println(io,"<p>Revision <code>",html_escape(bundle["revision"]),"</code> · ",
+                length(bundle["runs"])," test runs</p><h2>Package totals</h2>",
+                "<table><tr><th>Package</th><th>Revision</th><th>Covered</th><th>Executable</th></tr>")
+        for row in packages
+            println(io,"<tr><td>",html_escape(row.name),"</td><td>",html_escape(row.revision),
+                    "</td><td>",row.covered,"</td><td>",row.executable,"</td></tr>")
+        end
+        println(io,"<tr><th>Combined</th><td></td><td>",hits,"</td><td>",total,"</td></tr></table>",
+                "<h2>Test runs</h2><ul>")
+        for (_,run) in sort!(collect(bundle["runs"]);by=first)
+            description = join((run["package"],run["configuration"],"Julia "*run["julia"],
+                                run["os"]*" "*run["arch"])," · ")
+            println(io,"<li>",html_escape(description),"</li>")
+        end
+        println(io,"</ul><h2>Source coverage</h2>")
         println(io,"<p>Expand a file to inspect its source. Each numbered line shows its execution count. A dash marks a non-executable line.</p>")
         for file in sort(files;by=f->f.filename)
             c,t = CoverageTools.get_summary(file)
-            name = html_escape(replace(relpath(file.filename,root),'\\'=>'/'))
+            name = html_escape(replace(file.filename,'\\'=>'/'))
             ratio = t == 0 ? "—" : string(round(100c/t;digits=1), "%")
             println(io,"<details><summary><meter min=0 max=",max(t,1)," value=",c,"></meter> ",name," · ",ratio,
                     " (",c,"/",t,")</summary><pre>")

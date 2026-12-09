@@ -1,21 +1,22 @@
 using Profile
+using SHA
 import JSON
 include("../report_html.jl")
+include("../method_inventory.jl")
 include("workloads.jl")
 include("method_timings.jl")
 
-"""Identify shipped package and extension methods by their source directories."""
-package_source(path, roots) = any(root -> startswith(path,root),roots)
+"""
+    cpu_profile(workload, dir; warmups=nothing)
 
-"""Inventory loaded package methods, including closures and extensions of external generics."""
-function package_methods(roots)
-    matches = Base._methods_by_ftype(Tuple, -1, Base.get_world_counter())
-    return Set(m.method for m in matches if package_source(string(m.method.file),roots))
-end
-
-"""Capture warmed package call stacks, inventory method definitions and time the matched CPU workloads."""
-function cpu_profile(workload, dir)
-    roots = [joinpath(pkgdir(Vellum),dir,"") for dir in ("src","ext")]
+Sample loaded package methods during `workload`, then time the direct CPU
+workloads. Save TSV, HTML, Speedscope and VS Code profiles in `dir`.
+`warmups` records the caller's completed warm-up count.
+"""
+function cpu_profile(workload, dir;warmups=nothing)
+    root = pkgdir(Vellum)
+    roots = [joinpath(package,folder,"") for package in [root;local_package_roots(root)]
+             for folder in ("src","ext") if isdir(joinpath(package,folder))]
     (Sys.islinux() || Sys.isfreebsd()) && Vellum.OpenGLBackend.glx_extension()
     # The optional driver contributes package methods even when the sampled workload stays headless.
     desktop = joinpath(pkgdir(Vellum),"environments","desktop")
@@ -54,7 +55,8 @@ function cpu_profile(workload, dir)
             method = frame.linfo
             method isa Core.CodeInstance && (method = method.def)
             method isa Core.MethodInstance && (method = method.def)
-            method isa Method && push!(sample_methods,method)
+            # An inlined frame can have a package location and an external Method.
+            method isa Method && package_source(string(method.file),roots) && push!(sample_methods,method)
         end
         isempty(stack) || push!(stacks,reverse(stack))
         for m in sample_methods
@@ -73,13 +75,21 @@ function cpu_profile(workload, dir)
     # Speedscope sampled profile format, one stack per sample that entered package code.
     orderedframes = sort!(collect(frames);by=last)
     shared = [(name=k[1],file=k[2],line=k[3]) for (k,_) in orderedframes]
-    cpuprofile(joinpath(dir,"cpu.cpuprofile"),shared,stacks,period)
+    files = Set(loc.file for loc in shared)
+    union!(files,(relpath(string(m.file),root) for m in ordered))
+    sources = Dict(file=>bytes2hex(sha256(read(joinpath(root,file)))) for file in files)
     profile = (;type="sampled",name="Vellum unit tests",unit="seconds",startValue=0,
                endValue=period*length(stacks),samples=stacks,weights=fill(period,length(stacks)))
     open(joinpath(dir,"cpu.speedscope.json"),"w") do io
         JSON.print(io,(;shared=(frames=shared,),profiles=[profile],activeProfileIndex=0,
                        exporter="Vellum / Julia Profile",name="Vellum CPU"))
     end
+    artifacts = Dict(file=>bytes2hex(sha256(read(joinpath(dir,file))))
+        for file in ("cpu.tsv","cpu-methods.tsv","cpu.speedscope.json"))
+    metadata = (;revision=profile_revision(),julia=string(VERSION),os=string(Sys.KERNEL),
+        arch=string(Sys.ARCH),cpu=Sys.CPU_NAME,warmups,sampling_interval_us=1e6period,
+        measured_stacks=length(stacks),source_sha256=sources,artifact_sha256=artifacts)
+    cpuprofile(joinpath(dir,"cpu.cpuprofile"),shared,stacks,period;metadata)
     open(joinpath(dir,"cpu.html"),"w") do io
         report_header(io,"Vellum CPU profile")
         println(io,"<p>",html_escape(Sys.CPU_NAME)," · Julia ",VERSION," · ",length(stacks),
@@ -103,7 +113,13 @@ function cpu_profile(workload, dir)
     isfile(gpu) && gpu_html(gpu)
 end
 
-function cpuprofile(path,frames,stacks,period)
+"""
+    cpuprofile(path, frames, stacks, period; metadata=nothing)
+
+Write VS Code's CPU profile format. Convert source locations to zero-based
+lines and the sampling period from seconds to microseconds.
+"""
+function cpuprofile(path,frames,stacks,period;metadata=nothing)
     nodes = Any[]
     function add_node(name,url,line)
         id = length(nodes)+1
@@ -128,6 +144,6 @@ function cpuprofile(path,frames,stacks,period)
     step = round(Int,1e6period)
     open(path,"w") do io
         JSON.print(io,(;nodes,samples,startTime=0,endTime=step*length(samples),
-                       timeDeltas=fill(step,length(samples))))
+                       timeDeltas=fill(step,length(samples)),metadata))
     end
 end

@@ -54,7 +54,9 @@ end
 Pack geometry within the negotiated blur limit and stage changed source
 ranges. Cancellation and provider errors propagate before any native work.
 Optional exclusive `workspace` is synchronous caller-owned scratch; staged
-words and source bytes are independently owned. Background jobs do not share it.
+source bytes are independently owned, and with a workspace the staged words
+belong to it until the next pack — the synchronous submissions consume them
+before returning. Background jobs do not share it.
 """
 function stage_frame(plan,size,resident,registry;cancelled=()->false,shapes=FrameCurves.EMPTY_SHAPES,
                      blur_radius=BoxBlurPlan.LEGACY_RADIUS,workspace=nothing)

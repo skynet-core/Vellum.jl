@@ -62,13 +62,15 @@ route_image
 
 ## Save and explore
 
-The script and notebook write the same PNG in the current working directory.
+The script and notebook write the same PNG under `tutorials/output/` (or
+`VELLUM_TUTORIAL_OUTPUT` when set).
 To try the interactive browser renderers, also evaluate
 `savehtml("route.html", frame; target=:compare)` and open the file.
 The browser needs graphics support for the WebGL2 and WebGPU panels.
 
 ````@example route
-savepng("route.png", route_image)
+directory = mkpath(get(ENV, "VELLUM_TUTORIAL_OUTPUT", joinpath(pkgdir(Vellum), "tutorials", "output")))
+savepng(joinpath(directory, "route.png"), route_image)
 ````
 
 Return the drawing so an interactive host can present it on its selected backend.

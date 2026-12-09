@@ -1,44 +1,61 @@
-# ---------- paths (T004) ----------
-# Upstream: pixie/paths.nim -- WindingRule, Path (commands seq[float32] with
-# PathCommandKind encoded inline, plus start/at Vec2), newPath, copy,
-# parsePath, transform, addPath, closePath, moveTo, lineTo, bezierCurveTo,
-# quadraticCurveTo, ellipticalArcTo, arc, arcTo, rect, roundedRect, ellipse,
-# circle, polygon, commandsToShapes (addSegment/addCubic/addQuadratic/addArc +
-# endpointToCenterArcParams), computeBounds.
-# Rasterization (segment/partsition/coverage/fill) lives in src/rasterizer.jl.
-#
-# Malformed paths raise ArgumentError.
-# Coordinates are continuous, 0-based, y-down, Float32 (D011); upstream
-# rounding (ties away from zero, e.g. `ceil`) uses the module-level
-# `roundHalfAway` from src/Vellum.jl instead of Base round (ties to even).
-# Not ported here: Path's `$` string formatter, strokeShapes/strokePath,
-# fillOverlaps/strokeOverlaps, and the Paint branch of fillPath -- all
-# belong to later tasks (T005/T007/T010) per the task split.
+# ---------- paths ----------
+# Path coordinates are continuous, zero-based, and y-down. Commands and
+# their parameters are stored as Float32. Malformed input raises ArgumentError.
 
-"""Constants shared with the rasterizer (upstream `const epsilon: float32`)."""
-const PIXIE_EPSILON = Float32(0.0001 * pi)
+"""
+    PATH_EPSILON
+
+Tolerance for near-coincident path points and near-full arc sweeps.
+"""
+const PATH_EPSILON = Float32(0.0001 * pi)
+
+"""
+    PI_F
+
+π in Float32 radians for path geometry.
+"""
 const PI_F = Float32(pi)
+
+"""
+    TAU_F
+
+One full turn in Float32 radians.
+"""
 const TAU_F = 2f0 * PI_F
 
 """
-Winding rules (upstream `WindingRule`): `NonZero` fills where the winding
-count is nonzero; `EvenOdd` fills where it is odd (crossing-count parity).
+    WindingRule
+
+Fill rule whose `value` is 0 for nonzero winding or 1 for odd crossing parity.
 """
 struct WindingRule
     value::Int
 end
+
+"""
+    NonZero
+
+Fill a point when its signed winding count is nonzero.
+"""
 const NonZero = WindingRule(0)
+
+"""
+    EvenOdd
+
+Fill a point when its crossing count is odd.
+"""
 const EvenOdd = WindingRule(1)
 
 """
-Path command kinds, in upstream `PathCommandKind` order (values 0..18); a
-command is stored in the flat command buffer as `Float32(kind)` followed by
-its parameters (all Float32).
+    PathCommandKind
+
+Path command tag with a stable ordinal from 0 through 18. A command buffer
+stores the tag followed by its parameters, all in Float32.
 """
 @enum PathCommandKind begin
     Close
     Move
-    LineTo # upstream `Line` member; renamed: `@enum` consts must not shadow the geometry `Line` type
+    LineTo
     HLine
     VLine
     Cubic
@@ -57,17 +74,28 @@ its parameters (all Float32).
     RArc
 end
 
-# Command buffers store kinds as Float32 (upstream `kind.float32`); this
-# build's @enum type has no float constructor.
+"""
+    kindFloat(kind::PathCommandKind)
+
+Return the Float32 tag stored in the path command buffer.
+"""
 kindFloat(kind::PathCommandKind) = Float32(Int(kind))
 
-"""True for the relative command kinds (upstream `isRelative`)."""
+"""
+    isRelative(kind::PathCommandKind)
+
+Return whether a command takes coordinates relative to its starting point.
+"""
 function isRelative(kind::PathCommandKind)
     r = (RMove, RLine, RHLine, RVLine, RCubic, RSCubic, RQuad, RTQuad, RArc)
     return any(kind === k for k in r)
 end
 
-"""Number of parameters a command carries (upstream `parameterCount`)."""
+"""
+    parameterCount(kind::PathCommandKind)
+
+Return the number of Float32 parameters following the command tag.
+"""
 function parameterCount(kind::PathCommandKind)
     kind === Close && return 0
     (kind === Move || kind === LineTo || kind === RMove || kind === RLine ||
@@ -83,9 +111,12 @@ function parameterCount(kind::PathCommandKind)
 end
 
 """
-Mutable path: flat command buffer (each command starts with `Float32(kind)`)
-plus the current sub-path `start` and `at` points maintained by the command
-builders (upstream `Path`).
+    Path
+
+Mutable path with an owned command buffer. Each record starts with a
+Float32 tag and includes exactly the number of parameters for that tag.
+The path builders use `start` as the current subpath origin and `at` as
+the current point.
 """
 mutable struct Path
     commands::Vector{Float32}
@@ -93,25 +124,38 @@ mutable struct Path
     at::Vec2
 end
 
-"""Create a new empty path (upstream `newPath`)."""
+"""
+    newPath()
+
+Create a path with an empty command buffer and both cursor points at the origin.
+"""
 newPath() = Path(Float32[], Vec2(), Vec2())
 
-"""Copy the path's commands and cursor (upstream `copy`)."""
+"""
+    copy(path::Path)
+
+Return a path with independent command storage and the same cursor points.
+"""
 Base.copy(path::Path) = Path(copy(path.commands), path.start, path.at)
 
 # --------------------------------------------------------------------------
 # Command builders
 # --------------------------------------------------------------------------
 
-"""Append `other`'s commands (upstream `addPath`; cursors are untouched)."""
+"""
+    addPath(path::Path, other::Path)
+
+Append the commands from `other` to `path` and preserve its cursor.
+"""
 function addPath(path::Path, other::Path)
     append!(path.commands, other.commands)
     return nothing
 end
 
 """
-Append a Close command and reset the cursor to the sub-path start
-(upstream `closePath`; the command is added unconditionally).
+    closePath(path::Path)
+
+Append a close command and reset the cursor to the subpath origin.
 """
 function closePath(path::Path)
     push!(path.commands, kindFloat(Close))
@@ -119,7 +163,11 @@ function closePath(path::Path)
     return nothing
 end
 
-"""Begin a new sub-path at (x, y) (upstream `moveTo`)."""
+"""
+    moveTo(path::Path, x::Float32, y::Float32)
+
+Begin a subpath at `(x, y)` and make it both the current point and subpath origin.
+"""
 function moveTo(path::Path, x::Float32, y::Float32)
     push!(path.commands, kindFloat(Move), x, y)
     p_ = Vec2(x, y)
@@ -127,47 +175,105 @@ function moveTo(path::Path, x::Float32, y::Float32)
     path.at = p_
     return nothing
 end
+"""
+    moveTo(path::Path, v::Vec2)
+
+Use `v` as the new subpath origin and current point.
+"""
 moveTo(path::Path, v::Vec2) = moveTo(path, v.x, v.y)
-"""Number form (T014): converts once, then dispatches to the `Float32` kernel."""
+
+"""
+    moveTo(path::Path, x::Real, y::Real)
+
+Convert the coordinates to Float32 and start a subpath there.
+"""
 moveTo(path::Path, x::Real, y::Real) = moveTo(path, Float32(x), Float32(y))
 
-"""Connect the sub-path's last point to (x, y) with a straight line
-(upstream `lineTo`)."""
+"""
+    lineTo(path::Path, x::Float32, y::Float32)
+
+Append a line to `(x, y)` and advance the current point.
+"""
 function lineTo(path::Path, x::Float32, y::Float32)
     push!(path.commands, kindFloat(LineTo), x, y)
     path.at = Vec2(x, y)
     return nothing
 end
+"""
+    lineTo(path::Path, v::Vec2)
+
+Append a line to `v` and advance the current point.
+"""
 lineTo(path::Path, v::Vec2) = lineTo(path, v.x, v.y)
+
+"""
+    lineTo(path::Path, x::Real, y::Real)
+
+Convert the endpoint to Float32 and append a line to it.
+"""
 lineTo(path::Path, x::Real, y::Real) = lineTo(path, Float32(x), Float32(y)) # T014
 
-"""Append a cubic Bézier segment (upstream `bezierCurveTo`)."""
+"""
+    bezierCurveTo(path::Path, x1::Float32, y1::Float32, x2::Float32, y2::Float32, x3::Float32, y3::Float32)
+
+Append a cubic Bézier from the current point through the two supplied
+controls. Advance the current point to `(x3, y3)`.
+"""
 function bezierCurveTo(path::Path, x1::Float32, y1::Float32, x2::Float32, y2::Float32, x3::Float32, y3::Float32)
     push!(path.commands, kindFloat(Cubic), x1, y1, x2, y2, x3, y3)
     path.at = Vec2(x3, y3)
     return nothing
 end
+"""
+    bezierCurveTo(path::Path, c1::Vec2, c2::Vec2, to::Vec2)
+
+Append a cubic with controls `c1` and `c2`, and advance to `to`.
+"""
 bezierCurveTo(path::Path, c1::Vec2, c2::Vec2, to::Vec2) =
     bezierCurveTo(path, c1.x, c1.y, c2.x, c2.y, to.x, to.y)
+
+"""
+    bezierCurveTo(path::Path, x1::Real, y1::Real, x2::Real, y2::Real, x3::Real, y3::Real)
+
+Convert the cubic's controls and endpoint to Float32, then append the curve.
+"""
 bezierCurveTo(path::Path, x1::Real, y1::Real, x2::Real, y2::Real,
     x3::Real, y3::Real) = # T014
     bezierCurveTo(path, Float32(x1), Float32(y1), Float32(x2), Float32(y2),
         Float32(x3), Float32(y3))
 
-"""Append a quadratic Bézier segment (upstream `quadraticCurveTo`)."""
+"""
+    quadraticCurveTo(path::Path, x1::Float32, y1::Float32, x2::Float32, y2::Float32)
+
+Append a quadratic Bézier with control `(x1, y1)` and advance to `(x2, y2)`.
+"""
 function quadraticCurveTo(path::Path, x1::Float32, y1::Float32, x2::Float32, y2::Float32)
     push!(path.commands, kindFloat(Quad), x1, y1, x2, y2)
     path.at = Vec2(x2, y2)
     return nothing
 end
+"""
+    quadraticCurveTo(path::Path, c::Vec2, to::Vec2)
+
+Append a quadratic with control `c` and advance to `to`.
+"""
 quadraticCurveTo(path::Path, c::Vec2, to::Vec2) =
     quadraticCurveTo(path, c.x, c.y, to.x, to.y)
+
+"""
+    quadraticCurveTo(path::Path, x1::Real, y1::Real, x2::Real, y2::Real)
+
+Convert the quadratic's control and endpoint to Float32, then append the curve.
+"""
 quadraticCurveTo(path::Path, x1::Real, y1::Real, x2::Real, y2::Real) = # T014
     quadraticCurveTo(path, Float32(x1), Float32(y1), Float32(x2), Float32(y2))
 
 """
-Append an elliptical arc (upstream `ellipticalArcTo`): radii, axis rotation
-in degrees, large-arc and sweep flags, end point.
+    ellipticalArcTo(path::Path, rx::Float32, ry::Float32, xAxisRotation::Float32, largeArcFlag::Bool, sweepFlag::Bool, x::Float32, y::Float32)
+
+Append an SVG elliptical arc and advance to `(x, y)`. The radii are in path
+units and `xAxisRotation` is in degrees. The flags choose the longer arc
+and the positive sweep direction, respectively, when set.
 """
 function ellipticalArcTo(path::Path, rx::Float32, ry::Float32, xAxisRotation::Float32, largeArcFlag::Bool, sweepFlag::Bool, x::Float32, y::Float32)
     push!(path.commands, kindFloat(Arc), rx, ry, xAxisRotation,
@@ -175,14 +281,23 @@ function ellipticalArcTo(path::Path, rx::Float32, ry::Float32, xAxisRotation::Fl
     path.at = Vec2(x, y)
     return nothing
 end
+"""
+    ellipticalArcTo(path::Path, rx::Real, ry::Real, xAxisRotation::Real, largeArcFlag::Bool, sweepFlag::Bool, x::Real, y::Real)
+
+Convert the radii, rotation in degrees and endpoint to Float32, then append
+the arc using the supplied SVG flags.
+"""
 ellipticalArcTo(path::Path, rx::Real, ry::Real, xAxisRotation::Real,
     largeArcFlag::Bool, sweepFlag::Bool, x::Real, y::Real) = # T014
     ellipticalArcTo(path, Float32(rx), Float32(ry), Float32(xAxisRotation),
         largeArcFlag, sweepFlag, Float32(x), Float32(y))
 
 """
-Add a circular arc centered at (x, y) from angle a0 to a1 (upstream `arc`).
-Negative radius raises `ArgumentError`; radius 0 is a no-op.
+    arc(path::Path, x::Float32, y::Float32, r::Float32, a0::Float32, a1::Float32; ccw::Bool=false)
+
+Append a circular arc centered at `(x, y)`. Angles `a0` and `a1` are in
+radians. Connect the current point to the start of the arc if needed.
+A negative radius raises `ArgumentError`. A zero radius leaves the path unchanged.
 """
 function arc(path::Path, x::Float32, y::Float32, r::Float32, a0::Float32, a1::Float32; ccw::Bool = false)
     if r < 0f0
@@ -197,22 +312,20 @@ function arc(path::Path, x::Float32, y::Float32, r::Float32, a0::Float32, a1::Fl
     cw = !ccw
     if isempty(path.commands)
         moveTo(path, x0, y0)
-    elseif abs(path.at.x - x0) > PIXIE_EPSILON || abs(path.at.y - y0) > PIXIE_EPSILON
+    elseif abs(path.at.x - x0) > PATH_EPSILON || abs(path.at.y - y0) > PATH_EPSILON
         lineTo(path, x0, y0)
     end
     angle = ccw ? (a0 - a1) : (a1 - a0)
     if angle < 0f0
-        # Going the wrong way: wrap the other way.
-        # `rem` matches Nim's float `mod` (truncating); Julia's `%` is
-        # floor-based and would push a -PI/2 wrap to 5PI/2 (full circle).
+        # Wrap a negative sweep to the corresponding positive angle.
         angle = rem(angle, TAU_F) + TAU_F
     end
-    if angle > TAU_F - PIXIE_EPSILON
+    if angle > TAU_F - PATH_EPSILON
         # Full circle: two half arcs.
         ellipticalArcTo(path, r, r, 0f0, true, cw, x - dx, y - dy)
         path.at = Vec2(x0, y0)
         ellipticalArcTo(path, r, r, 0f0, true, cw, path.at.x, path.at.y)
-    elseif angle > PIXIE_EPSILON
+    elseif angle > PATH_EPSILON
         px = x + r * cos(a1)
         py = y + r * sin(a1)
         path.at = Vec2(px, py)
@@ -220,15 +333,27 @@ function arc(path::Path, x::Float32, y::Float32, r::Float32, a0::Float32, a1::Fl
     end
     return nothing
 end
+"""
+    arc(path::Path, pos::Vec2, r::Float32, a::Vec2; ccw::Bool=false)
+
+Append an arc with center `pos` and endpoint angles `a.x` and `a.y` in radians.
+"""
 arc(path::Path, pos::Vec2, r::Float32, a::Vec2; ccw::Bool = false) =
     arc(path, pos.x, pos.y, r, a.x, a.y; ccw = ccw)
+"""
+    arc(path::Path, x::Real, y::Real, r::Real, a0::Real, a1::Real; ccw::Bool=false)
+
+Convert the center, radius and angles to Float32 before appending a circular arc.
+"""
 arc(path::Path, x::Real, y::Real, r::Real, a0::Real, a1::Real; ccw::Bool = false) = # T014
     arc(path, Float32(x), Float32(y), Float32(r), Float32(a0), Float32(a1); ccw = ccw)
 
 """
-Rounded-corner arc between the (x0,y0)->(x1,y1) and (x1,y1)->(x2,y2)
-directions with radius r (upstream `arcTo`; negative radius raises
-`ArgumentError`).
+    arcTo(path::Path, x1::Float32, y1::Float32, x2::Float32, y2::Float32, r::Float32)
+
+Append a circular arc tangent to the lines from the current point to
+`(x1, y1)` and from there to `(x2, y2)`. Advance to the second tangent point.
+A negative radius raises `ArgumentError`.
 """
 function arcTo(path::Path, x1::Float32, y1::Float32, x2::Float32, y2::Float32, r::Float32)
     if r < 0f0
@@ -243,10 +368,10 @@ function arcTo(path::Path, x1::Float32, y1::Float32, x2::Float32, y2::Float32, r
     l01_2 = x01 * x01 + y01 * y01
     if isempty(path.commands)
         moveTo(path, x0, y0)
-    elseif !(l01_2 > PIXIE_EPSILON)
+    elseif !(l01_2 > PATH_EPSILON)
         # (x1, y1) coincides with (x0, y0): do nothing.
         return nothing
-    elseif !(abs(y01 * x21 - y21 * x01) > PIXIE_EPSILON) || r == 0f0
+    elseif !(abs(y01 * x21 - y21 * x01) > PATH_EPSILON) || r == 0f0
         lineTo(path, x1, y1)
         return nothing
     end
@@ -259,7 +384,7 @@ function arcTo(path::Path, x1::Float32, y1::Float32, x2::Float32, y2::Float32, r
     l = r * tan((PI_F - acos((l21_2 + l01_2 - l20_2) / (2 * l21 * l01))) / 2)
     t01 = l / l01
     t21 = l / l21
-    if abs(t01 - 1f0) > PIXIE_EPSILON
+    if abs(t01 - 1f0) > PATH_EPSILON
         lineTo(path, x1 + t01 * x01, y1 + t01 * y01)
     end
     px = x1 + t21 * x21
@@ -268,13 +393,26 @@ function arcTo(path::Path, x1::Float32, y1::Float32, x2::Float32, y2::Float32, r
     ellipticalArcTo(path, r, r, 0f0, false, y01 * x20 > x01 * y20, path.at.x, path.at.y)
     return nothing
 end
+"""
+    arcTo(path::Path, a::Vec2, b::Vec2, r::Float32)
+
+Use `a` as the corner and `b` to set the outgoing direction of a tangent arc.
+"""
 arcTo(path::Path, a::Vec2, b::Vec2, r::Float32) = arcTo(path, a.x, a.y, b.x, b.y, r)
+
+"""
+    arcTo(path::Path, x1::Real, y1::Real, x2::Real, y2::Real, r::Real)
+
+Convert the corner, next point and radius to Float32, then append a tangent arc.
+"""
 arcTo(path::Path, x1::Real, y1::Real, x2::Real, y2::Real, r::Real) = # T014
     arcTo(path, Float32(x1), Float32(y1), Float32(x2), Float32(y2), Float32(r))
 
 """
-Add a rectangle with corner (x, y) and size (w, h) (upstream `rect`);
-`clockwise = false` walks the other way (useful for subtraction under EvenOdd).
+    rect(path::Path, x::Float32, y::Float32, w::Float32, h::Float32; clockwise::Bool=true)
+
+Append a closed rectangle with corner `(x, y)` and size `(w, h)`. Set
+`clockwise=false` to reverse its contribution to the signed winding count.
 """
 function rect(path::Path, x::Float32, y::Float32, w::Float32, h::Float32; clockwise::Bool = true)
     if clockwise
@@ -296,16 +434,19 @@ rect(path::Path, r::Rect; clockwise::Bool = true) =
 rect(path::Path, x::Real, y::Real, w::Real, h::Real; clockwise::Bool = true) = # T014
     rect(path, Float32(x), Float32(y), Float32(w), Float32(h); clockwise = clockwise)
 
-"""Bézier circle-approximation constant (upstream `splineCircleK`).
-Float64, exactly as upstream: the magic offsets are computed in Float64 and
-narrowed to Float32 at the path-command boundary (see `ellipse`/`roundedRect`).
-Prematurely rounding this to Float32 shifts control points by 1 ulp and moves
-anti-aliased stroke pixels by ±1."""
+"""
+    SPLINE_CIRCLE_K
+
+Control-point offset per unit radius for a cubic approximation of a quarter circle.
+"""
 const SPLINE_CIRCLE_K = 4.0 * (-1.0 + sqrt(2.0)) / 3
 
 """
-Add a rounded rectangle with per-corner radii (upstream `roundedRect`);
-radii clamp to [0, min(w, h) / 2] and all-zero radii fall back to `rect`.
+    roundedRect(path::Path, x::Float32, y::Float32, w::Float32, h::Float32, nw::Float32, ne::Float32, se::Float32, sw::Float32; clockwise::Bool=true)
+
+Append a closed rounded rectangle with its four corner radii in path units.
+Clamp each radius between zero and half the shorter side. All-zero radii
+produce a rectangular contour.
 """
 function roundedRect(path::Path, x::Float32, y::Float32, w::Float32, h::Float32, nw::Float32, ne::Float32, se::Float32, sw::Float32; clockwise::Bool = true)
     maxRadius = min(w / 2f0, h / 2f0)
@@ -317,10 +458,7 @@ function roundedRect(path::Path, x::Float32, y::Float32, w::Float32, h::Float32,
         rect(path, x, y, w, h; clockwise = clockwise)
         return nothing
     end
-    s = SPLINE_CIRCLE_K # Float64 (upstream)
-    # Upstream: the radius offsets are Float64 (radius * splineCircleK) and
-    # narrowed to Float32 at the `vec2(...)` boundary; the corner-point sums
-    # are then Float32 + Float32.
+    s = SPLINE_CIRCLE_K # Float64
     t1 = Vec2(x + nw, y)
     t2 = Vec2(x + w - ne, y)
     r1 = Vec2(x + w, y + ne)
@@ -368,12 +506,13 @@ roundedRect(path::Path, x::Real, y::Real, w::Real, h::Real, nw::Real, ne::Real,
     roundedRect(path, Float32(x), Float32(y), Float32(w), Float32(h),
         Float32(nw), Float32(ne), Float32(se), Float32(sw); clockwise = clockwise)
 
-"""Add an ellipse centered at (cx, cy), radii (rx, ry): four Bézier segments
-plus Close (upstream `ellipse`)."""
+"""
+    ellipse(path::Path, cx::Float32, cy::Float32, rx::Float32, ry::Float32)
+
+Append a closed ellipse with center `(cx, cy)` and radii `(rx, ry)`,
+approximated by four cubic Bézier segments.
+"""
 function ellipse(path::Path, cx::Float32, cy::Float32, rx::Float32, ry::Float32)
-    # Upstream: magicX/magicY are Float64 (splineCircleK * float32 promotes);
-    # the `cx ± magicX` / `cy ± magicY` sums are Float64, narrowed to Float32
-    # at the bezierCurveTo call. The plain `cx ± rx` / `cy ± ry` stay Float32.
     magicX = SPLINE_CIRCLE_K * Float64(rx)
     magicY = SPLINE_CIRCLE_K * Float64(ry)
     cx6 = Float64(cx); cy6 = Float64(cy)
@@ -393,15 +532,17 @@ ellipse(path::Path, c::Vec2, rx::Float32, ry::Float32) = ellipse(path, c.x, c.y,
 ellipse(path::Path, cx::Real, cy::Real, rx::Real, ry::Real) = # T014
     ellipse(path, Float32(cx), Float32(cy), Float32(rx), Float32(ry))
 
-"""Add a circle (upstream `circle`: an ellipse with equal radii)."""
+"""Add a circle as an ellipse with equal radii."""
 circle(path::Path, cx::Float32, cy::Float32, r::Float32) = ellipse(path, cx, cy, r, r)
 circle(path::Path, c::Circle) = ellipse(path, c.pos.x, c.pos.y, c.radius, c.radius)
 circle(path::Path, cx::Real, cy::Real, r::Real) = # T014
     ellipse(path, Float32(cx), Float32(cy), Float32(r), Float32(r))
 
 """
-Add a regular n-gon centered at (x, y) with circumradius `size`, vertex 0
-"north" (upstream `polygon`; `sides <= 2` raises `ArgumentError`).
+    polygon(path::Path, x::Float32, y::Float32, size::Float32, sides::Int)
+
+Append a closed regular polygon of circumradius `size` centered at `(x, y)`.
+The first vertex points up. Fewer than three sides raises `ArgumentError`.
 """
 function polygon(path::Path, x::Float32, y::Float32, size::Float32, sides::Int)
     if sides <= 2
@@ -426,153 +567,121 @@ polygon(path::Path, x::Real, y::Real, size::Real, sides::Int) = # T014
 # --------------------------------------------------------------------------
 
 """
-Parse a SVG-style path string (upper- and lowercase forms of
-M L H V C S Q T A Z) into a Path (upstream `parsePath`); malformed input
-raises `ArgumentError`.
+    PATH_COMMAND_LETTERS
+
+ASCII command letters in `PathCommandKind` ordinal order, with `Z` also
+representing the equivalent lowercase close command.
+"""
+const PATH_COMMAND_LETTERS = "ZMLHVCSQTAmlhvcsqta"
+
+"""
+    PATH_NUMBER
+
+Match a signed SVG decimal or exponent at the supplied byte offset.
+"""
+const PATH_NUMBER = r"\G[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?"a
+
+"""
+    _path_command(byte::UInt8)
+
+Return the command kind for an ASCII letter or `nothing` for another byte.
+"""
+function _path_command(byte::UInt8)
+    byte == UInt8('z') && return Close
+    index = findfirst(==(byte), codeunits(PATH_COMMAND_LETTERS))
+    return isnothing(index) ? nothing : PathCommandKind(index - 1)
+end
+
+"""
+    _path_skip_space(bytes, i::Int)
+
+Return the first byte index at or after `i` beyond SVG whitespace.
+"""
+function _path_skip_space(bytes, i::Int)
+    while i <= length(bytes) && bytes[i] in (0x09, 0x0a, 0x0c, 0x0d, 0x20)
+        i += 1
+    end
+    return i
+end
+
+"""
+    _path_skip_separator(bytes, i::Int)
+
+Skip SVG whitespace and at most one comma between path parameters.
+"""
+function _path_skip_separator(bytes, i::Int)
+    i = _path_skip_space(bytes, i)
+    if i <= length(bytes) && bytes[i] == UInt8(',')
+        i = _path_skip_space(bytes, i + 1)
+    end
+    return i
+end
+
+"""
+    parsePath(path::String)
+
+Parse absolute and relative SVG path commands into the path's Float32
+command buffer. Repeated parameter groups and compact arc flags are
+accepted. Invalid commands, incomplete groups and nonfinite coordinates
+raise `ArgumentError`.
 """
 function parsePath(path::String)
     result = newPath()
-    if isempty(path)
-        return result
-    end
-    # p is the 0-based scan position; p + 1 is the 1-based character.
-    p = 0
-    numberStart = 0
-    armed = false
-    hitDecimal = false
-    command = Move # overwritten before first use; any kind parses
-    numbers = Float32[]
-
-    function finishNumber()
-        # `numberStart` and `p` stay 0-based, exactly as upstream; only the
-        # slice is translated: upstream `path[numberStart ..< p]` (0-based,
-        # exclusive end) -> Julia `path[numberStart+1 : p]` (1-based).
-        # Upstream's `numberStart > 0` guard also drops a number that starts
-        # at the very first string character (upstream quirk, preserved).
-        if numberStart > 0
-            txt = path[numberStart + 1 : p]
-            try
-                push!(numbers, parse(Float32, txt))
-            catch
-                throw(ArgumentError("Invalid path, parsing parameter failed"))
-            end
+    bytes = codeunits(path)
+    i = _path_skip_space(bytes, 1)
+    while i <= length(bytes)
+        command = _path_command(bytes[i])
+        isnothing(command) && throw(ArgumentError("Invalid path command at byte $i"))
+        if isempty(result.commands) && command !== Move && command !== RMove
+            throw(ArgumentError("Invalid path, expected a move command"))
         end
-        numberStart = 0
-        hitDecimal = false
-        return nothing
-    end
-
-    function finishCommand()
-        finishNumber()
-        if armed
-            paramCount = parameterCount(command)
-            if paramCount == 0
-                if !isempty(numbers)
-                    throw(ArgumentError("Invalid path, unexpected parameters"))
-                end
-                push!(result.commands, kindFloat(command))
-            else
-                if length(numbers) % paramCount != 0
-                    throw(ArgumentError("Invalid path, wrong number of parameters"))
-                end
-                for batch in 0:(length(numbers) ÷ paramCount - 1)
-                    batch > 0 && (command === Move ? command = LineTo :
-                        command === RMove && (command = RLine))
-                    push!(result.commands, kindFloat(command))
-                    for j in 0:(paramCount - 1)
-                        push!(result.commands, numbers[batch * paramCount + j + 1])
-                    end
-                end
-                empty!(numbers)
-            end
+        i = _path_skip_space(bytes, i + 1)
+        if command === Close
+            push!(result.commands, kindFloat(command))
+            continue
         end
-        armed = true
-        return nothing
-    end
 
-    function expectsArcFlag()
-        return (command === Arc || command === RArc) && length(numbers) % 7 in (3, 4)
-    end
-
-    while p < length(path)
-        c = path[p + 1]
-        if c == 'm'
-            finishCommand(); command = RMove
-        elseif c == 'M'
-            finishCommand(); command = Move
-        elseif c == 'l'
-            finishCommand(); command = RLine
-        elseif c == 'L'
-            finishCommand(); command = LineTo
-        elseif c == 'h'
-            finishCommand(); command = RHLine
-        elseif c == 'H'
-            finishCommand(); command = HLine
-        elseif c == 'V' || c == 'v'
-            finishCommand(); command = (c == 'v') ? RVLine : VLine
-        elseif c == 'c'
-            finishCommand(); command = RCubic
-        elseif c == 'C'
-            finishCommand(); command = Cubic
-        elseif c == 's'
-            finishCommand(); command = RSCubic
-        elseif c == 'S'
-            finishCommand(); command = SCubic
-        elseif c == 'q'
-            finishCommand(); command = RQuad
-        elseif c == 'Q'
-            finishCommand(); command = Quad
-        elseif c == 't'
-            finishCommand(); command = RTQuad
-        elseif c == 'T'
-            finishCommand(); command = TQuad
-        elseif c == 'a'
-            finishCommand(); command = RArc
-        elseif c == 'A'
-            finishCommand(); command = Arc
-        elseif c == 'z'
-            finishCommand(); command = Close
-        elseif c == 'Z'
-            finishCommand(); command = Close
-        elseif c == '-' || c == '+'
-            # A sign right after an exponent letter belongs to the current
-            # number; otherwise it starts a new one.
-            if numberStart > 0 && p >= 1 && path[p] in ('e', 'E')
-                # exponent continuation: keep scanning
-            else
-                finishNumber()
-                numberStart = p
+        count = parameterCount(command)
+        arc = command === Arc || command === RArc
+        while true
+            push!(result.commands, kindFloat(command))
+            for parameter in 1:count
+                previous = i
+                parameter > 1 && (i = _path_skip_separator(bytes, i))
+                i <= length(bytes) || throw(ArgumentError("Invalid path, incomplete parameter group"))
+                if arc && parameter in (4, 5)
+                    parameter == 4 && i == previous &&
+                        throw(ArgumentError("Invalid path, expected a separator before the arc flags"))
+                    flag = bytes[i]
+                    flag in (UInt8('0'), UInt8('1')) ||
+                        throw(ArgumentError("Invalid path arc flag at byte $i"))
+                    push!(result.commands, flag == UInt8('1') ? 1f0 : 0f0)
+                    i += 1
+                else
+                    token = match(PATH_NUMBER, path, i)
+                    isnothing(token) && throw(ArgumentError("Invalid path number at byte $i"))
+                    value = tryparse(Float32, token.match)
+                    (isnothing(value) || !isfinite(value)) &&
+                        throw(ArgumentError("Invalid path, expected a finite Float32 at byte $i"))
+                    push!(result.commands, value)
+                    i += ncodeunits(token.match)
+                end
             end
-        elseif c == '.'
-            if hitDecimal || expectsArcFlag()
-                finishNumber()
-            end
-            hitDecimal = true
-            numberStart == 0 && (numberStart = p)
-        elseif c == ' ' || c == ',' || c == '\r' || c == '\n' || c == '\t'
-            finishNumber()
-        else
-            if numberStart > 0 && expectsArcFlag()
-                finishNumber()
-            end
-            # A number that is just "0" followed by a digit: finish the 0
-            # (e.g. "0 1.3" -> [0, 1.3]).
-            if p >= 1 && p - 1 == numberStart && path[p] == '0'
-                finishNumber()
-            end
-            numberStart == 0 && (numberStart = p)
+            i = _path_skip_space(bytes, i)
+            (i > length(bytes) || !isnothing(_path_command(bytes[i]))) && break
+            i = _path_skip_separator(bytes, i)
+            command = command === Move ? LineTo : command === RMove ? RLine : command
         end
-        p += 1
     end
-    finishCommand()
     return result
 end
 
 """
-Apply a matrix transform to a path in place (upstream `transform(path, mat)`):
-points transform, relative commands keep their deltas (zero translation), arc
-radii scale by the matrix's x/y scales, and a leading relative move becomes
-an absolute one.
+    transform(path::Path, mat::Mat3)
+
+Transform the command buffer in place. A leading relative move becomes
+absolute. Subsequent relative coordinates use the matrix's linear part,
+and arc radii use its diagonal scale entries. The builder cursor is preserved.
 """
 function transform(path::Path, mat::Mat3)
     if mat == mat3()
@@ -582,7 +691,7 @@ function transform(path::Path, mat::Mat3)
         path.commands[1] = kindFloat(Move)
     end
     i = 1
-    # Upstream: `mat.pos = vec2(0)` for relative kinds — zero the translation.
+    # Relative commands use the linear part of the transform.
     lin = Mat3((mat.data[1:6]..., Float32(0), Float32(0), mat.data[9]))
     while i <= length(path.commands)
         command = PathCommandKind(Int(path.commands[i]))
@@ -630,16 +739,29 @@ end
 # Commands -> shapes (polygonal approximation)
 # --------------------------------------------------------------------------
 
-"""Largest scale factor of a transform (upstream `pixelScale`)."""
+"""
+    pixelScale(m::Mat3)
+
+Return the larger length of the two transformed basis vectors.
+"""
 function pixelScale(m::Mat3)
     return max(length(Vec2(m[1, 1], m[1, 2])),
         length(Vec2(m[2, 1], m[2, 2])))
 end
 
+"""
+    PIXEL_ERROR_MARGIN
+
+Target geometric error in output pixels when flattening a path.
+"""
 const PIXEL_ERROR_MARGIN = Float32(0.2)
 
-"""Append one segment, skipping zero-length ones and duplicate adjacent
-points (upstream `addSegment`)."""
+"""
+    addSegment!(shape::Vector{Vec2}, at::Vec2, to::Vec2)
+
+Append a segment to the contour. Skip zero-length segments and reuse an
+adjacent vertex when it equals the new segment's start.
+"""
 function addSegment!(shape::Vector{Vec2}, at::Vec2, to::Vec2)
     if at - to != Vec2(0f0, 0f0)
         if isempty(shape) || shape[end] != at
@@ -650,7 +772,12 @@ function addSegment!(shape::Vector{Vec2}, at::Vec2, to::Vec2)
     return nothing
 end
 
-"""Discretize a cubic Bézier into segments (upstream `addCubic`)."""
+"""
+    addCubic!(shape::Vector{Vec2}, at::Vec2, c1::Vec2, c2::Vec2, to::Vec2, errorMarginSq::Float32)
+
+Append a cubic Bézier as line segments using the squared error tolerance
+in path units. Raise `ArgumentError` if subdivision exhausts Float32 precision.
+"""
 function addCubic!(shape::Vector{Vec2}, at::Vec2, c1::Vec2, c2::Vec2, to::Vec2, errorMarginSq::Float32)
     function compute(t::Float32)
         t2 = t * t
@@ -693,7 +820,12 @@ function addCubic!(shape::Vector{Vec2}, at::Vec2, c1::Vec2, c2::Vec2, to::Vec2, 
     return nothing
 end
 
-"""Discretize a quadratic Bézier into segments (upstream `addQuadratic`)."""
+"""
+    addQuadratic!(shape::Vector{Vec2}, at::Vec2, c::Vec2, to::Vec2, errorMarginSq::Float32)
+
+Append a quadratic Bézier as line segments using the squared error tolerance
+in path units. Raise `ArgumentError` if subdivision exhausts Float32 precision.
+"""
 function addQuadratic!(shape::Vector{Vec2}, at::Vec2, c::Vec2, to::Vec2, errorMarginSq::Float32)
     function compute(t::Float32)
         t2 = t * t
@@ -731,8 +863,12 @@ function addQuadratic!(shape::Vector{Vec2}, at::Vec2, c::Vec2, to::Vec2, errorMa
     return nothing
 end
 
-"""SVG elliptic-arc endpoint -> center parameters
-(upstream `endpointToCenterArcParams`)."""
+"""
+    ArcParams
+
+Ellipse radii, axis rotation matrix and center in path coordinates, plus
+the starting angle `theta` and signed sweep `delta` in radians.
+"""
 struct ArcParams
     radii::Vec2
     rotMat::Mat3
@@ -741,7 +877,11 @@ struct ArcParams
     delta::Float32
 end
 
-"""Signed angle from u to v (upstream `svgAngle`)."""
+"""
+    svgAngle(u::Vec2, v::Vec2)
+
+Return the signed angle from `u` to `v` in radians. Both vectors must be nonzero.
+"""
 function svgAngle(u::Vec2, v::Vec2)
     a = acos(clamp(dot(u, v) / (length(u) * length(v)), -1f0, 1f0))
     if (u.x * v.y - u.y * v.x) < 0f0
@@ -750,6 +890,13 @@ function svgAngle(u::Vec2, v::Vec2)
     return a
 end
 
+"""
+    endpointToCenterArcParams(at::Vec2, radii::Vec2, rotation::Float32, large::Bool, sweep::Bool, to::Vec2)
+
+Convert distinct SVG arc endpoints and nonzero radii to center coordinates
+and angles. `rotation` is in degrees. Increase undersized radii to span
+the endpoints.
+"""
 function endpointToCenterArcParams(at::Vec2, radii::Vec2, rotation::Float32, large::Bool, sweep::Bool, to::Vec2)
     radii = Vec2(abs(radii.x), abs(radii.y))
     radiiSq = Vec2(radii.x * radii.x, radii.y * radii.y)
@@ -792,14 +939,29 @@ function endpointToCenterArcParams(at::Vec2, radii::Vec2, rotation::Float32, lar
     return ArcParams(radii, rotate(radians), center, theta, delta)
 end
 
-"""Point on a parameterized arc (upstream `arc.compute`)."""
+"""
+    arcPoint(arc::ArcParams, a::Float32)
+
+Evaluate the rotated and translated ellipse at angle `a` in radians.
+"""
 function arcPoint(arc::ArcParams, a::Float32)
     v = Vec2(cos(a) * arc.radii.x, sin(a) * arc.radii.y)
     return arc.rotMat * v + arc.center
 end
 
-"""Discretize an elliptical arc into segments (upstream `addArc`)."""
+"""
+    addArc!(shape::Vector{Vec2}, at::Vec2, radii::Vec2, rotation::Float32, large::Bool, sweep::Bool, to::Vec2, errorMarginSq::Float32)
+
+Append an SVG arc as line segments using the squared error tolerance in path
+units. Skip coincident endpoints and append a line when a radius is zero.
+Raise `ArgumentError` if subdivision exhausts Float32 precision.
+"""
 function addArc!(shape::Vector{Vec2}, at::Vec2, radii::Vec2, rotation::Float32, large::Bool, sweep::Bool, to::Vec2, errorMarginSq::Float32)
+    at == to && return nothing
+    if iszero(radii.x) || iszero(radii.y)
+        addSegment!(shape,at,to)
+        return nothing
+    end
     arc = endpointToCenterArcParams(at, radii, rotation, large, sweep, to)
     step = 1f0
     t = 0f0
@@ -835,9 +997,10 @@ function addArc!(shape::Vector{Vec2}, at::Vec2, radii::Vec2, rotation::Float32, 
 end
 
 """
-Convert the path's SVG-like commands into polygons
-(upstream `commandsToShapes`): `closeSubpaths` closes open tails and the
-sub-pixel error budget scales with `pixelScale`.
+    commandsToShapes(path::Path, closeSubpaths::Bool, pixelScale::Float32)
+
+Flatten the path into owned contours at the given output pixels per path
+unit. With `closeSubpaths=true`, close each open contour for filling.
 """
 function commandsToShapes(path::Path, closeSubpaths::Bool, pixelScale::Float32)
     start = Vec2(0f0, 0f0)
@@ -919,6 +1082,7 @@ function commandsToShapes(path::Path, closeSubpaths::Bool, pixelScale::Float32)
             at = to
         elseif command === RMove
             if !isempty(shape)
+                closeSubpaths && addSegment!(shape, at, start)
                 push!(result, shape)
                 shape = Vector{Vec2}()
             end
@@ -999,8 +1163,10 @@ function commandsToShapes(path::Path, closeSubpaths::Bool, pixelScale::Float32)
 end
 
 """
-Bounding box of the path's (transformed by `mat`) non-horizontal segments
-(upstream `computeBounds*`); an empty path yields the zero Rect.
+    computeBounds(path::Path, mat::Mat3=mat3())
+
+Return the bounds of the non-horizontal segments after flattening and
+transforming the contours. An empty path yields the zero rectangle.
 """
 function computeBounds(path::Path, mat::Mat3 = mat3())
     shapes = commandsToShapes(path, true, pixelScale(mat))

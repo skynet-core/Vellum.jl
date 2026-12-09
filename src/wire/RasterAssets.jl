@@ -3,14 +3,54 @@ export RasterAssetStore, AssetLimits, AssetBinding, RasterManifest, asset_usage,
        canonical_manifest, parse_manifest, tile_digest, asset_binding, import_asset!,
        export_asset!, export_staging_bytes
 
+"""
+    ASSET_TILE
+
+Canonical raster tile edge length in physical pixels. Right and bottom edge tiles can be smaller.
+"""
 const ASSET_TILE = 256
+"""
+    ASSET_FORMATS
+
+Pixel formats in serialized tag order. Changing the order would change the archive format.
+"""
 const ASSET_FORMATS = (:gray8,:rgb8,:bgr8,:rgba8,:bgra8)
+"""
+    ASSET_ALPHAS
+
+Alpha encodings in serialized tag order. Alpha-less pixel formats require the first tag.
+"""
 const ASSET_ALPHAS = (:none,:straight,:premultiplied)
+"""
+    ASSET_COLORS
+
+Color spaces in serialized tag order for raster metadata and tile hashing.
+"""
 const ASSET_COLORS = (:srgb,:linear_srgb)
+"""
+    MANIFEST_PREFIX
+
+Format identifier included in the serialized manifest and its root digest.
+"""
 const MANIFEST_PREFIX = codeunits("VTRA-raster-v1\0")
+"""
+    TILE_PREFIX
+
+Domain prefix for tile hashes, followed by tile shape, pixel metadata and bytes.
+"""
 const TILE_PREFIX = codeunits("VTRA-tile-v1\0")
+"""
+    AssetKey
+
+Store index key. Its fields are the namespace, asset ID and immutable revision.
+"""
 const AssetKey = Tuple{UInt128,UInt64,UInt64}
 
+"""
+    AssetLimits
+
+Upper bounds for one raster archive. Byte fields measure decoded or staged payloads. Other fields bound records, sessions, transfers, concurrent reads and lease slots.
+"""
 struct AssetLimits
     tiles::Int
     asset_bytes::Int
@@ -30,6 +70,11 @@ struct AssetLimits
     export_workspace::Int
     import_workspace::Int
 end
+"""
+    AssetLimits(; tiles, asset_bytes, revisions, index_bytes, disk_bytes, chunks, history, sessions, transfers, reads, leases, cache_bytes, region_bytes, region_source_bytes, region_tiles, export_workspace, import_workspace)
+
+Create bounded archive limits. Every supplied integer must be positive and no greater than its format-profile default. Otherwise throw `ArgumentError`.
+"""
 function AssetLimits(;tiles=65536,asset_bytes=1024^3,revisions=32,index_bytes=8*1024^2,
                      disk_bytes=2*1024^3,chunks=65536,history=4096,sessions=8,
                      transfers=64,reads=4,leases=256,cache_bytes=16*1024^2,
@@ -45,8 +90,23 @@ function AssetLimits(;tiles=65536,asset_bytes=1024^3,revisions=32,index_bytes=8*
     AssetLimits(Int.(values)...)
 end
 
+"""
+    asset_key(d::V.RasterReference)
+
+Return the immutable namespace, asset ID and revision used to index the descriptor.
+"""
 asset_key(d::V.RasterReference) = (d.namespace,d.asset,d.revision)
+"""
+    asset_channels(m)
+
+Return the packed bytes per pixel for admitted raster metadata.
+"""
 asset_channels(m) = m.format === :gray8 ? 1 : m.format in (:rgb8,:bgr8) ? 3 : 4
+"""
+    asset_shape(m, limits=AssetLimits())
+
+Validate tiled, top-left metadata and the format's alpha semantics. Return tile columns, rows, total tiles and packed pixel bytes within the supplied bounds.
+"""
 function asset_shape(m,limits=AssetLimits())
     check(0<m.width<=typemax(Int64) && 0<m.height<=typemax(Int64) &&
           m.format in ASSET_FORMATS && m.color_space in ASSET_COLORS &&
@@ -59,23 +119,53 @@ function asset_shape(m,limits=AssetLimits())
     check(n<=limits.tiles && bytes<=limits.asset_bytes, "asset dimensions exceed profile")
     (Int(nx),Int(ny),Int(n),Int(bytes))
 end
+"""
+    asset_tile_shape(m, index)
+
+Return the zero-based physical origin and positive pixel extent for one tile. Reject an index outside the canonical grid.
+"""
 function asset_tile_shape(m,index)
     nx,_,count,_=asset_shape(m)
     check(index isa Integer && 0<=index<count,"invalid asset tile index")
     x,y=Int(index)%nx*256,Int(index)÷nx*256
     (x,y,min(256,Int(m.width)-x),min(256,Int(m.height)-y))
 end
+"""
+    asset_put(io, x::Unsigned)
+
+Write the unsigned value to the stream in little-endian byte order.
+"""
 asset_put(io,x::Unsigned)=write(io,htol(x))
+"""
+    asset_get(io, ::Type{T}) where T<:Unsigned
+
+Read one little-endian unsigned value. A truncated value raises `EOFError`.
+"""
 function asset_get(io,::Type{T}) where T<:Unsigned
     ltoh(read(io,T))
 end
+"""
+    asset_bytes(io, n, cap)
+
+Read exactly `n` bytes into owned storage. Reject lengths beyond `cap` before the read and reject truncation afterward.
+"""
 function asset_bytes(io,n,cap)
     check(0<=n<=cap,"asset length exceeds limit")
     b=read(io,Int(n))
     check(length(b)==n,"truncated asset bytes")
     b
 end
+"""
+    asset_digest(io)
+
+Read exactly 32 bytes into one immutable SHA-256 digest.
+"""
 asset_digest(io)=Tuple(asset_bytes(io,32,32))::Digest
+"""
+    asset_meta_write(io, m)
+
+Validate and serialize physical dimensions, format, alpha, color space and layout tags.
+"""
 function asset_meta_write(io,m)
     asset_shape(m)
     asset_put(io,UInt64(m.width));asset_put(io,UInt64(m.height))
@@ -84,11 +174,21 @@ function asset_meta_write(io,m)
     end
     write(io,UInt8[1,1])
 end
+"""
+    asset_enum(io, table)
+
+Read an unsigned byte and decode it against the ordered metadata tags. Raise `ArgumentError` on an unknown tag.
+"""
 function asset_enum(io,table)
     n=asset_get(io,UInt8)
     check(1<=n<=length(table),"unknown asset metadata tag")
     table[n]
 end
+"""
+    asset_meta_read(io)
+
+Read the packed metadata and validate dimensions, pixel encoding and canonical tiled layout.
+"""
 function asset_meta_read(io)
     w,h=asset_get(io,UInt64),asset_get(io,UInt64)
     check(0<w<=typemax(Int64) && 0<h<=typemax(Int64),"invalid asset dimensions")
@@ -98,31 +198,76 @@ function asset_meta_read(io)
     asset_shape(m)
     m
 end
+"""
+    asset_key(b::AssetBinding)
+
+Return the catalog key from the binding's exact raster descriptor.
+"""
 asset_key(b::AssetBinding)=asset_key(b.descriptor)
+"""
+    binding_write(io, b::AssetBinding)
+
+Write a raster identity, its exact metadata and the manifest's root digest to the stream.
+"""
 function binding_write(io,b::AssetBinding)
     d=b.descriptor
     asset_put(io,d.namespace);asset_put(io,d.asset);asset_put(io,d.revision)
     asset_meta_write(io,d.metadata);write(io,collect(b.root))
 end
+"""
+    binding_read(io)
+
+Read a binding from the stream and validate both its identity and metadata.
+"""
 function binding_read(io)
     ns,id,rev=asset_get(io,UInt128),asset_get(io,UInt64),asset_get(io,UInt64)
     m=asset_meta_read(io)
     AssetBinding(V.RasterReference(ns,id,rev,m),asset_digest(io))
 end
+"""
+    TileDigests <: AbstractVector{Digest}
+
+Read-only vector of SHA-256 tile digests. Store the raw digest bytes contiguously in an immutable string.
+"""
 struct TileDigests <: AbstractVector{Digest}
     bytes::String
 end
+"""
+    Base.size(d::TileDigests)
+
+Return the one-dimensional count of complete, 32-byte digests.
+"""
 Base.size(d::TileDigests)=(ncodeunits(d.bytes)÷32,)
+"""
+    Base.IndexStyle(::Type{TileDigests})
+
+Expose linear indexing over canonical tile order.
+"""
 Base.IndexStyle(::Type{TileDigests})=IndexLinear()
+"""
+    Base.getindex(d::TileDigests, i::Int)
+
+Read one digest at a one-based index. Out-of-range access raises `BoundsError`.
+"""
 function Base.getindex(d::TileDigests,i::Int)
     checkbounds(d,i)
     ntuple(j->codeunit(d.bytes,32(i-1)+j),32)
 end
+"""
+    RasterManifest
+
+Immutable canonical raster metadata, row-major tile digests and the root hash of the serialized manifest.
+"""
 struct RasterManifest
     metadata::V.ImageMetadata
     digests::TileDigests
     root::Digest
 end
+"""
+    canonical_manifest(m, digests)
+
+Serialize validated metadata and one digest per canonical tile into owned bytes. Reject wrong tile counts or digest types.
+"""
 function canonical_manifest(m,digests)
     _,_,count,_=asset_shape(m)
     check(length(digests)==count,"manifest tile count mismatch")
@@ -135,6 +280,11 @@ function canonical_manifest(m,digests)
     end
     take!(io)
 end
+"""
+    parse_manifest(bytes; limits=AssetLimits(), expected=nothing)
+
+Read a bounded canonical manifest, validate its exact byte length and compute the root hash. If supplied, require the expected root and metadata to match.
+"""
 function parse_manifest(bytes;limits=AssetLimits(),expected=nothing)
     check(length(bytes)<=2*1024^2+64,"manifest byte limit")
     io=IOBuffer(bytes)
@@ -149,6 +299,11 @@ function parse_manifest(bytes;limits=AssetLimits(),expected=nothing)
                                 "manifest binding mismatch")
     RasterManifest(m,digests,root)
 end
+"""
+    tile_digest(m, index, pixels)
+
+Hash a canonical tile's extent, pixel encoding and packed bytes. Reject mismatched lengths and invalid premultiplication.
+"""
 function tile_digest(m,index,pixels)
     _,_,w,h=asset_tile_shape(m,index)
     n=w*h*asset_channels(m)
@@ -167,11 +322,17 @@ function tile_digest(m,index,pixels)
     SHA.update!(ctx,take!(io));SHA.update!(ctx,pixels)
     Tuple(SHA.digest!(ctx))::Digest
 end
+"""
+    manifest_charge(m::RasterManifest)
+
+Return the serialized manifest size in bytes charged to the archive index.
+"""
 manifest_charge(m::RasterManifest)=length(MANIFEST_PREFIX)+27+32length(m.digests)
 
 """
-Keep the first binding and zero-based tile index for one canonical digest.
-Track its decoded shape and the number of distinct catalog references.
+    AssetLayoutTile
+
+Record the first manifest's tile location and byte count for a canonical digest. Count distinct catalog records that reference it, and retain the decoded shape for equality checks.
 """
 mutable struct AssetLayoutTile
     first_record::Int
@@ -224,11 +385,21 @@ function asset_layout(manifests, limits; cancelled=()->false)
     (;tiles,disk_bytes,index_bytes,largest)
 end
 
+"""
+    AssetRecord
+
+Pair an exact binding with its manifest and the number of active publication pins under the store guard.
+"""
 mutable struct AssetRecord
     binding::AssetBinding
     manifest::RasterManifest
     pins::Int
 end
+"""
+    RasterAssetStore
+
+One directory-backed raster catalog and its content-addressed tiles. It holds the writer reservation until close and the final admitted operation or pin release.
+"""
 mutable struct RasterAssetStore
     directory::String
     limits::AssetLimits
@@ -247,7 +418,17 @@ mutable struct RasterAssetStore
     released::Bool
     guard::ReentrantLock
 end
+"""
+    chunk_path(s, d)
+
+Return the local canonical filename for a tile digest in the store's directory.
+"""
 chunk_path(s,d)=joinpath(s.directory,bytes2hex(collect(d))*".tile")
+"""
+    asset_usage(s::RasterAssetStore)
+
+Read consistent archived byte counts, object counts, live reservations and close state under the store guard.
+"""
 function asset_usage(s::RasterAssetStore)
     lock(s.guard) do
         (;disk_bytes=s.disk_bytes,index_bytes=s.index_bytes,chunks=length(s.chunks),
@@ -256,9 +437,19 @@ function asset_usage(s::RasterAssetStore)
           closing=s.closing,terminal=s.terminal)
     end
 end
+"""
+    store_open(s)
+
+Require a store that can admit new work. Throw `ArgumentError` once it is closing or terminal.
+"""
 function store_open(s)
     check(!s.closing && !s.terminal,"asset store closed or terminal")
 end
+"""
+    asset_binding(s::RasterAssetStore, d::V.RasterReference)
+
+Read the committed binding for an exact live descriptor. A missing, inconsistent or closed store raises `ArgumentError`.
+"""
 function asset_binding(s::RasterAssetStore,d::V.RasterReference)
     lock(s.guard) do
         store_open(s)
@@ -267,6 +458,11 @@ function asset_binding(s::RasterAssetStore,d::V.RasterReference)
         rec.binding
     end
 end
+"""
+    check_binding(s, b)
+
+Validate shape, immutable identity and remaining catalog history capacity before admitting a new binding.
+"""
 function check_binding(s,b)
     asset_shape(b.descriptor.metadata,s.limits)
     known=get(s.history,asset_key(b),nothing)
@@ -275,6 +471,11 @@ function check_binding(s,b)
 end
 
 # One builder owns object/catalog installation. Store locks cover admission only, never file IO.
+"""
+    AssetBuilder
+
+Exclusive installation scope. Track installed chunks, remaining byte and file reservations, and the publication pin reserved before commit.
+"""
 mutable struct AssetBuilder
     store::RasterAssetStore
     created::Set{Digest}
@@ -284,6 +485,11 @@ mutable struct AssetBuilder
     lease_reserved::Bool
     closed::Bool
 end
+"""
+    begin_asset(s; reserve_bytes=0, reserve_chunks=0)
+
+Claim the writer's installation slot and one publication pin. Reject invalid reservations, a busy writer or a closed store.
+"""
 function begin_asset(s;reserve_bytes=0,reserve_chunks=0)
     lock(s.guard) do
         store_open(s)
@@ -296,6 +502,11 @@ function begin_asset(s;reserve_bytes=0,reserve_chunks=0)
         AssetBuilder(s,Set{Digest}(),0,Int(reserve_bytes),Int(reserve_chunks),true,false)
     end
 end
+"""
+    atomic_asset_file(callback, s, destination; replace=false)
+
+Write a neighboring temporary file, then rename it into place after the callback and flush succeed. Remove the temporary file on failure.
+"""
 function atomic_asset_file(callback,s,destination;replace=false)
     temp,io=mktemp(s.directory;cleanup=false)
     try
@@ -310,6 +521,11 @@ function atomic_asset_file(callback,s,destination;replace=false)
     end
     nothing
 end
+"""
+    read_asset_tile(s, m, index; cancelled=()->false)
+
+Read and verify the exact tile's length, shape and digest. Check cancellation both before reading and after validation.
+"""
 function read_asset_tile(s,m,index;cancelled=()->false)
     cancelled() && throw(InterruptException())
     d=m.digests[index+1];_,_,w,h=asset_tile_shape(m.metadata,index)
@@ -324,6 +540,11 @@ function read_asset_tile(s,m,index;cancelled=()->false)
     cancelled() && throw(InterruptException())
     pixels
 end
+"""
+    stage_asset_tile!(b, m, index, pixels; cancelled=()->false)
+
+Verify a supplied tile against its manifest before staging it. Recheck a shared committed chunk when available. Return whether a new file was installed.
+"""
 function stage_asset_tile!(b,m,index,pixels;cancelled=()->false)
     s=b.store
     check(!b.closed,"asset builder closed")
@@ -336,24 +557,50 @@ function stage_asset_tile!(b,m,index,pixels;cancelled=()->false)
     end
     stage_asset_chunk!(b,d,pixels;cancelled)
 end
+"""
+    stage_asset_chunk!(b, d, pixels; cancelled=()->false)
+
+Install a digest-addressed tile within the builder's reservation. Return
+`false` when the builder has already installed it. Track rollback ownership
+only for successful installs, and propagate cancellation or file errors.
+"""
 function stage_asset_chunk!(b,d,pixels;cancelled=()->false)
     s=b.store
     d in b.created && return false
     check(length(pixels)<=b.reserved_bytes && b.reserved_chunks>0,"asset reservation exhausted")
     push!(b.created,d)
-    atomic_asset_file(s,chunk_path(s,d)) do io
-        cancelled() && throw(InterruptException())
-        write(io,pixels)
-        cancelled() && throw(InterruptException())
+    try
+        atomic_asset_file(s,chunk_path(s,d)) do io
+            cancelled() && throw(InterruptException())
+            write(io,pixels)
+            cancelled() && throw(InterruptException())
+        end
+    catch
+        delete!(b.created,d)
+        rethrow()
     end
     b.created_bytes+=length(pixels)
     b.reserved_bytes-=length(pixels);b.reserved_chunks-=1
     true
 end
 
-"""Maximum adapter staging for one canonical tile; adapters must explicitly declare bounded reads."""
+"""
+    export_staging_bytes(source)
+
+Reject export from a source that has no declared upper bound for one canonical tile read.
+"""
 export_staging_bytes(source)=throw(ArgumentError("wire: export adapter has no bounded staging declaration"))
+"""
+    export_staging_bytes(source::V.ImageTiles.OwnedTileRevision)
+
+Return the owned revision's staging bound for one canonical tile, in bytes.
+"""
 export_staging_bytes(source::V.ImageTiles.OwnedTileRevision)=min(source.max_region_bytes,262144)
+"""
+    export_asset!(s::RasterAssetStore, registry, d::V.RasterReference; cancelled=()->false)
+
+Read one exact registry revision, stage only missing canonical chunks and publish the catalog atomically. Return an owned publication and its binding. Release the source pin and remove this attempt's installed files if staging fails.
+"""
 function export_asset!(s::RasterAssetStore,registry,d::V.RasterReference;cancelled=()->false)
     m=d.metadata
     _,_,count,total=asset_shape(m,s.limits)
@@ -430,6 +677,11 @@ function export_asset!(s::RasterAssetStore,registry,d::V.RasterReference;cancell
         end
     end
 end
+"""
+    write_catalog(s, records, history; cancelled=()->false)
+
+Write sorted history and live manifests to a temporary catalog. Cancellation before the rename leaves the existing catalog intact.
+"""
 function write_catalog(s,records,history;cancelled=()->false)
     atomic_asset_file(s,joinpath(s.directory,"catalog");replace=true) do io
         write(io,codeunits("VTRS"));asset_put(io,UInt16(1));asset_put(io,UInt16(0))
@@ -446,6 +698,11 @@ function write_catalog(s,records,history;cancelled=()->false)
         cancelled() && throw(InterruptException())
     end
 end
+"""
+    commit_asset!(builder, binding, manifest; cancelled=()->false)
+
+Verify that all chunks exist and survive profile admission, then publish a complete record and update store counters. An identical existing binding reuses its record.
+"""
 function commit_asset!(builder,binding,manifest;cancelled=()->false)
     s=builder.store
     check(!builder.closed && binding.root==manifest.root &&
@@ -490,6 +747,11 @@ function commit_asset!(builder,binding,manifest;cancelled=()->false)
     end
     rec
 end
+"""
+    Base.close(b::AssetBuilder)
+
+Return unused publication ownership and roll back this builder's staged files. A file cleanup failure marks the store terminal.
+"""
 function Base.close(b::AssetBuilder)
     s=b.store
     if b.lease_reserved
@@ -517,6 +779,11 @@ function Base.close(b::AssetBuilder)
     nothing
 end
 
+"""
+    asset_unique_tiles(m)
+
+Index the first occurrence and decoded dimensions of every tile digest in one manifest. Reject repeated digests with conflicting shapes.
+"""
 function asset_unique_tiles(m)
     entries=Dict{Digest,Tuple{Int,Int,Int,Int}}()
     for (j,d) in enumerate(m.digests)
@@ -531,11 +798,21 @@ function asset_unique_tiles(m)
     entries
 end
 
+"""
+    AssetPublication
+
+One closable pin on a committed raster record. The pin keeps its archive writer reservation alive during store close.
+"""
 mutable struct AssetPublication
     store::RasterAssetStore
     record::AssetRecord
     closed::Bool
 end
+"""
+    pin_asset(s, rec; admitted=false, reservation=nothing)
+
+Pin a live committed record under the store guard. An admitted operation may consume its reserved pin while the store is closing.
+"""
 function pin_asset(s,rec;admitted=false,reservation=nothing)
     lock(s.guard) do
         admitted || store_open(s)
@@ -552,6 +829,11 @@ function pin_asset(s,rec;admitted=false,reservation=nothing)
         p
     end
 end
+"""
+    Base.close(p::AssetPublication)
+
+Release the publication pin once and attempt deferred store teardown.
+"""
 function Base.close(p::AssetPublication)
     s=p.store
     lock(s.guard) do
@@ -561,11 +843,21 @@ function Base.close(p::AssetPublication)
     end
     drain_asset_store(s)
 end
+"""
+    asset_binding(p::AssetPublication)
+
+Return the exact binding held by an open publication. A closed pin raises `ArgumentError`.
+"""
 asset_binding(p::AssetPublication)=lock(p.store.guard) do
     check(!p.closed,"asset publication closed")
     p.record.binding
 end
 
+"""
+    import_asset_tiles!(s, binding, manifest_bytes, fetch_tile; cancelled=()->false)
+
+Validate a manifest and bound missing tile work before calling the fetch callback. Commit complete assets atomically and return an independently closable publication.
+"""
 function import_asset_tiles!(s,binding,manifest_bytes,fetch_tile;cancelled=()->false)
     m=parse_manifest(manifest_bytes;limits=s.limits,expected=binding)
     unique_tiles=asset_unique_tiles(m)
@@ -657,6 +949,11 @@ function load_asset_catalog!(s)
     end
     nothing
 end
+"""
+    RasterAssetStore(directory::AbstractString; limits=AssetLimits())
+
+Create a new archive directory or reopen a committed catalog. Acquire exclusive host writer ownership and validate manifests and chunks before returning.
+"""
 function RasterAssetStore(directory::AbstractString;limits=AssetLimits())
     directory=abspath(directory)
     fresh=!ispath(directory)
@@ -674,6 +971,11 @@ function RasterAssetStore(directory::AbstractString;limits=AssetLimits())
     end
     s
 end
+"""
+    drain_asset_store(s)
+
+Release the archive's writer marker after close and the final builder, session, transfer, read and pin have retired.
+"""
 function drain_asset_store(s)
     release=lock(s.guard) do
         if s.closing && !s.released && !s.builder && s.sessions==0 && s.transfers==0 &&
@@ -687,6 +989,11 @@ function drain_asset_store(s)
     release && rm(joinpath(s.directory,"writer"))
     nothing
 end
+"""
+    Base.close(s::RasterAssetStore)
+
+Stop new store admissions. Preserve existing authorizations until those owners release their final pins or operations.
+"""
 function Base.close(s::RasterAssetStore)
     lock(s.guard) do
         s.closing=true
@@ -694,8 +1001,17 @@ function Base.close(s::RasterAssetStore)
     drain_asset_store(s)
 end
 
-export AssetService, AssetClient, serve_asset!, asset_request!, import_asset!
+"""
+    VTRA_HEADER
+
+Fixed size of a VTRA message header in bytes.
+"""
 const VTRA_HEADER = 40
+"""
+    asset_message_cap(tag)
+
+Return the maximum total VTRA packet bytes for a manifest, tile or control tag.
+"""
 asset_message_cap(tag)=tag==2 ? 2*1024^2+256 : tag==4 ? 256*1024+256 : 256
 """
     write_asset_header(io, tag, session, request, body_length)
@@ -719,14 +1035,6 @@ function write_asset_header(io,tag,session,request,body_length)
     nothing
 end
 
-"""Return a complete VTRA record with the supplied bounded body bytes."""
-function asset_envelope(tag,session,request,body)
-    io=IOBuffer()
-    write_asset_header(io,tag,session,request,length(body))
-    write(io,body)
-    take!(io)
-end
-
 """
     read_asset_header(io; offline=false)
 
@@ -746,321 +1054,16 @@ function read_asset_header(io;offline=false)
     check(n<=asset_message_cap(tag)-VTRA_HEADER,"asset length exceeds limit")
     (Int(tag),session,request,n)
 end
-"""Read one bounded VTRA message, validating its envelope before the body."""
-function read_asset_message(io;offline=false)
-    tag,session,request,n=read_asset_header(io;offline)
-    (tag,session,request,asset_bytes(io,n,asset_message_cap(tag)-VTRA_HEADER))
-end
+"""
+    asset_body(callback)
+
+Collect the body written by the callback into an owned byte vector.
+"""
 function asset_body(callback)
     io=IOBuffer();callback(io);take!(io)
 end
-asset_error(session,request,code)=asset_envelope(7,session,request,asset_body(io->asset_put(io,UInt16(code))))
-mutable struct AssetService
-    store::RasterAssetStore
-    session::UInt128
-    namespaces::Set{UInt128}
-    last_request::UInt64
-    next_lease::UInt64
-    leases::Dict{UInt64,AssetPublication}
-    data_request::UInt64
-    cancellation::Union{Nothing,Threads.Atomic{Bool}}
-    control::Bool
-    closed::Bool
-    guard::ReentrantLock
-end
-function AssetService(s::RasterAssetStore;session::Integer,namespaces)
-    check(0<session<=typemax(UInt128),"invalid host asset session")
-    check(0<length(namespaces)<=s.limits.revisions && all(n->0<n<=typemax(UInt128),namespaces),
-          "invalid host namespace authority")
-    allowed=Set(UInt128.(namespaces))
-    lock(s.guard) do
-        store_open(s)
-        check(s.sessions<s.limits.sessions,"asset session limit")
-        result=AssetService(s,UInt128(session),allowed,0,0,Dict{UInt64,AssetPublication}(),
-                            0,nothing,false,false,ReentrantLock())
-        s.sessions+=1
-        result
-    end
-end
-function Base.close(service::AssetService)
-    pins=lock(service.guard) do
-        service.closed && return AssetPublication[]
-        service.closed=true
-        service.cancellation===nothing || (service.cancellation[]=true)
-        pins=collect(values(service.leases));empty!(service.leases)
-        lock(service.store.guard) do
-            service.store.sessions-=1
-            service.store.transfers-=length(pins)
-        end
-        pins
-    end
-    foreach(close,pins)
-    drain_asset_store(service.store)
-end
-function service_admit(service,tag,session,request)
-    lock(service.guard) do
-        check(!service.closed && session==service.session,"asset session closed/mismatch")
-        check(request>service.last_request,"asset request replay/order")
-        check(tag in (1,3,5,8),"unexpected asset service response")
-        control=tag in (5,8)
-        check(control ? !service.control : service.data_request==0,"asset request busy")
-        token=Threads.Atomic{Bool}(false)
-        service.last_request=request
-        if control
-            service.control=true
-        else
-            service.data_request=request;service.cancellation=token
-        end
-        token
-    end
-end
-function service_finish(service,tag)
-    lock(service.guard) do
-        if tag in (5,8)
-            service.control=false
-        else
-            service.data_request=0;service.cancellation=nothing
-        end
-    end
-end
-function service_response(service,tag,request,body,token;cancelled=()->false)
-    s=service.store;io=IOBuffer(body)
-    stop=()->token[] || cancelled()
-    pin=nothing;read_admitted=false
-    try
-        if tag==1
-            b=binding_read(io);check(eof(io),"OPEN exact boundary")
-            check(b.descriptor.namespace in service.namespaces,"asset namespace outside host authority")
-            stop() && return (asset_error(service.session,request,5),nothing,false)
-            pin=lock(s.guard) do
-                store_open(s)
-                rec=get(s.records,asset_key(b),nothing)
-                check(rec!==nothing && rec.binding==b,"OPEN exact complete binding unavailable")
-                pin_asset(s,rec)
-            end
-            lease=lock(service.guard) do
-                check(!service.closed && !stop(),"OPEN cancelled/closed")
-                check(service.next_lease<typemax(UInt64),"asset transfer counter exhausted")
-                lock(s.guard) do
-                    check(s.transfers<s.limits.transfers,"asset transfer lease limit")
-                    s.transfers+=1
-                end
-                id=service.next_lease+UInt64(1)
-                try
-                    service.leases[id]=pin
-                catch
-                    lock(s.guard) do
-                        s.transfers-=1
-                    end
-                    rethrow()
-                end
-                service.next_lease=id;id
-            end
-            manifest=canonical_manifest(pin.record.manifest.metadata,pin.record.manifest.digests)
-            response=asset_envelope(2,service.session,request,asset_body() do out
-                asset_put(out,lease);asset_put(out,UInt32(length(manifest)));write(out,manifest)
-            end)
-            pin=nothing # Session transfer ownership now outlives the response.
-            return (response,nothing,false)
-        elseif tag==3
-            lease,index=asset_get(io,UInt64),asset_get(io,UInt32)
-            check(eof(io),"GET exact boundary")
-            pin=lock(service.guard) do
-                publication=get(service.leases,lease,nothing)
-                check(publication!==nothing && !publication.closed,"GET unknown lease")
-                pin_asset(s,publication.record;admitted=true)
-            end
-            lock(s.guard) do
-                check(s.reads<s.limits.reads,"asset active read limit")
-                s.reads+=1;read_admitted=true
-            end
-            m=pin.record.manifest
-            check(index<length(m.digests),"GET invalid index")
-            pixels=read_asset_tile(s,m,Int(index);cancelled=stop)
-            response=asset_envelope(4,service.session,request,asset_body() do out
-                asset_put(out,lease);asset_put(out,index);write(out,collect(m.digests[index+1]))
-                asset_put(out,UInt32(length(pixels)));write(out,pixels)
-            end)
-            return (response,pin,read_admitted)
-        elseif tag==5
-            lease=asset_get(io,UInt64);check(eof(io),"RELEASE exact boundary")
-            old=lock(service.guard) do
-                check(haskey(service.leases,lease),"RELEASE unknown lease")
-                pop!(service.leases,lease)
-            end
-            lock(s.guard) do
-                s.transfers-=1
-            end
-            close(old)
-            return (asset_envelope(6,service.session,request,asset_body(out->asset_put(out,lease))),nothing,false)
-        else
-            target=asset_get(io,UInt64);check(eof(io),"CANCEL exact boundary")
-            cancelled_target=lock(service.guard) do
-                if service.data_request==target && target!=0
-                    service.cancellation[]=true;true
-                else
-                    false
-                end
-            end
-            return (cancelled_target ?
-                asset_envelope(6,service.session,request,asset_body(out->asset_put(out,UInt64(0)))) :
-                asset_error(service.session,request,5),nothing,false)
-        end
-    catch
-        pin===nothing || close(pin)
-        if read_admitted
-            lock(s.guard) do
-                s.reads-=1
-            end
-        end
-        rethrow()
-    end
-end
-function serve_asset!(service::AssetService,input::IO,output::IO;cancelled=()->false)
-    tag,session,request,body=read_asset_message(input)
-    token=service_admit(service,tag,session,request)
-    pin=nothing;reading=false
-    try
-        response,pin,reading=try
-            service_response(service,tag,request,body,token;cancelled)
-        catch error
-            error isa InterruptException || error isa ArgumentError || error isa EOFError || rethrow()
-            (asset_error(session,request,error isa InterruptException ? 5 : 4),nothing,false)
-        end
-        write(output,response);flush(output)
-    finally
-        try
-            pin===nothing || close(pin)
-        finally
-            if reading
-                lock(service.store.guard) do
-                    service.store.reads-=1
-                end
-                drain_asset_store(service.store)
-            end
-            service_finish(service,tag)
-        end
-    end
-    nothing
-end
 
-mutable struct AssetClientRequest
-    tag::Int
-    response::Union{Nothing,Tuple{Int,Vector{UInt8}}}
-end
-mutable struct AssetClient
-    session::UInt128
-    input::IO
-    output::IO
-    next_request::UInt64
-    pending::Dict{UInt64,AssetClientRequest}
-    closed::Bool
-    guard::ReentrantLock
-    input_guard::ReentrantLock
-end
-function AssetClient(input::IO,output::IO;session::Integer)
-    check(0<session<=typemax(UInt128),"invalid client session")
-    AssetClient(UInt128(session),input,output,0,Dict{UInt64,AssetClientRequest}(),
-                false,ReentrantLock(),ReentrantLock())
-end
-function start_asset_request!(client::AssetClient,tag,body)
-    lock(client.guard) do
-        check(!client.closed && client.next_request<typemax(UInt64),"asset client closed/exhausted")
-        check(tag in (1,3,5,8),"asset client request type")
-        control=tag in (5,8)
-        check(!any(r->(r.tag in (5,8))==control,values(client.pending)),"asset client request busy")
-        request=client.next_request+UInt64(1);client.next_request=request
-        client.pending[request]=AssetClientRequest(tag,nothing)
-        try
-            write(client.output,asset_envelope(tag,client.session,request,body));flush(client.output)
-        catch
-            client.closed=true # No retry/replay after uncertain transport completion.
-            rethrow()
-        end
-        request
-    end
-end
-function complete_asset_request!(client::AssetClient,request)
-    while true
-        result=lock(client.guard) do
-            check(!client.closed && haskey(client.pending,request),"asset client closed/unknown request")
-            rec=client.pending[request]
-            if rec.response!==nothing
-                delete!(client.pending,request)
-                rec.response
-            else
-                nothing
-            end
-        end
-        if result!==nothing
-            if result[1]==7
-                io=IOBuffer(result[2]);code=asset_get(io,UInt16)
-                check(eof(io) && code in 1:7,"asset ERROR malformed")
-                throw(ArgumentError("wire: asset service error code $code"))
-            end
-            return result
-        end
-        lock(client.input_guard) do
-            ready=lock(client.guard) do
-                client.closed || !haskey(client.pending,request) || client.pending[request].response!==nothing
-            end
-            ready && return
-            try
-                tag,session,id,bytes=read_asset_message(client.input)
-                lock(client.guard) do
-                    check(!client.closed && session==client.session && haskey(client.pending,id),
-                          "unsolicited asset response identity")
-                    rec=client.pending[id]
-                    check(rec.response===nothing,"duplicate asset response")
-                    check(tag==7 || tag==(rec.tag==1 ? 2 : rec.tag==3 ? 4 : 6),"unexpected asset response type")
-                    rec.response=(tag,bytes)
-                end
-            catch
-                lock(client.guard) do
-                    client.closed=true
-                end
-                rethrow()
-            end
-        end
-    end
-end
-function asset_request!(client::AssetClient,tag,body)
-    complete_asset_request!(client,start_asset_request!(client,tag,body))
-end
-function Base.close(client::AssetClient)
-    lock(client.guard) do
-        client.closed=true
-    end
-    nothing
-end
-function import_asset!(s::RasterAssetStore,client::AssetClient,b::AssetBinding;cancelled=()->false)
-    lease=UInt64(0)
-    try
-        _,response=asset_request!(client,1,asset_body(io->binding_write(io,b)))
-        io=IOBuffer(response);lease=asset_get(io,UInt64)
-        check(lease>0,"invalid OPEN transfer lease")
-        n=asset_get(io,UInt32);manifest=asset_bytes(io,n,2*1024^2+64)
-        check(eof(io),"MANIFEST exact boundary")
-        fetch=function(index,digest,length)
-            cancelled() && throw(InterruptException())
-            _,response=asset_request!(client,3,asset_body() do out
-                asset_put(out,lease);asset_put(out,UInt32(index))
-            end)
-            io=IOBuffer(response)
-            check(asset_get(io,UInt64)==lease && asset_get(io,UInt32)==index &&
-                  asset_digest(io)==digest && asset_get(io,UInt32)==length,"TILE response binding")
-            pixels=asset_bytes(io,length,262144);check(eof(io),"TILE exact boundary")
-            pixels
-        end
-        import_asset_tiles!(s,b,manifest,fetch;cancelled)
-    finally
-        if lease>0 && !client.closed
-            _,response=asset_request!(client,5,asset_body(io->asset_put(io,lease)))
-            io=IOBuffer(response)
-            check(asset_get(io,UInt64)==lease && eof(io),"RELEASED lease/boundary")
-        end
-    end
-end
+include("AssetTransport.jl")
 
 export RasterAssetResolver, AssetRevisionLease, resolver_usage
 
@@ -1427,10 +1430,18 @@ struct OwnedSnapshotAssets <: SnapshotAssetOwnership
     lease::AssetRevisionLease
 end
 
-"""Release a snapshot's private pin group, propagating archive cleanup failures."""
+"""
+    close_snapshot_assets(owner::OwnedSnapshotAssets)
+
+Release the snapshot's private pin group. Propagate archive cleanup failures.
+"""
 close_snapshot_assets(owner::OwnedSnapshotAssets) = close(owner.lease)
 
-"""Read a private binding table only while its pin group is open."""
+"""
+    owned_bindings(owner::OwnedSnapshotAssets)
+
+Read a private binding table only while its pin group is open.
+"""
 function owned_bindings(owner::OwnedSnapshotAssets)
     lock(owner.lease.resolver.store.guard) do
         check(!owner.lease.closed,"asset snapshot closed")

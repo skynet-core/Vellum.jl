@@ -51,7 +51,7 @@ end
 function resource_work(resources,typed)
     items = 2length(resources)
     for (key,p) in resources
-        items += (p isa V.PathData ? length(p.commands) : 0) + (typed ? ncodeunits(key[4]) : 0)
+        items += (p isa V.PathData ? length(p._commands) : 0) + (typed ? ncodeunits(key[4]) : 0)
         check(items <= MAX_ITEMS, "reconstructed resource work limit")
     end
     items

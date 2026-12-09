@@ -1,43 +1,36 @@
-# ---------- paints (T005 solid, T007a gradients + image/tiled kinds) ----------
-# Upstream: pixie/paints.nim -- PaintKind (L4), Paint (L15), ColorStop (L26),
-# newPaint (L33), `copy` (L36), parseSomePaint (L48), colorStop (L65),
-# gradientColor (L68, unexported), fillGradientLinear/Radial/Angular
-# (L95/L179/L211), fillGradient (L238); pixie/paths.nim fillPath
-# (L2109-2158) solid and non-solid branches.
-#
-# This port has no float `Color` type (D010): Paint.color and
-# ColorStop.color are straight-alpha ColorRGBA, and float `Color` pipelines
-# convert with chroma's `color()` (component / 255) at use time. The solid
-# effective color stays `a = round(c.a/255*opacity*255)` then `rgbx` (chroma
-# `color.rgba() -> rgbx()`), verified in T002. Gradient stops mix in float32
-# with chroma `lerp` (`a*(1-v) + b*v`), then
-# `color.a *= paint.opacity`, `round(c*255)` and premultiply (`rgbx`) -- the
-# pinned `gradientColor` pipeline.
-#
-# Drawing validates and clamps a call-owned paint, preserving caller state.
-# Zero-alpha solid paints are a no-op under NormalBlend but still
-# fill under OverwriteBlend; the non-solid path draws with opaque paint and
-# then applies the paint's opacity to the *mask*; `draw(fill, mask, MaskBlend)`
-# composites the fill through the mask. The angular-gradient handle-count
-# error message reads "2 handles" like upstream (the check is 3).
-# `parseHtmlColor` accepts hex, rgb()/rgba(), and named CSS colors.
+# ---------- paints ----------
+# Paint colors and gradient stops store straight-alpha ColorRGBA.
+# Gradient interpolation uses Float32 before quantization and premultiplication.
+# Drawing clamps opacity on a copy of the paint. Non-solid fills apply
+# opacity through the coverage mask.
 
-"""Upstream `PaintKind` enum order (stable values 0..5)."""
+"""
+    PaintKind(value::Int)
+
+Identify a paint operation. Drawing admits the six predefined paint kinds.
+"""
 struct PaintKind
     value::Int
 end
 
+"""Fill with a constant straight-alpha color."""
 const SolidPaint = PaintKind(0)
+"""Sample a single image through its placement transform."""
 const ImagePaint = PaintKind(1)
+"""Sample a periodically repeated image through its placement transform."""
 const TiledImagePaint = PaintKind(2)
+"""Sample stops along the axis between two handles."""
 const LinearGradientPaint = PaintKind(3)
+"""Sample stops by elliptical distance from a center handle."""
 const RadialGradientPaint = PaintKind(4)
+"""Sample stops by angle around a center handle."""
 const AngularGradientPaint = PaintKind(5)
 
 """
-A gradient stop (upstream `ColorStop`): a straight color plus the stop
-position on the gradient (documented 0..1; positions outside the stop range
-clamp to the nearest stop, as `gradientColor` does).
+    ColorStop(color::ColorRGBA, position::Float32)
+
+Pair straight RGBA with a position in gradient coordinates. Samples outside
+the stops use the nearest endpoint.
 """
 struct ColorStop
     color::ColorRGBA
@@ -45,13 +38,12 @@ struct ColorStop
 end
 
 """
-`Paint` (upstream `Paint`): fill style with a kind. Solid paints carry
-straight-alpha `color` (`opacity` (Float32, default 1) scales its alpha at
-draw time and is clamped to 0..1 in place by the draw entry points;
-`blendMode` picks the composite). Image/tiled paints carry `image` plus the
-`imageMat` transform. Gradient paints carry `gradientHandlePositions`
-(image space) and `gradientStops` (gradient space). `copy` returns an
-independent paint (upstream `copy`).
+    Paint
+
+Store a fill kind, straight solid color, opacity and blend operation.
+Image paints retain their source and placement transform. Gradient paints
+store handles in image coordinates and stops in gradient coordinates. Drawing
+clamps opacity on a local copy.
 """
 mutable struct Paint
     kind::PaintKind
@@ -64,7 +56,11 @@ mutable struct Paint
     gradientStops::Vector{ColorStop}
 end
 
-"""Upstream `newPaint(kind)`: zero color, opacity 1, NormalBlend, identity imageMat."""
+"""
+    newPaint(kind::PaintKind)
+
+Create a transparent paint with unit opacity, normal blending and identity image placement.
+"""
 function newPaint(kind::PaintKind)
     return Paint(
         kind,
@@ -84,8 +80,6 @@ Create a solid paint from a straight-alpha color. The real opacity is
 converted to Float32 at construction. Drawing clamps finite opacity using a
 paint copy and rejects nonfinite stored values before painting. Conversion
 errors propagate.
-
-Solid paint (upstream solid `Paint(k: SolidPaint, ...)`).
 """
 function Paint(color::ColorRGBA; opacity::Real = Float32(1),
     blendMode = NormalBlend)
@@ -96,11 +90,24 @@ function Paint(color::ColorRGBA; opacity::Real = Float32(1),
     return p
 end
 
+"""
+    Paint(c::ColorRGB)
+
+Create an opaque solid paint from RGB bytes.
+"""
 Paint(c::ColorRGB) = Paint(ColorRGBA(c.r, c.g, c.b, 0xff))
+"""
+    Paint(c::ColorRGBX)
+
+Convert premultiplied image bytes to a straight solid paint.
+"""
 Paint(c::ColorRGBX) = Paint(rgba(c))
 
-# Upstream `parseSomePaint` (string case): any color parse failure is
-# re-raised as `Unable to parse color <paint>`.
+"""
+    Paint(s::String)
+
+Parse a color string into a solid paint. Reject malformed or unknown colors with `ArgumentError`.
+"""
 function Paint(s::String)
     try
         return Paint(parseHtmlColor(s))
@@ -115,8 +122,6 @@ end
 Create an image paint with the same Float32 opacity behavior as the solid
 constructor. The supplied image and mapping are kept for sampling. No image
 copy is made at construction.
-
-Image paint (upstream `newPaint(ImagePaint)` + `paint.image`/`imageMat`).
 """
 function Paint(image::Image; opacity::Real = Float32(1),
     blendMode = NormalBlend, imageMat::Mat3 = mat3())
@@ -128,10 +133,18 @@ function Paint(image::Image; opacity::Real = Float32(1),
     return p
 end
 
-"""`Paint(kind)` (upstream `newPaint`): an empty paint of the given kind."""
+"""
+    Paint(kind::PaintKind)
+
+Construct an empty paint of the requested kind.
+"""
 Paint(kind::PaintKind) = newPaint(kind)
 
-"""Upstream `copy(Paint)`: a new paint with the same properties."""
+"""
+    Base.copy(paint::Paint)
+
+Copy mutable paint settings and gradient arrays. Retain the same source image.
+"""
 function Base.copy(paint::Paint)
     p = newPaint(paint.kind)
     p.blendMode = paint.blendMode
@@ -145,8 +158,9 @@ function Base.copy(paint::Paint)
 end
 
 """
-A hex digit of a CSS hex color (upstream chroma `c2n`); non-hex characters
-raise `ArgumentError` (upstream `InvalidColor`).
+    hexDigit(c)
+
+Decode an ASCII hexadecimal digit. Raise `ArgumentError` on other characters.
 """
 function hexDigit(c)
     (c >= '0' && c <= '9') && return Int(c) - Int('0')
@@ -155,8 +169,7 @@ function hexDigit(c)
     throw(ArgumentError("format is not hex"))
 end
 
-# chroma `colorNames` (names.nim) ported verbatim: CSS color name ->
-# 0xRRGGBB. Used by the named-color branch of `parseHtmlColor`.
+"""Named CSS RGB colors from chroma's color table."""
 const _htmlColorNames = Dict{String,UInt32}(
     "aliceblue" => 0xf0f8ff,
     "antiquewhite" => 0xfaebd7,
@@ -308,21 +321,29 @@ const _htmlColorNames = Dict{String,UInt32}(
     "yellowgreen" => 0x9acd32,
 )
 
-# chroma `min(1.0, value / 255)` rgb/rgba component -> byte, via chroma
-# `rgba(Color)`'s `round(c * 255)`. The clamp only guards UInt8
-# construction (chroma's float Color underflows on negative input).
+"""
+    _htmlChannelByte(v::Float64)
+
+Clamp a CSS RGB component to the byte range and round ties away from zero.
+"""
 function _htmlChannelByte(v::Float64)
     return UInt8(clamp(roundHalfAway(min(1.0, v / 255) * 255), 0, 255))
 end
 
-# chroma `min(1.0, value)` rgba alpha -> byte.
+"""
+    _htmlAlphaByte(v::Float64)
+
+Clamp unit CSS alpha and round it to the nearest byte with ties away from zero.
+"""
 function _htmlAlphaByte(v::Float64)
     return UInt8(clamp(roundHalfAway(min(1.0, v) * 255), 0, 255))
 end
 
-# Numeric parse failure: the SVG port's established convention (upstream
-# Nim's ValueError is wrapped into a PixieError; the paint path wraps all
-# failures into "Unable to parse color" regardless).
+"""
+    _htmlFloat(text::AbstractString)
+
+Parse a numeric CSS component and express malformed values as `ArgumentError`.
+"""
 function _htmlFloat(text::AbstractString)
     try
         return parse(Float64, text)
@@ -331,11 +352,15 @@ function _htmlFloat(text::AbstractString)
     end
 end
 
-"""chroma `parseHtmlRgb`: `rgb(r, g, b)`, components 0-255, alpha 1."""
+"""
+    _parseHtmlRgb(t::AbstractString)
+
+Parse CSS `rgb(r, g, b)` with byte-valued components and opaque alpha.
+"""
 function _parseHtmlRgb(t::AbstractString)
-    t[1:4] != "rgb(" && throw(ArgumentError("Expected 'rgb('"))
-    t[end] != ')' && throw(ArgumentError("Expected ')'"))
-    inner = replace(t[5:length(t) - 1], ' ' => "")
+    startswith(t,"rgb(") || throw(ArgumentError("Expected 'rgb('"))
+    endswith(t,')') || throw(ArgumentError("Expected ')'"))
+    inner = replace(chop(t;head=4,tail=1), ' ' => "")
     arr = split(inner, ",")
     length(arr) != 3 && throw(ArgumentError("Expected 3 numbers in rgb()"))
     return ColorRGBA(_htmlChannelByte(_htmlFloat(arr[1])),
@@ -343,11 +368,15 @@ function _parseHtmlRgb(t::AbstractString)
         _htmlChannelByte(_htmlFloat(arr[3])), 0xff)
 end
 
-"""chroma `parseHtmlRgba`: `rgba(r, g, b, a)`, components 0-255, alpha 0-1."""
+"""
+    _parseHtmlRgba(t::AbstractString)
+
+Parse CSS `rgba(r, g, b, a)` with byte-valued RGB and normalized alpha.
+"""
 function _parseHtmlRgba(t::AbstractString)
-    t[1:5] != "rgba(" && throw(ArgumentError("Expected 'rgba('"))
-    t[end] != ')' && throw(ArgumentError("Expected ')'"))
-    inner = replace(t[6:length(t) - 1], ' ' => "")
+    startswith(t,"rgba(") || throw(ArgumentError("Expected 'rgba('"))
+    endswith(t,')') || throw(ArgumentError("Expected ')'"))
+    inner = replace(chop(t;head=5,tail=1), ' ' => "")
     arr = split(inner, ",")
     length(arr) != 4 && throw(ArgumentError("Expected 4 numbers in rgba()"))
     return ColorRGBA(_htmlChannelByte(_htmlFloat(arr[1])),
@@ -357,10 +386,10 @@ function _parseHtmlRgba(t::AbstractString)
 end
 
 """
-Chroma `parseHtmlColor` (full port), returned as a straight `ColorRGBA`:
-`#RGB` (tiny), `#RRGGBB`, `rgb()`, `rgba()` and named CSS colors
-(chroma `colorNames`, ASCII case-insensitive). The float->byte step
-mirrors chroma's `Color -> rgba` conversion (`round(c * 255)`).
+    parseHtmlColor(text::String)
+
+Parse a CSS color into straight `ColorRGBA`. Accept short and long hex RGB,
+`rgb()`, `rgba()`, and case-insensitive named colors.
 """
 function parseHtmlColor(text::String)
     t = strip(text)
@@ -378,10 +407,10 @@ function parseHtmlColor(text::String)
         throw(ArgumentError("HTML color invalid: $(text)"))
     end
     # chroma checks `rgba` before `rgb` (both are prefixes of each other).
-    if length(t) > 4 && t[1:4] == "rgba"
+    if length(t) > 4 && startswith(t,"rgba")
         return _parseHtmlRgba(t)
     end
-    if length(t) > 3 && t[1:3] == "rgb"
+    if length(t) > 3 && startswith(t,"rgb")
         return _parseHtmlRgb(t)
     end
     # chroma `parseHtmlName`: toLowerAscii, then the colorNames table.
@@ -393,11 +422,16 @@ function parseHtmlColor(text::String)
 end
 
 """
-Upstream `parseSomePaint` for the solid cases: `convert(Paint, x)` from
-`ColorRGB`/`ColorRGBA`/`ColorRGBX`/hex string. Invalid input raises
-`ArgumentError` (upstream `PixieError`).
+    Base.convert(::Type{Paint}, v::Paint)
+
+Return the supplied paint without copying its settings.
 """
 Base.convert(::Type{Paint}, v::Paint) = v
+"""
+    Base.convert(::Type{Paint}, v)
+
+Convert a supported color or CSS color string to solid paint. Reject other input types.
+"""
 function Base.convert(::Type{Paint}, v)
     (v isa ColorRGB || v isa ColorRGBA || v isa ColorRGBX || v isa String) ||
         throw(ArgumentError("Paint cannot be converted from $(typeof(v))"))
@@ -405,8 +439,9 @@ function Base.convert(::Type{Paint}, v)
 end
 
 """
-Color stop (upstream `colorStop(color, position)`); accepts the solid-color
-forms (including hex strings), converted straight as chroma `color()` would.
+    colorStop(color, position::Float32)
+
+Convert a supported color or CSS color string to a straight-alpha gradient stop.
 """
 function colorStop(color, position::Float32)
     c = color isa ColorRGB ? ColorRGBA(color.r, color.g, color.b, 0xff) :
@@ -418,9 +453,9 @@ function colorStop(color, position::Float32)
 end
 
 """
-Effective premultiplied color of a solid paint (solid branch):
-`a = round(c.a/255*opacity*255)`, then `rgbx` (the chroma pipeline upstream
-`fillShapes` uses on `paint.color.rgba()`... `rgbx()`).
+    solidColorRGBX(paint::Paint)
+
+Scale straight color alpha by the admitted paint opacity and premultiply the channels.
 """
 function solidColorRGBX(paint::Paint)
     c = paint.color
@@ -428,6 +463,24 @@ function solidColorRGBX(paint::Paint)
     return rgbx(ColorRGBA(c.r, c.g, c.b, a))
 end
 
+"""
+    _checkImagePaintTransform(matrix::Mat3)
+
+Validate that an image placement and its inverse contain only finite values.
+Raise `ArgumentError` if the image cannot be sampled through the transform.
+"""
+function _checkImagePaintTransform(matrix::Mat3)
+    all(isfinite,matrix.data) && all(isfinite,inverse(matrix).data) ||
+        throw(ArgumentError("Image paint transform must be finite and invertible"))
+    return nothing
+end
+
+"""
+    _paintForDraw(paint::Paint)
+
+Validate the paint for the raster kernels and return a copy with its opacity
+clamped to `[0, 1]`. Paint, color stops and source placement stay caller-owned.
+"""
 function _paintForDraw(paint::Paint)
     isfinite(paint.opacity) || throw(ArgumentError("Paint opacity must be finite"))
     blender(paint.blendMode)
@@ -451,8 +504,7 @@ function _paintForDraw(paint::Paint)
         end
     elseif paint.kind in (ImagePaint,TiledImagePaint)
         paint.image !== nothing || throw(ArgumentError("Image paint requires paint.image"))
-        all(isfinite,paint.imageMat.data) && all(isfinite,inverse(paint.imageMat).data) ||
-            throw(ArgumentError("Image paint transform must be finite and invertible"))
+        _checkImagePaintTransform(paint.imageMat)
     elseif paint.kind !== SolidPaint
         throw(ArgumentError("Unsupported paint kind"))
     end
@@ -464,7 +516,7 @@ end
 function _paintShapes!(image::Image,shapes,paint::Paint,windingRule)
     paint.opacity == 0f0 && return nothing
     if paint.kind === SolidPaint
-        paint.color.a == 0x00 && paint.blendMode !== OverwriteBlend && return nothing
+        paint.color.a == 0x00 && paint.blendMode !== OverwriteBlend && paint.blendMode !== MaskBlend && return nothing
         fillShapes(image,shapes,solidColorRGBX(paint),windingRule;blendMode=paint.blendMode)
         return nothing
     end
@@ -489,11 +541,8 @@ function _paintShapes!(image::Image,shapes,paint::Paint,windingRule)
 end
 
 """
-Stop color for parameter `t` (upstream `gradientColor`, L68): solid color of
-the first/last stop outside the range, chroma `lerp` between neighboring
-stops inside, then `a *= opacity` and the `rgba -> rgbx` byte pipeline
-(`round(c * 255)` per channel, premultiplied). Stops are straight bytes in
-this port; the float-space lerp matches chroma `Color` arithmetic.
+Interpolate neighboring stops in Float32, clamping to the endpoint colors
+outside the stop range. Apply paint opacity and premultiply the result.
 """
 function gradientColor(paint::Paint, t::Float32)
     stops = paint.gradientStops
@@ -532,10 +581,8 @@ function gradientColor(paint::Paint, t::Float32)
 end
 
 """
-Fill `image` with a linear gradient (upstream `fillGradientLinear`,
-L95-177, scalar port; the SIMD column fast paths produce byte-identical
-values): 2 handles required, >= 1 stop; `toLineSpace` projects pixels onto
-the handle line and `gradientColor` shades.
+Fill with a linear gradient. Two handles define the projection line and
+at least one stop supplies color.
 """
 function fillGradientLinear(image::Image, paint::Paint)
     paint = _paintForDraw(paint)
@@ -584,8 +631,7 @@ function fillGradientLinear(image::Image, paint::Paint)
 end
 
 """
-Fill `image` with a radial gradient (upstream `fillGradientRadial`,
-L179-209): 3 handles (center, edge, skew) map the unit circle into
+Fill `image` with a radial gradient: 3 handles (center, edge, skew) map the unit circle into
 `translate(center) * rotate(angle) * scale(distanceX, distanceY)`; the
 distance from center in that space is `t`.
 """
@@ -621,8 +667,7 @@ function fillGradientRadial(image::Image, paint::Paint)
 end
 
 """
-Fill `image` with an angular (conic) gradient (upstream `fillGradientAngular`,
-L211-236): 3 handles (center, edge); `t` is the normalized absolute angle
+Fill `image` with an angular (conic) gradient: 3 handles (center, edge); `t` is the normalized absolute angle
 from `edge` around `center` (0 at the edge direction, 1 at the wrap).
 """
 function fillGradientAngular(image::Image, paint::Paint)
@@ -654,8 +699,7 @@ function fillGradientAngular(image::Image, paint::Paint)
 end
 
 """
-Fill `image` with the paint's gradient by kind (upstream `fillGradient`,
-L238); non-gradient paints raise (upstream `PixieError`).
+Fill `image` with the paint's gradient by kind; non-gradient paints raise.
 """
 function fillGradient(image::Image, paint::Paint)
     if paint.kind === LinearGradientPaint
@@ -681,8 +725,7 @@ end
 # (the row scratch below is 4*width bytes). `paint.opacity` must be 1
 # when called (the caller restores it after); `o` carries the saved
 # opacity; stop positions must be finite (validated in the dispatch, so
-# errors leave the image untouched as the old pipeline did). The
-# byte-exact oracle gate pins the result.
+# errors leave the image untouched).
 #
 # Loop shape (measured at 1080p): a single merged sample+cut+blend loop
 # ran ~5 ms slower than the separate passes, so every geometry runs three
@@ -769,11 +812,7 @@ function _blendRowInto!(
     return nothing
 end
 
-"""
-Fill `image` with `paint`'s linear gradient, cut out by the coverage in
-`mask` and blended with the paint's mode (upstream `fillGradientLinear`
-geometry, L95-177, single-buffer per the T022 note above).
-"""
+"""Fill with a linear gradient through the coverage mask using the paint blend mode."""
 function _fillGradientLinearMasked(
     image::Image, mask::Image, paint::Paint, blend, o::Int
 )
@@ -783,9 +822,6 @@ function _fillGradientLinearMasked(
     if length(paint.gradientStops) == 0
         throw(ArgumentError("Gradient must have at least 1 color stop"))
     end
-    # `t` is the upstream toLineSpace formula inlined (same Float32
-    # operations, same order — no per-pixel Vec2 allocation):
-    # t = (d.y * (y - at.y) + d.x * (x - at.x)) / det.
     at = paint.gradientHandlePositions[1]
     to = paint.gradientHandlePositions[2]
     d = to - at
@@ -864,11 +900,7 @@ function _fillGradientLinearMasked(
     return nothing
 end
 
-"""
-Fill `image` with `paint`'s radial gradient, cut out by the coverage in
-`mask` and blended with `blend` (upstream `fillGradientRadial` geometry,
-L179-209, fused per the T022 note above).
-"""
+"""Fill with a radial gradient through the coverage mask using `blend`."""
 function _fillGradientRadialMasked(
     image::Image, mask::Image, paint::Paint, blend, o::Int
 )
@@ -912,11 +944,7 @@ function _fillGradientRadialMasked(
     return nothing
 end
 
-"""
-Fill `image` with `paint`'s angular gradient, cut out by the coverage in
-`mask` and blended with `blend` (upstream `fillGradientAngular` geometry,
-L211-236, fused per the T022 note above).
-"""
+"""Fill with an angular gradient through the coverage mask using `blend`."""
 function _fillGradientAngularMasked(
     image::Image, mask::Image, paint::Paint, blend, o::Int
 )
@@ -981,16 +1009,15 @@ function _fillGradientMasked(
 end
 
 """
-Fill `path` (a `Path` or an SVG path string) with a `Paint` (upstream
-`fillPath`, paths.nim L2109-2158): opacity is clamped to 0..1 on a call-owned copy and
-zero opacity is a no-op. Solid paints fill via the rasterizer exactly as in
-T005 (zero-alpha skipped unless `OverwriteBlend`, which can clear). Non-solid
+Fill `path` (a `Path` or an SVG path string) with a `Paint`.
+Opacity is clamped to [0, 1] on a copy. Zero opacity leaves the image unchanged.
+A transparent solid color clears the filled shape under `OverwriteBlend` and
+the destination under `MaskBlend`. Non-solid
 paints: the path rasterized white becomes the mask. Image and tiled paints
 draw opaque into a fill canvas, the paint's opacity scales the mask,
 `fill.draw(mask, MaskBlend)` composites the cut-out, and
 `image.draw(fill, paint.blendMode)` writes it to `image` (both identity
-transforms, exactly as upstream). Gradient paints take the T022 fused
-path: `_fillGradientMasked` samples the gradient, applies the same
+transforms). For gradients, `_fillGradientMasked` samples the gradient, applies the same
 `applyOpacity` + `MaskBlend` cut-out arithmetic per pixel, and blends into
 `image` in row-wise passes over a call-owned row scratch, so only the
 coverage mask is a full-canvas allocation.

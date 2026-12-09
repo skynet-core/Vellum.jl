@@ -1,0 +1,8 @@
+2026-11-27, Linux 7.3.6-3-cachyos x86_64, AMD Ryzen 9 9950X3D
+Julia 1.13.4, one thread; Xvfb 21.1.26; GLFW_jll 3.5.1+0
+CPU retained renderer; OpenGL blit: Mesa 26.3.1-arch3.5, llvmpipe LLVM 23.1.5
+640 x 360 client; four warm-up key pairs, 40 measured key pairs
+XTEST first key call to changed window pixel returned by XGetImage, polled after 1 ms sleeps
+Sampled pixels checked against the corresponding CPU frame; private display, no compositor
+1 s idle: 0 presents, 0 panel wake callbacks, 0 view tickets; OS wakeups not measured
+Median 15.117263 ms; nearest-rank p95 20.798162 ms

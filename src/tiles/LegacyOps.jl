@@ -1,4 +1,4 @@
-# Legacy kernels retain Pixie's per-level rounding, including transparent odd edges.
+# Legacy kernels round at each pyramid level, including transparent odd edges.
 const LEGACY_CACHE_SLOTS=4096
 const LEGACY_ZERO=V.ColorRGBX(0x00,0x00,0x00,0x00)
 const LEGACY_PAGE_BYTES=64*1024

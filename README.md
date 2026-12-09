@@ -1,5 +1,7 @@
 # Vellum.jl
 
+Contributors use Julia as the source language for browser and GPU programs. The repository rules define the Wasm and Vulkan compilation paths and track the migration of earlier implementations. [Implementation language](AGENTS.md)
+
 Vellum is a Julia drawing library with a CPU rasterizer, retained scenes, text shaping, image codecs, SVG/PDF export, and an interactive WebAssembly viewer. From the checkout, start Julia with `julia --project=.` and run the following.
 
 ```julia
@@ -14,23 +16,41 @@ savepng("rectangle.png", frame)
 savehtml("gallery.html", (rectangle=frame, empty=Canvas(size=(128,96))); target=:compare)
 ```
 
+Move a station on a map to try your first edit. Run `julia --project=. tutorials/route.jl` from the checkout and open `tutorials/output/route.png`, or change `route_y` in the notebook and run its cells. [Route script](tutorials/route.jl) · [Route notebook](tutorials/route.ipynb)
+
+For a full beginner-to-advanced path through every layer of `Vellum.jl`:
+- **Foundations starter (core Vellum, no extras)**: Run `julia --project=. tutorials/vellum_foundations.jl` to draw immediate pixels, compose retained gradients/clips/groups/text, mutate nodes by ID, export PNG/SVG/PDF/QOI, and build an interactive Wasm app (`Canvas 2D` / `WebGL2` / `WebGPU`). [Foundations script](tutorials/vellum_foundations.jl) · [Notebook](tutorials/vellum_foundations.ipynb)
+- **Complete 8-lesson Curriculum (all subsystems & packages)**: Read the [Start Here Curriculum Guide](docs/src/guide_00_start_here.md) and run the progressive lessons in `tutorials/guide/` covering `Image`/`Context`, retained `Canvas`/SVG/PDF, `VellumParagraphs`/LCD hinting, `ImageStorage`/`ImageCodecs`/`VellumImagePreviews`/OpenCV, multi-target CPU/OpenGL/Vulkan/Wasm/`GLHost`, `VellumGallery`/`DataDrawing`/`VellumCanvasViews`/`VellumBrushes`, `VellumUI` desktops/tables/pickers, and `VellumScene3D`/`@scene_effect`/`VellumMeshIO`/`VellumAssetSync`.
+
 The HTML contains the WebAssembly module, scene data and browser renderer. Julia lowers supported paths, strokes, captured text, clips, groups and dense images to draw commands. Wasmtime assembles the scene program in-process. The browser runs it on scene selection. On every replay, Wasm calls Vellum’s Julia-authored host bindings. Canvas 2D fills paths directly. WebGL2 and WebGPU draw instanced trapezoids from Wasm memory with Vellum’s shaders. Captured text uses shaped outlines. Dynamic browser labels use the browser font engine to create small glyph textures. The page reports unavailable renderers individually. A compatible browser and graphics driver are required for GPU targets. A trusted Julia author file passed to `savehtml` runs in a Julia subprocess.
+
+To run the optional packages individually or try their examples, see the [package guide](packages/README.md).
 
 ## Interactive workshops
 
-Edit and run all eight tutorials in the [Docker playground](public/playground/readme.md). Its deployment guide covers the prebuilt images on GitHub Container Registry and local builds.
+Edit and run the browser workshops in the [Docker playground](public/playground/readme.md). Each also runs locally as a Julia script or notebook.
 
-| Try it | Julia script | IJulia notebook |
-| --- | --- | --- |
-| Hover live Binance BTC/USDT one-minute candles, inspect OHLC and volume, and move the chart between browser Wasm, Wayland and X11 | [Candlesticks](tutorials/candlesticks.jl) | [Run the notebook](tutorials/candlesticks.ipynb) |
-| Orbit a depth-tested surface and compose its mesh with shaped font labels | [3D surface](tutorials/surface_plot.jl) | [Run the notebook](tutorials/surface_plot.ipynb) |
-| Build a reading-light panel with a switch, brightness slider and segmented selector | [Touch controls](tutorials/touch_controls.jl) | [Run the notebook](tutorials/touch_controls.ipynb) |
-| Build a retained dashboard with gradient meters and linked trend lines | [Script](tutorials/signal_desk.jl) | [Notebook](tutorials/signal_desk.ipynb) |
-| Animate and scrub a translucent market panel | [Script](tutorials/glass_market.jl) | [Notebook](tutorials/glass_market.ipynb) |
-| Build a Liquid Glass component framework with reusable buttons, switches, sliders and a sound panel | [Framework tutorial](tutorials/liquid_glass.jl) | [Notebook](tutorials/liquid_glass.ipynb) |
-| Build a macOS-inspired glass toolbar with animated pointer and keyboard feedback | [Script](tutorials/glass_controls.jl) | [Notebook](tutorials/glass_controls.ipynb) |
+Run `julia tools/cli.jl serve ui` from the checkout and open the printed localhost URL. The server uses the bundled WebGL2 desktop and requires only Julia. Use `--renderer webgpu` or `--renderer canvas` to choose a different initial renderer. Drag **Widget Gallery** over **Scene**, click the exposed Scene title to bring it forward, then collapse, resize or close either window. The demo picker reopens closed windows. [WebGL2 desktop](public/playground/previews/ui_demo-webgl2.html) · [WebGPU desktop](public/playground/previews/ui_demo-webgpu.html)
 
-For the full workshops, instantiate the desktop project once with `julia --project=environments/desktop -e 'using Pkg; Pkg.instantiate()'`. From the checkout run `julia --project=environments/desktop tutorials/candlesticks.jl` and open `candlesticks.html`. The chart fetches public Binance market data without a key. Vellum compiles the shared drawing layers to Wasm for the browser. The same layers produce native frames. The browser uses the kline stream and refreshes from REST when needed. On a Linux desktop, set `ENV["VELLUM_TUTORIAL_HOST"] = "wayland"` or `"x11"` before including the chart script to open the same application in a native window.
+Set up the shared `@vellum-examples` environment once using the command in the [package guide](packages/README.md#run-examples-and-keep-the-output). From the repository root, run a lesson below; open its PNG or HTML output under `./tutorials/output/`. Each notebook uses the same environment. `VELLUM_TUTORIAL_OUTPUT` selects another output directory for these workshops.
+
+| Workshop | Run from the repository root | Output | Notebook |
+| --- | --- | --- | --- |
+| [Live Binance candlesticks](tutorials/candlesticks.jl) | `julia --project=@vellum-examples tutorials/candlesticks.jl` | `candlesticks.html`, `candlesticks.wasm` | [Notebook](tutorials/candlesticks.ipynb) |
+| [Orbiting 3D surface](tutorials/surface_plot.jl) | `julia --project=@vellum-examples tutorials/surface_plot.jl` | `surface-plot.html`, `surface-plot.wasm` | [Notebook](tutorials/surface_plot.ipynb) |
+| [Touch controls](tutorials/touch_controls.jl) | `julia --project=@vellum-examples tutorials/touch_controls.jl` | `touch-controls.html`, `touch-controls.wasm` | [Notebook](tutorials/touch_controls.ipynb) |
+| [Retained component studio](tutorials/ui_demo.jl) | `julia --project=@vellum-examples tutorials/ui_demo.jl` | `panel.png`, `ui-demo.html`, `ui-demo.wasm`, `floating-windows/desktop.html`, `table/stations.html` | [Notebook](tutorials/ui_demo.ipynb) |
+| [Signal dashboard](tutorials/signal_desk.jl) | `julia --project=@vellum-examples tutorials/signal_desk.jl` | `signal-desk.html`, `signal-desk.wasm` | [Notebook](tutorials/signal_desk.ipynb) |
+| [Glass market](tutorials/glass_market.jl) | `julia --project=@vellum-examples tutorials/glass_market.jl` | `glass-market.html`, `glass-market.wasm` | [Notebook](tutorials/glass_market.ipynb) |
+| [Liquid Glass framework](tutorials/liquid_glass.jl) | `julia --project=@vellum-examples tutorials/liquid_glass.jl` | `liquid-glass.html`, `liquid-glass.wasm` | [Notebook](tutorials/liquid_glass.ipynb) |
+| [Glass toolbar](tutorials/glass_controls.jl) | `julia --project=@vellum-examples tutorials/glass_controls.jl` | `glass-controls.html`, `glass-controls.wasm` | [Notebook](tutorials/glass_controls.ipynb) |
+| [Extrude a phone stand](tutorials/mesh_print.jl) | `julia --project=@vellum-examples tutorials/mesh_print.jl` | `phone-stand.obj`, `phone-stand.stl`, `phone-stand.png` | [Notebook](tutorials/mesh_print.ipynb) |
+| [Repaint a crystal](tutorials/mesh_paint.jl) | `julia --project=@vellum-examples tutorials/mesh_paint.jl` | `crystal.glb`, `crystal.png` | [Notebook](tutorials/mesh_paint.ipynb) |
+| [Import and instance a mesh](tutorials/mesh_interchange.jl) | `julia --project=@vellum-examples tutorials/mesh_interchange.jl` | `markers.gltf`, `markers.glb`, `markers.png` | [Notebook](tutorials/mesh_interchange.ipynb) |
+
+To highlight a crystal facet in Julia, set `preview_effect = true` in the crystal notebook and change `highlight_strength`. The same effect runs on CPU or Vulkan by changing one renderer setting. The package guide also shows how to supply a native shader with a Julia CPU variant. [Crystal notebook](tutorials/mesh_paint.ipynb) · [Scene effect instructions](packages/README.md#run-a-julia-authored-scene-effect)
+
+The HTML workshops run offline after export. The candlestick chart fetches public Binance market data without a key. On Linux, set `VELLUM_TUTORIAL_HOST=wayland` or `x11` to open supported workshops in a native window; see the [desktop and UI setup](packages/README.md#run-examples-and-keep-the-output). The mesh lessons read bundled models and render previews on the CPU.
 
 ## Tests and visual reports
 
@@ -81,6 +101,6 @@ For a Linux application that owns a GDK window, `GdkPresenter(window_pointer; ta
 
 ## License
 
-Vellum's code, documentation and tutorials are licensed under the [Apache License, Version 2.0](LICENSE). The [project notice](NOTICE) identifies the copyright holders. Third-party components carry their own terms. The bundled Liberation Sans font uses the [SIL Open Font License 1.1](test/fixtures/LiberationSans-LICENSE.txt).
+Vellum's code, documentation and tutorials are licensed under the [Apache License, Version 2.0](LICENSE). The [project notice](NOTICE) identifies the copyright holders. Third-party components carry their own terms. See the [text fixture licenses](test/fixtures/text/README.md) for the bundled test fonts.
 
 The compact Vulkan queue also presents directly to X11 and Wayland. Pass `target=Vellum.VulkanBackend.QueueBackend()` to `Vellum.GLHost.with_frame_window` and choose `platform=:x11` or `:wayland`. [Runnable window example](docs/wiki/Library-usage.md)

@@ -1,16 +1,7 @@
-# ---------- strokes (T005) ----------
-# Upstream: pixie/paths.nim -- LineCap/LineJoin enums (~30-36),
-# miterLimitToAngle/angleToMiterLimit (1930-1936), strokeShapes (1938-2098),
-# strokePath (2160-2192, solid branch only). Helpers used verbatim:
-# pkgs/vmath fixAngle (595), angle (1852), dist/dir (1057-1065);
-# pkgs/bumpy intersects(Line, Line) (492-505).
-# strokeShapes returns a flat seq[Polygon] upstream: each shapeStroke is
-# appended into result (Nim `add` on a sequence), and the strokePath result
-# is passed straight to fillShapes.
-# Image/mask strokes and dashes-in-Context arrive with T010 (upstream
-# `ctx.lineDash`).
+# ---------- strokes ----------
+# Stroke outlines are emitted as polygons and passed to the fill rasterizer.
 
-"""Line cap type (upstream `LineCap`, enum order)."""
+"""Line cap type."""
 struct LineCap
     kind::Int
 end
@@ -19,7 +10,7 @@ const ButtCap = LineCap(0)
 const RoundCap = LineCap(1)
 const SquareCap = LineCap(2)
 
-"""Line join type (upstream `LineJoin`, enum order)."""
+"""Line join type."""
 struct LineJoin
     kind::Int
 end
@@ -28,26 +19,21 @@ const MiterJoin = LineJoin(0)
 const RoundJoin = LineJoin(1)
 const BevelJoin = LineJoin(2)
 
-"""Default miter limit for strokePath (upstream `defaultMiterLimit = 4`)."""
+"""Default miter limit for strokePath."""
 const defaultMiterLimit = Float32(4)
 
-"""Converts miter-limit-ratio to miter-limit-angle (upstream, L1930)."""
+"""Converts miter-limit-ratio to miter-limit-angle."""
 miterLimitToAngle(limit::Float32) =
     asin(Float32(1) / limit) * Float32(2)
 
-"""Converts miter-limit-angle to miter-limit-ratio (upstream, L1934)."""
+"""Converts miter-limit-angle to miter-limit-ratio."""
 angleToMiterLimit(angle::Float32) =
     Float32(1) / sin(angle / Float32(2))
 
 """vmath `angle(GVec2)`: `atan2(a.y, a.x)` (L1852)."""
 _angle(v::Vec2) = atan(v.y, v.x)
 
-"""
-vmath `fixAngle` (L595): normalize an angle to (-PI, PI].
-In the pinned build the PI literal adapts to the Float32 context (verified
-against the pinned vmath: `fixAngle(PI_F) == PI_F`, `fixAngle(-PI_F) == PI_F`),
-so the loop compares against the Float32 `PI_F`/`TAU_F`.
-"""
+"""Normalize an angle to the Float32 interval (-π, π]."""
 function fixAngle(angle::Float32)
     r = angle
     while r > PI_F
@@ -60,9 +46,8 @@ function fixAngle(angle::Float32)
 end
 
 """
-bumpy `intersects(Line, Line, at)` (L492-505). Returns (hit, at); on the
-parallel (`denominator == 0`) case `at` is the zero vector. Mirrors upstream
-(no error; the join callers skip it anyway).
+Return whether the lines intersect and the intersection point.
+Parallel lines return false and a zero vector.
 """
 function _lineIntersect(a::Line, b::Line)
     s1 = a.b - a.a
@@ -77,13 +62,10 @@ function _lineIntersect(a::Line, b::Line)
 end
 
 """
-Expand `shapes` (flat polygons from `commandsToShapes`) into stroked
-polygons (upstream `strokeShapes`, L1938-2098): edge rectangles, round/square
-caps, and miter/bevel/round joins. `dashes` (Float32 draw/gap lengths) is
-copied, duplicated once when odd-length, and any non-positive value raises
-`ArgumentError` (upstream `Invalid line dash value`; the guard is there to
-stop the dash loop from hanging). Returns a flat `Vector{Polygon}`.
-Stroke width accepts real numbers and is converted once to Float32 before any test. A nonfinite converted width throws ArgumentError, while nonpositive finite widths return no polygons.
+Expand shapes into polygons for the stroke body, caps, and joins.
+Odd-length dash patterns are repeated once. Nonpositive dash lengths
+and nonfinite stroke widths raise ArgumentError. Nonpositive finite
+widths produce no stroke polygons.
 """
 function strokeShapes(
     shapes::Vector{Vector{Vec2}},
@@ -114,8 +96,7 @@ function strokeShapes(
         commandsToShapes(p, true, pixelScale)[1])
 
     function makeRect(at::Vec2, to::Vec2)
-        # Same arithmetic as upstream, with the tangent components kept in
-        # local variables instead of re-deriving a Vec2 each use.
+        # Keep the tangent components in Float32.
         tangent = normalize(to - at)
         nx = tangent.y
         ny = tangent.x
@@ -141,7 +122,7 @@ function strokeShapes(
         end
 
         turn = fixAngle(_angle(nextPos - pos) - _angle(prevPos - pos))
-        if abs(abs(turn) - PI_F) > PIXIE_EPSILON
+        if abs(abs(turn) - PI_F) > PATH_EPSILON
             # Collinear (or anti-collinear) corners add nothing.
             a = normalize(pos - prevPos) * halfStroke
             b = normalize(pos - nextPos) * halfStroke
@@ -215,10 +196,10 @@ function strokeShapes(
                 distance == 0f0 && continue
                 dir = normalize(pos - prevPos)
                 currPos = prevPos
-                usedUp = false # upstream `break dashLoop` when distance <= 0
+                usedUp = false
                 while !usedUp
                     for (idx, d) in enumerate(dashCopy)
-                        if (idx - 1) % 2 == 0 # upstream 0-based even index draws
+                        if (idx - 1) % 2 == 0 # Draw every other dash interval.
                             push!(shapeStroke,
                                 makeRect(currPos, currPos + dir * min(distance, d)))
                         end
@@ -266,7 +247,7 @@ and zero-alpha solid paints are skipped
 unless `OverwriteBlend` (which can clear). The path stays open
 (closeSubpaths = false), strokes are expanded in untransformed space using
 `transform`'s pixel scale, then transformed; rasterization uses NonZero
-winding (upstream) and the paint's blend mode. Non-solid paints use the same
+winding and the paint's blend mode. Non-solid paints use the same
 coverage-mask dispatch as path filling.
 Stroke width accepts real numbers and the geometry is computed at Float32 precision. A nonfinite converted width throws ArgumentError before the destination is modified.
 """

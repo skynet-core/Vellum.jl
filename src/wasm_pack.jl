@@ -337,10 +337,7 @@ function savehtml(path::AbstractString, app::InteractiveDrawing; target=:canvas,
     end
     targets = target === :compare ? [:canvas,:webgl2,:webgpu] : [target]
     sizes = [Int.(frame.size) for frame in app.frames]
-    inputs = app.feedback ? [(hover=feedback_action(app.controls,i,:hover)-1,
-        press=feedback_action(app.controls,i,:press)-1,focus=feedback_action(app.controls,i,:focus)-1) for i in eachindex(app.controls)] : []
-    config = (;title=app.title,controls=app.controls,values=[collect(row) for row in eachrow(app.values)],app.timers,
-              feedback=inputs,idle=app.feedback ? feedback_action(app.controls,0,:idle)-1 : -1)
+    config = _gallery_call(:_gallery_interaction,app)
     wasm = wasm_module(app)
     mktemp(dirname(output)) do tmp,io
         _write_browser_html(io,string.(eachindex(sizes)),sizes,targets,wasm;interaction=config)
@@ -354,9 +351,10 @@ end
 """
     savehtml(path, source; target=:canvas, julia=Base.julia_cmd().exec[1])
 
-Write a standalone interactive HTML viewer with an embedded WebAssembly scene module.
+Write a standalone HTML viewer with an embedded WebAssembly scene module.
 Accept a Frame, Canvas, named gallery of 1–8 scenes, Wire snapshot, or trusted Julia
 author file returning a Frame or Canvas. Only author files launch a Julia subprocess.
+Named galleries include a scene selector.
 Targets are `:canvas`, `:webgl2`, `:webgpu` and `:compare`. Each requests its
 own browser renderer. Unsupported scene operations raise before publication.
 """
@@ -367,12 +365,7 @@ function savehtml(path::AbstractString, source::Union{AbstractString,Frame,Canva
     output = abspath(path)
     !isempty(path) && !isdir(output) || throw(ArgumentError("expected an HTML file path"))
     if source isa NamedTuple
-        1 <= length(source) <= 8 || throw(ArgumentError("a gallery must contain 1–8 scenes"))
-        labels = collect(string.(keys(source)))
-        all(l -> isvalid(l) && 0 < ncodeunits(l) <= 80 && all(!iscntrl,l),labels) ||
-            throw(ArgumentError("invalid gallery label"))
-        all(s -> s isa Union{Frame,Canvas}, source) || throw(ArgumentError("expected frames or canvases"))
-        scenes = map(_browser_scene, values(source))
+        labels, scenes = _gallery_call(:_gallery_scenes,source)
     elseif source isa AbstractString
         (endswith(source, ".jl") || endswith(source, ".vtrw")) && isfile(source) ||
             throw(ArgumentError("expected an existing .jl author file or .vtrw snapshot"))
@@ -384,7 +377,12 @@ function savehtml(path::AbstractString, source::Union{AbstractString,Frame,Canva
     wasm = _browser_wasm(scenes)
     targets = target === :compare ? [:canvas,:webgl2,:webgpu] : [target]
     mktemp(dirname(output)) do tmp, io
-        _write_browser_html(io, labels, map(s -> s.size, scenes), targets, wasm)
+        sizes = map(s -> s.size, scenes)
+        if source isa NamedTuple
+            _gallery_call(:_write_gallery_html,io,labels,sizes,targets,wasm)
+        else
+            _write_browser_html(io,labels,sizes,targets,wasm)
+        end
         close(io)
         Base.Filesystem.rename(tmp, output)
     end

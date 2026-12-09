@@ -1,6 +1,6 @@
 """GLSL spellings for Julia types used in the Vulkan draw kernel."""
 const shader_types = Dict(:Int=>"int",:UInt32=>"uint",:Bool=>"bool",:Float32=>"float",:Float64=>"double",
-    :PointI=>"ivec2",:PointD=>"dvec2",:Pixel=>"vec4",:PacketTables=>"PacketTables",:DrawPass=>"DrawPass",
+    :UVec2=>"uvec2",:PointI=>"ivec2",:PointD=>"dvec2",:Pixel=>"vec4",:PacketTables=>"PacketTables",:DrawPass=>"DrawPass",
     :Nothing=>"void",:word_float=>"uintBitsToFloat",:float_word=>"floatBitsToUint",
     :write_scratch! => "write_scratch", :execute_pass! => "execute_pass")
 
@@ -21,6 +21,7 @@ function shader_expr(ex)
     if ex.head === :.
         return args[1] === :data ? String(args[2].value) : shader_expr(args[1])*"."*shader_expr(args[2])
     elseif ex.head === :ref
+        length(args) == 2 || throw(ArgumentError("Vulkan draw kernels require exactly one index per array access"))
         return shader_expr(args[1])*"[("*shader_expr(args[2])*")-1]"
     elseif ex.head in (:&&,:||)
         return "("*join(shader_expr.(args),String(ex.head))*")"
@@ -29,11 +30,13 @@ function shader_expr(ex)
     elseif ex.head === :call
         op = first(args)
         a = args[2:end]
-        if op in (:+,:-,:*,:/,:÷,:%,:<,:>,:<=,:>=,:(==),:(!=),:&,:!)
+        if op in (:+,:-,:*,:/,:÷,:%,:<,:>,:<=,:>=,:(==),:(!=),:&, :|, :<<, :>>, :!)
             token = op === :÷ ? "/" : String(op)
             return "("* (length(a)==1 ? token*shader_expr(only(a)) : join(shader_expr.(a)," "*token*" ")) *")"
         elseif op === :at_offset
             return shader_expr(a[1])*"["*shader_expr(a[2])*"]"
+        elseif op in (:face_input,:face_output)
+            return shader_expr(only(a))
         elseif op === :floor_point
             return "ivec2(floor("*shader_expr(only(a))*"))"
         elseif op === :unpack_color || op === :pack_color
@@ -49,22 +52,22 @@ end
 
 Lower the structured control flow of a kernel function. Julia ranges include their final endpoint.
 """
-function shader_stmt(ex)
+function shader_stmt(ex, declaration=nothing)
     ex isa LineNumberNode && return ""
     ex isa Expr || return shader_expr(ex)*";\n"
     a = ex.args
     if ex.head === :block
-        return join(shader_stmt.(a))
+        return join(shader_stmt(x,declaration) for x in a)
     elseif ex.head === :if || ex.head === :elseif
-        tail = length(a)==3 ? "else {\n"*shader_stmt(a[3])*"}\n" : ""
-        return "if ("*shader_expr(a[1])*") {\n"*shader_stmt(a[2])*"}\n"*tail
+        tail = length(a)==3 ? "else {\n"*shader_stmt(a[3],declaration)*"}\n" : ""
+        return "if ("*shader_expr(a[1])*") {\n"*shader_stmt(a[2],declaration)*"}\n"*tail
     elseif ex.head === :for
         var,range = a[1].args
         Meta.isexpr(range,:call,3) && range.args[1] === :(:) || error("expected an inclusive kernel range")
         first,last = shader_expr.(range.args[2:3])
-        return "for (int $var=$first; $var<=$last; ++$var) {\n"*shader_stmt(a[2])*"}\n"
+        return "for (int $var=$first; $var<=$last; ++$var) {\n"*shader_stmt(a[2],declaration)*"}\n"
     elseif ex.head === :while
-        return "while ("*shader_expr(a[1])*") {\n"*shader_stmt(a[2])*"}\n"
+        return "while ("*shader_expr(a[1])*") {\n"*shader_stmt(a[2],declaration)*"}\n"
     elseif ex.head === :return
         (isempty(a) || only(a) === :nothing) && return "return;\n"
         return "return "*shader_expr(only(a))*";\n"
@@ -72,6 +75,10 @@ function shader_stmt(ex)
         return String(ex.head)*";\n"
     elseif ex.head === :(=) && Meta.isexpr(a[1],:(::))
         name,type = a[1].args
+        if declaration !== nothing
+            custom = declaration(name,type,a[2])
+            custom === nothing || return custom
+        end
         if type === :LayerStack
             a[2] == :(LayerStack(undef)) || error("expected an uninitialized layer stack")
             return "vec4 $name[$(QUEUE_LIMITS.depth+1)];\n"
@@ -103,4 +110,41 @@ macro draw_kernel(block)
         $(esc(block))
         @doc "Shader functions generated from the Julia draw kernel." const $(esc(:KERNEL_FUNCTIONS)) = $(join(chunks))
     end
+end
+
+"""A typed storage-buffer binding for a generated compute module."""
+struct ShaderBuffer
+    binding::Int
+    block::Symbol
+    name::Symbol
+    element::Symbol
+    access::Symbol
+end
+
+"""Emit only target-language declarations from typed module metadata."""
+function shader_preamble(buffers::Vector{ShaderBuffer}, structs, constants=Pair{Symbol,Int}[])
+    io = IOBuffer()
+    println(io,"#version 450")
+    println(io,"layout(local_size_x=8,local_size_y=8) in;")
+    for b in buffers
+        qualifier = b.access === :read ? "readonly " : b.access === :write ? "writeonly " : ""
+        println(io,"layout(std430,binding=",b.binding,") ",qualifier,"buffer ",b.block," { ",shader_expr(b.element)," ",b.name,"[]; };")
+    end
+    for (name,fields) in structs
+        println(io,"struct ",name," { ",join((shader_expr(t)*" "*String(n)*";" for (n,t) in fields)," ")," };")
+    end
+    println(io,"layout(push_constant) uniform Dispatch { DrawPass pass; };")
+    for (name,value) in constants
+        println(io,"const int ",name," = ",value,";")
+    end
+    return String(take!(io))
+end
+
+"""Lower a typed Julia function expression into a target kernel function."""
+function shader_function(fn::Expr)
+    Meta.isexpr(fn,:function) || throw(ArgumentError("expected a typed Julia function"))
+    signature,body=fn.args
+    call,ret=signature.args
+    params=[shader_expr(arg.args[2])*" "*String(arg.args[1]) for arg in call.args[2:end] if arg !== :data]
+    return shader_expr(ret)*" "*shader_expr(call.args[1])*"("*join(params,", ")*") {\n"*shader_stmt(body)*"}\n"
 end

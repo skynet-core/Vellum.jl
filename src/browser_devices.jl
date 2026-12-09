@@ -1,5 +1,5 @@
 """Direct WebGL2 device. Instance attributes contain Vellum trapezoids in Wasm vertex order."""
-const _browser_gl_device = @browser canvas -> begin
+const _browser_gl_device = @browser (canvas,batching) -> begin
     @var gl = canvas.getContext("webgl2",d(antialias=true,alpha=true,premultipliedAlpha=true))
     if !gl
         throw(@new Error("WebGL2 is unavailable"))
@@ -15,7 +15,26 @@ const _browser_gl_device = @browser canvas -> begin
         gl.attachShader(program,handle)
         gl.deleteShader(handle)
     end
-    shader(gl.VERTEX_SHADER,"""#version 300 es
+    shader(gl.VERTEX_SHADER,batching ? """#version 300 es
+        layout(location=0) in vec4 edges;
+        layout(location=1) in vec2 ys;
+        layout(location=2) in vec4 a;
+        layout(location=3) in vec4 b;
+        layout(location=4) in vec4 c;
+        layout(location=5) in vec4 d;
+        layout(location=6) in vec4 tint;
+        out vec2 uv;
+        flat out vec4 color;
+        void main() {
+            int i=gl_VertexID;
+            bool right=i==1 || i==4 || i==5, bottom=i==2 || i==3 || i==5;
+            vec2 p=vec2(bottom ? (right?edges.w:edges.z) : (right?edges.y:edges.x),bottom?ys.y:ys.x);
+            vec2 xy=mat2(a.xy,a.zw)*p+b.xy;
+            gl_Position=vec4(xy/b.zw*vec2(2.,-2.)+vec2(-1.,1.),0.,1.);
+            uv=mat2(c.xy,c.zw)*p+d.xy;
+            if (d.z>0.5) uv.y=1.-uv.y;
+            color=tint;
+        }""" : """#version 300 es
         layout(location=0) in vec4 edges;
         layout(location=1) in vec2 ys;
         uniform vec4 u[5];
@@ -29,7 +48,13 @@ const _browser_gl_device = @browser canvas -> begin
             uv=mat2(u[2].xy,u[2].zw)*p+u[3].xy;
             if (u[3].z>0.5) uv.y=1.-uv.y;
         }""")
-    shader(gl.FRAGMENT_SHADER,"""#version 300 es
+    shader(gl.FRAGMENT_SHADER,batching ? """#version 300 es
+        precision highp float;
+        uniform sampler2D paint;
+        in vec2 uv;
+        flat in vec4 color;
+        out vec4 fragment;
+        void main() { fragment=texture(paint,uv)*color; }""" : """#version 300 es
         precision highp float;
         uniform sampler2D paint;
         uniform vec4 u[5];
@@ -41,9 +66,30 @@ const _browser_gl_device = @browser canvas -> begin
         throw(@new Error(gl.getProgramInfoLog(program)))
     end
     gl.useProgram(program)
-    @var uniform = gl.getUniformLocation(program,"u[0]")
+    @var uniform = batching ? nothing : gl.getUniformLocation(program,"u[0]")
     @var meshes = @new WeakMap()
     @var textures = @new WeakMap()
+    @var buffer = gl.createBuffer()
+    @var dynamicBuffer = gl.createBuffer()
+    @var dynamicCapacity = 0
+    # Bound transient storage even for a single unusually large mesh.
+    @var instances = @new Float32Array(26*4096)
+    @var count = 0
+    @var pending = nothing
+    gl.bindBuffer(gl.ARRAY_BUFFER,buffer)
+    gl.enableVertexAttribArray(0)
+    gl.enableVertexAttribArray(1)
+    gl.vertexAttribPointer(0,4,gl.FLOAT,false,104,0)
+    gl.vertexAttribPointer(1,2,gl.FLOAT,false,104,16)
+    gl.vertexAttribDivisor(0,1)
+    gl.vertexAttribDivisor(1,1)
+    @var attribute = 0
+    while attribute<5
+        gl.enableVertexAttribArray(attribute+2)
+        gl.vertexAttribPointer(attribute+2,4,gl.FLOAT,false,104,24+attribute*16)
+        gl.vertexAttribDivisor(attribute+2,1)
+        attribute = attribute+1
+    end
     gl.enable(gl.BLEND)
     gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA)
     @var texture = (w,h,bytes,smooth) -> begin
@@ -76,7 +122,19 @@ const _browser_gl_device = @browser canvas -> begin
         end
         return d(tex=tex,fb=fb,resolve=resolve,ms=ms)
     end
+    @var flush = () -> begin
+        if !count
+            return
+        end
+        gl.bindBuffer(gl.ARRAY_BUFFER,buffer)
+        gl.bufferData(gl.ARRAY_BUFFER,instances.subarray(0,count*26),gl.DYNAMIC_DRAW)
+        gl.bindTexture(gl.TEXTURE_2D,pending)
+        gl.drawArraysInstanced(gl.TRIANGLES,0,6,count)
+        count = 0
+        pending = nothing
+    end
     @var beginPass = (target,clear) -> begin
+        flush()
         gl.bindFramebuffer(gl.FRAMEBUFFER,target ? target.fb : nothing)
         gl.viewport(0,0,canvas.width,canvas.height)
         if clear
@@ -85,6 +143,7 @@ const _browser_gl_device = @browser canvas -> begin
         end
     end
     @var endPass = target -> begin
+        flush()
         if target
             gl.bindFramebuffer(gl.READ_FRAMEBUFFER,target.fb)
             gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,target.resolve)
@@ -93,30 +152,82 @@ const _browser_gl_device = @browser canvas -> begin
     end
     @var draw = (node,source,params) -> begin
         @var mesh = node.mesh
-        @var buffer = meshes.get(mesh)
-        if !buffer
-            buffer = gl.createBuffer()
-            gl.bindBuffer(gl.ARRAY_BUFFER,buffer)
-            gl.bufferData(gl.ARRAY_BUFFER,mesh,gl.STATIC_DRAW)
-            meshes.set(mesh,buffer)
-        else
-            gl.bindBuffer(gl.ARRAY_BUFFER,buffer)
-        end
-        gl.enableVertexAttribArray(0)
-        gl.enableVertexAttribArray(1)
-        gl.vertexAttribPointer(0,4,gl.FLOAT,false,24,0)
-        gl.vertexAttribPointer(1,2,gl.FLOAT,false,24,16)
-        gl.vertexAttribDivisor(0,1)
-        gl.vertexAttribDivisor(1,1)
         @var tex = source.tex || textures.get(source)
         if !tex
+            flush()
             tex = texture(source.w,source.h,source.pixels,source.smooth)
             textures.set(source,tex)
         end
+        if batching && node.dynamicMesh
+            flush()
+            gl.bindBuffer(gl.ARRAY_BUFFER,dynamicBuffer)
+            if mesh.byteLength>dynamicCapacity
+                dynamicCapacity = Math.max(256,Math.pow(2,Math.ceil(Math.log2(mesh.byteLength))))
+                gl.bufferData(gl.ARRAY_BUFFER,dynamicCapacity,gl.DYNAMIC_DRAW)
+            end
+            gl.bufferSubData(gl.ARRAY_BUFFER,0,mesh)
+            gl.vertexAttribPointer(0,4,gl.FLOAT,false,24,0)
+            gl.vertexAttribPointer(1,2,gl.FLOAT,false,24,16)
+            params[14] = source.fb ? 1 : 0
+            @var a = 0
+            while a<5
+                gl.disableVertexAttribArray(a+2)
+                gl.vertexAttrib4f(a+2,params[a*4],params[a*4+1],params[a*4+2],params[a*4+3])
+                a = a+1
+            end
+            gl.bindTexture(gl.TEXTURE_2D,tex)
+            gl.drawArraysInstanced(gl.TRIANGLES,0,6,mesh.length/6)
+            gl.bindBuffer(gl.ARRAY_BUFFER,buffer)
+            gl.vertexAttribPointer(0,4,gl.FLOAT,false,104,0)
+            gl.vertexAttribPointer(1,2,gl.FLOAT,false,104,16)
+            a = 0
+            while a<5
+                gl.enableVertexAttribArray(a+2)
+                gl.vertexAttribPointer(a+2,4,gl.FLOAT,false,104,24+a*16)
+                a = a+1
+            end
+            return
+        end
+        if !batching
+            @var cached = meshes.get(mesh)
+            if !cached
+                cached = gl.createBuffer()
+                gl.bindBuffer(gl.ARRAY_BUFFER,cached)
+                gl.bufferData(gl.ARRAY_BUFFER,mesh,gl.STATIC_DRAW)
+                meshes.set(mesh,cached)
+            else
+                gl.bindBuffer(gl.ARRAY_BUFFER,cached)
+            end
+            gl.vertexAttribPointer(0,4,gl.FLOAT,false,24,0)
+            gl.vertexAttribPointer(1,2,gl.FLOAT,false,24,16)
+            params[14] = source.fb ? 1 : 0
+            gl.bindTexture(gl.TEXTURE_2D,tex)
+            gl.uniform4fv(uniform,params)
+            gl.drawArraysInstanced(gl.TRIANGLES,0,6,mesh.length/6)
+            return
+        end
+        if pending && pending!==tex
+            flush()
+        end
+        pending = tex
         params[14] = source.fb ? 1 : 0
-        gl.bindTexture(gl.TEXTURE_2D,tex)
-        gl.uniform4fv(uniform,params)
-        gl.drawArraysInstanced(gl.TRIANGLES,0,6,mesh.length/6)
+        @var i = 0
+        while i<mesh.length
+            if count===4096
+                flush()
+                pending = tex
+            end
+            @var offset = count*26
+            instances[offset] = mesh[i]
+            instances[offset+1] = mesh[i+1]
+            instances[offset+2] = mesh[i+2]
+            instances[offset+3] = mesh[i+3]
+            instances[offset+4] = mesh[i+4]
+            instances[offset+5] = mesh[i+5]
+            instances.set(params,offset+6)
+            count = count+1
+            i = i+6
+        end
     end
     @var freeLayer = item -> begin
         gl.deleteTexture(item.tex)
@@ -125,10 +236,28 @@ const _browser_gl_device = @browser canvas -> begin
         gl.deleteRenderbuffer(item.ms)
     end
     @var drop = src -> begin
+        if pending && pending===(textures.get(src) || nothing)
+            flush()
+        end
         gl.deleteTexture(textures.get(src) || nothing)
         textures.delete(src)
     end
-    return d(layer=layer,beginPass=beginPass,endPass=endPass,draw=draw,freeLayer=freeLayer,drop=drop,finish=()->gl.flush())
+    @var dropMesh = mesh->begin
+        @var buffer = meshes.get(mesh)
+        if buffer
+            gl.deleteBuffer(buffer)
+            meshes.delete(mesh)
+        end
+    end
+    return d(layer=layer,beginPass=beginPass,endPass=endPass,draw=draw,freeLayer=freeLayer,drop=drop,dropMesh=dropMesh,finish=()->begin flush(); gl.flush() end,dispose=()->begin
+        gl.deleteBuffer(buffer)
+        gl.deleteBuffer(dynamicBuffer)
+        gl.deleteProgram(program)
+        @var extension = gl.getExtension("WEBGL_lose_context")
+        if extension
+            extension.loseContext()
+        end
+    end)
 end
 
 """Bind Vellum's Wasm meshes directly to WebGPU render passes and a premultiplied texture pipeline."""
@@ -164,6 +293,8 @@ const _browser_gpu_device = @browser (canvas,device) -> begin
     @var meshes = @new WeakMap()
     @var textures = @new WeakMap()
     @var slots = []
+    @var dynamicMeshes = []
+    @var dynamicIndex = 0
     @var index = 0
     @var encoder = nothing
     @var pass = nothing
@@ -177,6 +308,7 @@ const _browser_gpu_device = @browser (canvas,device) -> begin
         if !encoder
             encoder = device.createCommandEncoder()
             index = 0
+            dynamicIndex = 0
             if !main || main.width !== canvas.width || main.height !== canvas.height
                 if main
                     main.destroy()
@@ -191,11 +323,27 @@ const _browser_gpu_device = @browser (canvas,device) -> begin
     end
     @var draw = (node,source,params) -> begin
         @var mesh = node.mesh
-        @var buffer = meshes.get(mesh)
-        if !buffer
-            buffer = device.createBuffer(d(size=mesh.byteLength,usage=GPUBufferUsage.VERTEX+GPUBufferUsage.COPY_DST))
+        @var buffer = nothing
+        if node.dynamicMesh
+            @var slot = dynamicMeshes[dynamicIndex]
+            if !slot || slot.capacity<mesh.byteLength
+                if slot
+                    slot.buffer.destroy()
+                end
+                @var capacity = Math.max(256,Math.pow(2,Math.ceil(Math.log2(mesh.byteLength))))
+                slot = d(buffer=device.createBuffer(d(size=capacity,usage=GPUBufferUsage.VERTEX+GPUBufferUsage.COPY_DST)),capacity=capacity)
+                dynamicMeshes[dynamicIndex] = slot
+            end
+            dynamicIndex = dynamicIndex+1
+            buffer = slot.buffer
             device.queue.writeBuffer(buffer,0,mesh)
-            meshes.set(mesh,buffer)
+        else
+            buffer = meshes.get(mesh)
+            if !buffer
+                buffer = device.createBuffer(d(size=mesh.byteLength,usage=GPUBufferUsage.VERTEX+GPUBufferUsage.COPY_DST))
+                device.queue.writeBuffer(buffer,0,mesh)
+                meshes.set(mesh,buffer)
+            end
         end
         @var tex = source.tex || textures.get(source)
         if !tex
@@ -230,10 +378,24 @@ const _browser_gpu_device = @browser (canvas,device) -> begin
             textures.delete(src)
         end
     end
-    return d(layer=layer,beginPass=beginPass,endPass=()->pass.end(),draw=draw,finish=finish,drop=drop,
+    @var dropMesh = mesh->begin
+        @var buffer = meshes.get(mesh)
+        if buffer
+            buffer.destroy()
+            meshes.delete(mesh)
+        end
+    end
+    return d(layer=layer,beginPass=beginPass,endPass=()->pass.end(),draw=draw,finish=finish,drop=drop,dropMesh=dropMesh,
              freeLayer=t->begin
                  t.tex.destroy()
                  t.ms.destroy()
+             end,dispose=()->begin
+                 if main
+                     main.destroy()
+                 end
+                 dynamicMeshes.forEach(slot->slot.buffer.destroy())
+                 ctx.unconfigure()
+                 device.destroy()
              end)
 end
 
@@ -259,7 +421,10 @@ const _browser_canvas_device = @browser canvas -> begin
         @var sy = canvas.height/u[7]
         ctx.save()
         ctx.setTransform(sx*u[0],sy*u[1],sx*u[2],sy*u[3],sx*u[4],sy*u[5])
-        ctx.globalAlpha = u[19]
+        ctx.globalAlpha = node.additive ? 1 : u[19]
+        if node.additive
+            ctx.globalCompositeOperation = "lighter"
+        end
         @var path = paths.get(node.mesh)
         if !path
             path = @new Path2D()
@@ -293,11 +458,11 @@ const _browser_canvas_device = @browser canvas -> begin
             end
             ctx.clip(path)
             ctx.imageSmoothingEnabled = source.smooth !== false
-            ctx.drawImage(source.image,0,0,1/u[8],1/u[11])
+            ctx.drawImage(source.image,-u[12]/u[8],-u[13]/u[11],1/u[8],1/u[11])
         end
         ctx.restore()
     end
-    return d(layer=layer,beginPass=beginPass,endPass=()->nothing,draw=draw,finish=()->nothing,drop=()->nothing,freeLayer=()->nothing)
+    return d(layer=layer,beginPass=beginPass,endPass=()->nothing,draw=draw,finish=()->nothing,drop=()->nothing,dropMesh=()->nothing,freeLayer=()->nothing,dispose=()->nothing)
 end
 
 """Prepare retained geometry and textures, isolate nested groups, and submit draws to the selected device."""
@@ -442,28 +607,127 @@ const _browser_surface = @browser (target,canvas,device) -> begin
     end
     # Browser shaping rasterizes live strings into small glyph-run textures only.
     # Captured Vellum text is already vector geometry in the Wasm stream.
-    @var label = (text,size,color,density) -> begin
+    @var roundMesh = (w,h,radius,left,top,right,bottom,density,mode)->begin
+        @var values = []
+        @var r = Math.max(0,Math.min(radius,w/2,h/2))
+        @var lineHalfWidth = radius*Math.hypot(w,h)/(2*h)
+        @var inset = yy->begin
+            @var d = yy<r ? r-yy : yy>h-r ? yy-(h-r) : 0
+            return d>0 ? r-Math.sqrt(Math.max(0,r*r-d*d)) : 0
+        end
+        @var band = (a,b)->begin
+            @var y0=Math.max(a,top)
+            @var y1=Math.min(b,bottom)
+            if y1>y0
+                @var rawL0=mode===2 ? 0 : mode===3 ? w*y0/(2*h) : mode===4 ? w*(1-y0/h)-lineHalfWidth : mode===5 ? w*y0/h-lineHalfWidth : inset(y0)
+                @var rawL1=mode===2 ? 0 : mode===3 ? w*y1/(2*h) : mode===4 ? w*(1-y1/h)-lineHalfWidth : mode===5 ? w*y1/h-lineHalfWidth : inset(y1)
+                @var rawR0=mode===2 ? w*(1-Math.abs(2*y0/h-1)) : mode===3 ? w-w*y0/(2*h) : mode===4 ? w*(1-y0/h)+lineHalfWidth : mode===5 ? w*y0/h+lineHalfWidth : w-inset(y0)
+                @var rawR1=mode===2 ? w*(1-Math.abs(2*y1/h-1)) : mode===3 ? w-w*y1/(2*h) : mode===4 ? w*(1-y1/h)+lineHalfWidth : mode===5 ? w*y1/h+lineHalfWidth : w-inset(y1)
+                @var cuts=[0,1]
+                @var split = (a0,a1,bound)->begin
+                    if (a0<bound && a1>bound) || (a0>bound && a1<bound)
+                        cuts.push((bound-a0)/(a1-a0))
+                    end
+                end
+                split(rawL0,rawL1,left)
+                split(rawL0,rawL1,right)
+                split(rawR0,rawR1,left)
+                split(rawR0,rawR1,right)
+                cuts.sort((a,b)->a-b)
+                @var i=0
+                while i<cuts.length-1
+                    @var t0=cuts[i]
+                    @var t1=cuts[i+1]
+                    @var l0=Math.min(right,Math.max(left,rawL0+(rawL1-rawL0)*t0))
+                    @var l1=Math.min(right,Math.max(left,rawL0+(rawL1-rawL0)*t1))
+                    @var r0=Math.max(left,Math.min(right,rawR0+(rawR1-rawR0)*t0))
+                    @var r1=Math.max(left,Math.min(right,rawR0+(rawR1-rawR0)*t1))
+                    if t1>t0 && (r0>l0 || r1>l1)
+                        values.push(l0,Math.max(l0,r0),l1,Math.max(l1,r1),y0+(y1-y0)*t0,y0+(y1-y0)*t1)
+                    end
+                    i=i+1
+                end
+            end
+        end
+        if mode===2
+            band(0,h/2)
+            band(h/2,h)
+        elseif mode===3 || mode===4 || mode===5 || r===0
+            band(0,h)
+        else
+            @var steps=Math.max(1,Math.min(64,Math.ceil(r*density)))
+            @var i=0
+            while i<steps
+                band(i*r/steps,(i+1)*r/steps)
+                i=i+1
+            end
+            band(r,h-r)
+            i=0
+            while i<steps
+                band(h-r+i*r/steps,h-r+(i+1)*r/steps)
+                i=i+1
+            end
+        end
+        return @new Float32Array(values)
+    end
+    @var shadow = (w,h,radius,blur,alpha,density)->begin
+        @var sw = Math.max(1,Math.ceil((w+blur)*density))
+        @var sh = Math.max(1,Math.ceil((h+blur)*density))
+        @var bytes = @new Uint8Array(sw*sh*4)
+        @var r = Math.max(0,Math.min(radius,w/2,h/2))
+        @var yy = 0
+        while yy<sh
+            @var xx = 0
+            while xx<sw
+                @var dx = Math.abs((xx+0.5)/density-blur/2-w/2)-(w/2-r)
+                @var dy = Math.abs((yy+0.5)/density-blur/2-h/2)-(h/2-r)
+                @var distance = Math.hypot(Math.max(dx,0),Math.max(dy,0))+Math.min(Math.max(dx,dy),0)-r
+                @var coverage = blur>0 ? Math.max(0,Math.min(1,0.5-distance/blur)) : (distance<=0 ? 1 : 0)
+                bytes[(yy*sw+xx)*4+3] = Math.round(alpha*coverage)
+                xx=xx+1
+            end
+            yy=yy+1
+        end
+        return d(source=image(sw,sh,bytes,true))
+    end
+    @var bitmap = source->begin
+        @var surface = document.createElement("canvas")
+        surface.width = source.width
+        surface.height = source.height
+        @var context = surface.getContext("2d")
+        context.drawImage(source,0,0)
+        @var pixels = context.getImageData(0,0,source.width,source.height).data
+        return image(source.width,source.height,pixels,true)
+    end
+    @var label = (text,size,color,density,width,nearest,variant) -> begin
         @var glyphs = document.createElement("canvas")
-        @var ctx = glyphs.getContext("2d")
-        @var font = String(size*density)+"px VellumView"
+        @var ctx = glyphs.getContext("2d",d(willReadFrequently=Boolean(nearest)))
+        @var font = String(size*density)+"px "+(variant ? "VellumMono, " : "")+"VellumView, VellumIcons, system-ui, sans-serif, \"Apple Color Emoji\", \"Segoe UI Emoji\", \"Noto Color Emoji\""
         ctx.font = font
         @var metrics = ctx.measureText(text)
-        @var left = Math.ceil(metrics.actualBoundingBoxLeft)+1
+        @var clipped = Number.isFinite(width)
+        @var left = clipped ? 0 : Math.ceil(metrics.actualBoundingBoxLeft)+1
         @var top = Math.ceil(metrics.actualBoundingBoxAscent)+1
-        glyphs.width = Math.max(1,left+Math.ceil(metrics.actualBoundingBoxRight)+1)
+        @var natural = left+Math.ceil(metrics.actualBoundingBoxRight)+1
+        glyphs.width = Math.max(1,clipped ? Math.min(natural,Math.ceil(width*density)) : natural)
         glyphs.height = Math.max(1,top+Math.ceil(metrics.actualBoundingBoxDescent)+1)
         ctx.font = font
         ctx.fillStyle = color
         ctx.fillText(text,left,top)
-        @var src = image(glyphs.width,glyphs.height,ctx.getImageData(0,0,glyphs.width,glyphs.height).data,true)
+        @var src = image(glyphs.width,glyphs.height,ctx.getImageData(0,0,glyphs.width,glyphs.height).data,!nearest)
         src.image = glyphs
         return d(source=src,left=left/density,top=top/density)
     end
-    return d(canvas=canvas,prepare=prepare,render=render,resize=resize,unit=unit,white=white,identity=ident,label=label,drop=device.drop)
+    @var dispose = ()->begin
+        layers.forEach(device.freeLayer)
+        layers = []
+        device.dispose()
+    end
+    return d(canvas=canvas,prepare=prepare,render=render,resize=resize,unit=unit,white=white,identity=ident,label=label,bitmap=bitmap,shadow=shadow,roundMesh=roundMesh,drop=device.drop,dropMesh=device.dropMesh,dispose=dispose)
 end
 
 """Request exactly the chosen browser API and propagate context creation failures to the viewer."""
-const _browser_open_device = @browser target -> begin
+const _browser_open_device = @browser (target,batching) -> begin
     @var canvas = document.createElement("canvas")
     if target==="webgpu"
         if !navigator.gpu
@@ -476,5 +740,5 @@ const _browser_open_device = @browser target -> begin
             return adapter.requestDevice()
         end).then(device->surface(target,canvas,gpuDevice(canvas,device)))
     end
-    return Promise.resolve().then(()->surface(target,canvas,target==="webgl2" ? glDevice(canvas) : canvasDevice(canvas)))
+    return Promise.resolve().then(()->surface(target,canvas,target==="webgl2" ? glDevice(canvas,batching) : canvasDevice(canvas)))
 end

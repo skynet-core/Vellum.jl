@@ -1,34 +1,31 @@
-# ---------- QOI (T008) ----------
-# Upstream: pixie/fileformats/qoi.nim -- qoiSignature (L6), Colorspace/Qoi
-# (L16-27), hash (L29), srgbToLinear (L32-53), newImage(Qoi) (L60-66),
-# convertToImage (L68-82), decodeQoi (L84-168), decodeQoiDimensions
-# (L170-186), encodeQoi(Qoi) (L188-259), encodeQoi(Image) (L261-273).
-#
-# Pinned behavior notes:
-# - All per-channel math is wrapping UInt8 (Nim uint8 arithmetic).
-# - srgbToLinear is Float32 (Nim float32 literals), `round` ties away from
-#   zero (our roundHalfAway), pow in float32.
-# - decodeQoi validates: signature, channels in {3,4}, colorspace in {0,1},
-#   "Underrun of QOI decoder" when the bitstream ends before w*h pixels
-#   (checked as p > len - 8), and the 8-byte padding (seven 0x00 then
-#   0x01, else "Invalid QOI padding").
-# - VTR-007 preserves the declared QOI colorspace instead of relabeling bytes.
-#   Linear input is explicitly normalized to encoded sRGB on Image conversion.
-# - decodeImage uses decodeQoi(data).convertToImage(); the pixels are the
-#   same as newImage(Qoi) (convertToImage only avoids the copy).
+# ---------- QOI ----------
+# Channel deltas wrap in UInt8. Conversion to Image normalizes linear
+# input to encoded sRGB and premultiplies alpha.
 
-"""Upstream `qoiSignature`."""
+"""
+    QOI_SIGNATURE
+
+QOI file signature.
+"""
 const QOI_SIGNATURE = "qoif"
 
-"""Upstream `Colorspace` enum."""
+"""
+    QoiColorspace
+
+The transfer tag of a QOI file. `sRBG` marks encoded sRGB colors and `Linear`
+marks linear RGB colors. Alpha remains linear under either tag.
+"""
 @enum QoiColorspace begin
     sRBG
     Linear
 end
 
 """
-Upstream `Qoi`: raw QOI pixels in straight alpha RGBA, 4 bytes per pixel,
-row-major. `data` is the premultiplied-free source of `newImage`.
+    Qoi
+
+Hold straight RGBA pixels in row-major order with four bytes per pixel.
+`channels` preserves the file's RGB or RGBA header tag. The constructor retains
+`data` by reference. `encodeQOI` and `newImage` validate the payload length.
 """
 struct Qoi
     width::Int
@@ -38,30 +35,97 @@ struct Qoi
     data::Vector{UInt8}
 end
 
-const QOI_INDEX_LEN = 64
-const QOI_OP_RGB = 0xfe
-const QOI_OP_RGBA = 0xff
-const QOI_OP_MASK2 = 0xc0
-const QOI_OP_INDEX = 0x00
-const QOI_OP_DIFF = 0x40
-const QOI_OP_LUMA = 0x80
-const QOI_OP_RUN = 0xc0
+"""
+    QOI_INDEX_LEN
 
-"""Wrapping Int -> UInt8 (Nim uint8 arithmetic wraps on overflow/underflow)."""
+Number of slots in the QOI color table.
+"""
+const QOI_INDEX_LEN = 64
+"""
+    QOI_OP_RGB
+
+Full RGB chunk tag. The previous alpha is retained.
+"""
+const QOI_OP_RGB = 0xfe
+"""
+    QOI_OP_RGBA
+
+Full RGBA chunk tag.
+"""
+const QOI_OP_RGBA = 0xff
+"""
+    QOI_OP_MASK2
+
+Mask for the upper two bits of a QOI chunk tag.
+"""
+const QOI_OP_MASK2 = 0xc0
+"""
+    QOI_OP_INDEX
+
+Tag for a cached color with its slot in the low six bits.
+"""
+const QOI_OP_INDEX = 0x00
+"""
+    QOI_OP_DIFF
+
+Tag for three two-bit RGB differences.
+"""
+const QOI_OP_DIFF = 0x40
+"""
+    QOI_OP_LUMA
+
+Tag for a two-byte RGB difference based on the green delta.
+"""
+const QOI_OP_LUMA = 0x80
+"""
+    QOI_OP_RUN
+
+Tag for a one-based run of the preceding pixel.
+"""
+const QOI_OP_RUN = 0xc0
+"""
+    QOI_MAX_RUN
+
+Longest pixel run permitted in one QOI chunk.
+"""
+const QOI_MAX_RUN = 62
+"""
+    QOI_HEADER_BYTES
+
+Length in bytes of the QOI file header.
+"""
+const QOI_HEADER_BYTES = 14
+"""
+    QOI_END_MARKER
+
+Eight bytes that terminate a QOI stream after its final pixel chunk.
+"""
+const QOI_END_MARKER = (0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01)
+
+"""
+    wrap8(v::Int)
+
+Reduce an integer modulo 256 for QOI channel delta arithmetic.
+"""
 wrap8(v::Int) = UInt8(v & 0xff)
 
-"""Upstream `hash`: index slot for a straight RGBA pixel."""
+"""
+    qoiHash(r::UInt8, g::UInt8, b::UInt8, a::UInt8)
+
+Return the zero-based color-table slot for straight RGBA.
+"""
 function qoiHash(r::UInt8, g::UInt8, b::UInt8, a::UInt8)
-    return (Int(r) * 3 + Int(g) * 5 + Int(b) * 7 + Int(a) * 11) % 64
+    return (Int(r) * 3 + Int(g) * 5 + Int(b) * 7 + Int(a) * 11) % QOI_INDEX_LEN
 end
 
 """
-Upstream `srgbToLinear(value: uint8)`: float32 sRGB->linear, rounded
-away from zero into 0..255.
+    srgbToLinear(value::UInt8) -> UInt8
+
+Decode an sRGB byte with Float32 arithmetic and round to the nearest linear byte.
+Round ties away from zero.
 """
 function srgbToLinear(value::UInt8)
     c = Float32(Int(value)) / Float32(255)
-    # All Float32, as upstream (Nim float32 literals + powf).
     linear = if c <= Float32(0.04045)
         c / Float32(12.92)
     else
@@ -70,12 +134,43 @@ function srgbToLinear(value::UInt8)
     return UInt8(roundHalfAway(linear * Float32(255)))
 end
 
-"""Straight QOI RGBA -> encoded-sRGB premultiplied Image, respecting its transfer tag."""
+"""
+    qoi_pixel_count(width::Int, height::Int) -> Int
+
+Check positive dimensions and ensure both the QOI pixel count and the native
+array length for four bytes per pixel fit before multiplying.
+"""
+function qoi_pixel_count(width::Int,height::Int)
+    limit = min(Int64(0xffffffff),typemax(Int) ÷ 4)
+    width > 0 && height > 0 && width <= limit ÷ height ||
+        throw(ArgumentError("invalid QOI pixel count"))
+    return width * height
+end
+
+"""
+    qoi_data_pixels(qoi::Qoi) -> Int
+
+Return the validated pixel count for a raw QOI object's straight RGBA bytes.
+Reject invalid dimensions or an input buffer with a different length.
+"""
+function qoi_data_pixels(qoi::Qoi)
+    pixels = qoi_pixel_count(qoi.width,qoi.height)
+    length(qoi.data) == 4pixels || throw(ArgumentError("invalid QOI pixel data length"))
+    return pixels
+end
+
+"""
+    newImage(qoi::Qoi) -> Image
+
+Copy the straight RGBA source into an encoded-sRGB premultiplied image.
+Convert linear RGB to sRGB before premultiplying and preserve the alpha channel.
+"""
 function newImage(qoi::Qoi)
+    pixels = qoi_data_pixels(qoi)
     image = newImage(qoi.width, qoi.height)
     d = image.data
     s = qoi.data
-    for i in 0:(qoi.width * qoi.height - 1)
+    for i in 0:(pixels - 1)
         o = 4 * i
         r = s[o + 1]
         g = s[o + 2]
@@ -95,54 +190,50 @@ function newImage(qoi::Qoi)
     return image
 end
 
-"""Upstream `decodeQoi`: full QOI bitstream decode into straight RGBA."""
-function decodeQOI(data::Vector{UInt8})
-    length(data) <= 14 && throw(ArgumentError("Invalid QOI header"))
-    String(data[1:4]) != QOI_SIGNATURE && throw(ArgumentError("Invalid QOI header"))
+"""
+    decodeQOI(data::Vector{UInt8}) -> Qoi
 
-    be32(i::Int) = (Int(data[i]) << 24) | (Int(data[i + 1]) << 16) |
-        (Int(data[i + 2]) << 8) | Int(data[i + 3])
-    width = be32(5)
-    height = be32(9)
+Decode a complete QOI file into owned straight RGBA bytes. Reject a malformed
+header, truncated chunk, invalid end marker or incorrect pixel count with
+`ArgumentError`. The available chunks bound the output allocation.
+"""
+function decodeQOI(data::Vector{UInt8})
+    last_chunk = length(data) - length(QOI_END_MARKER)
+    last_chunk > QOI_HEADER_BYTES || throw(ArgumentError("missing QOI pixel data"))
+    width,height = decodeQOIDimensions(data)
     channels = Int(data[13])
     colorspace = Int(data[14])
-
     (channels in (3, 4) && colorspace in (0, 1)) || throw(ArgumentError("Invalid QOI header"))
-    (width <= 0 || height <= 0 || width > 0xffffffff ÷ height) &&
-        throw(ArgumentError("QOI is too large to decode"))
+    pixels = qoi_pixel_count(width,height)
+    cld(pixels,QOI_MAX_RUN) <= last_chunk - QOI_HEADER_BYTES ||
+        throw(ArgumentError("QOI stream is too short for its dimensions"))
+    all(i -> data[last_chunk+i] == QOI_END_MARKER[i],eachindex(QOI_END_MARKER)) ||
+        throw(ArgumentError("Invalid QOI padding"))
 
-    qoi = Qoi(width, height, channels, QoiColorspace(colorspace),
-        Vector{UInt8}(undef, 4 * width * height))
-    s = qoi.data
+    s = Vector{UInt8}(undef,4pixels)
 
-    # Upstream `var index: Index`: Nim zero-initializes local arrays, so
-    # every slot starts fully transparent (0,0,0,0) -- unlike the QOI
-    # reference implementation, which seeds slot 0 with alpha 255.
-    index = Array{NTuple{4,UInt8}}(undef, 64)
-    for i in 1:64
-        index[i] = (UInt8(0), UInt8(0), UInt8(0), UInt8(0))
-    end
-    p = 15 # 1-based bitstream start (upstream: 14)
-    n = length(data)
+    index = fill((0x00,0x00,0x00,0x00),QOI_INDEX_LEN)
+    p = QOI_HEADER_BYTES + 1
     run = 0
     r = UInt8(0); g = UInt8(0); b = UInt8(0); a = UInt8(255)
 
-    for dst in 0:(width * height - 1)
-        # Upstream 0-based `p > len - 8`; ours is 1-based.
-        if p - 1 > n - 8
-            throw(ArgumentError("Underrun of QOI decoder"))
-        end
+    # Each chunk checks the bytes it consumes before indexing, and the output
+    # offsets span exactly the allocated straight RGBA payload.
+    @inbounds for dst in 0:(pixels - 1)
         if run > 0
             run -= 1
         else
+            p <= last_chunk || throw(ArgumentError("Underrun of QOI decoder"))
             b0 = data[p]
             p += 1
             if b0 == QOI_OP_RGB
+                p + 2 <= last_chunk || throw(ArgumentError("Truncated QOI RGB chunk"))
                 r = data[p]
                 g = data[p + 1]
                 b = data[p + 2]
                 p += 3
             elseif b0 == QOI_OP_RGBA
+                p + 3 <= last_chunk || throw(ArgumentError("Truncated QOI RGBA chunk"))
                 r = data[p]
                 g = data[p + 1]
                 b = data[p + 2]
@@ -154,12 +245,11 @@ function decodeQOI(data::Vector{UInt8})
                     entry = index[Int(b0) + 1]
                     r, g, b, a = entry
                 elseif op == QOI_OP_DIFF
-                    # Wrapping uint8 arithmetic, as upstream (Nim uint8 ops
-                    # wrap; Julia's UInt8(negative Int) throws, so mask).
                     r += wrap8((Int(b0 >> 4) & 0x03) - 2)
                     g += wrap8((Int(b0 >> 2) & 0x03) - 2)
                     b += wrap8(Int(b0 & 0x03) - 2)
                 elseif op == QOI_OP_LUMA
+                    p <= last_chunk || throw(ArgumentError("Truncated QOI luma chunk"))
                     b1 = data[p]
                     vg = (Int(b0 & 0x3f) - 32)
                     r += wrap8(vg - 8 + Int((b1 >> 4) & 0x0f))
@@ -170,9 +260,6 @@ function decodeQOI(data::Vector{UInt8})
                     run = Int(b0 & 0x3f)
                 end
             end
-            # Upstream writes the index after every non-run-continued op,
-            # including RGB/RGBA and RUN (the run write is a no-op since px
-            # is unchanged and its slot already holds px).
             index[qoiHash(r, g, b, a) + 1] = (r, g, b, a)
         end
         o = 4 * dst
@@ -182,28 +269,41 @@ function decodeQOI(data::Vector{UInt8})
         s[o + 4] = a
     end
 
-    run == 0 && p+7 == n && data[p:end] == UInt8[0,0,0,0,0,0,0,1] ||
-        throw(ArgumentError("Invalid QOI padding or run"))
+    run == 0 && p == last_chunk + 1 || throw(ArgumentError("Invalid QOI pixel count"))
 
-    return qoi
+    return Qoi(width,height,channels,QoiColorspace(colorspace),s)
 end
 
-"""Upstream `decodeQoiDimensions`: header only (12 bytes minimum)."""
+"""
+    decodeQOIDimensions(data::Vector{UInt8}) -> Tuple{Int,Int}
+
+Read the width and height in pixels from the first 12 bytes. Reject a wrong
+signature, a shortened prefix or dimensions outside the native integer range.
+"""
 function decodeQOIDimensions(data::Vector{UInt8})
-    length(data) <= 12 && throw(ArgumentError("Invalid QOI header"))
+    length(data) < 12 && throw(ArgumentError("Invalid QOI header"))
     String(data[1:4]) != QOI_SIGNATURE && throw(ArgumentError("Invalid QOI header"))
-    be32(i::Int) = (Int(data[i]) << 24) | (Int(data[i + 1]) << 16) |
-        (Int(data[i + 2]) << 8) | Int(data[i + 3])
-    return (be32(5), be32(9))
+    # The two unsigned fields start at offsets 5 and 9 after the signature.
+    be32(i) = (UInt32(data[i]) << 24) | (UInt32(data[i + 1]) << 16) |
+        (UInt32(data[i + 2]) << 8) | UInt32(data[i + 3])
+    width,height = be32(5),be32(9)
+    0 < width <= typemax(Int) && 0 < height <= typemax(Int) ||
+        throw(ArgumentError("Invalid QOI dimensions"))
+    return Int(width),Int(height)
 end
 
-"""Upstream `encodeQoi(Qoi)`: straight RGBA pixels to the QOI file format."""
+"""
+    encodeQOI(qoi::Qoi) -> String
+
+Encode straight RGBA pixels as QOI bytes in a binary string. Reject invalid
+dimensions, pixel data length or channel metadata with `ArgumentError`.
+"""
 function encodeQOI(qoi::Qoi)
-    (qoi.width <= 0 || qoi.height <= 0 || qoi.width > 0xffffffff ÷ qoi.height) &&
-        throw(ArgumentError("QOI is too large to encode"))
+    pixels = qoi_data_pixels(qoi)
+    qoi.channels in (3,4) || throw(ArgumentError("Invalid QOI channel count"))
     out = Vector{UInt8}()
     append!(out, codeunits(QOI_SIGNATURE))
-    # & 0xff on every byte: the raw shifts exceed UInt8 for values >= 256.
+    # Truncate each shifted dimension to the byte written to the header.
     pushbe32(v::Int) = push!(out, UInt8((v >> 24) & 0xff),
         UInt8((v >> 16) & 0xff), UInt8((v >> 8) & 0xff), UInt8(v & 0xff))
     pushbe32(qoi.width)
@@ -212,14 +312,11 @@ function encodeQOI(qoi::Qoi)
     push!(out, UInt8(qoi.colorspace))
 
     s = qoi.data
-    index = Array{NTuple{4,UInt8}}(undef, 64)
-    for i in 1:64
-        index[i] = (UInt8(0), UInt8(0), UInt8(0), UInt8(0))
-    end
+    index = fill((0x00,0x00,0x00,0x00),QOI_INDEX_LEN)
     run = 0
     pr = UInt8(0); pg = UInt8(0); pb = UInt8(0); pa = UInt8(255)
 
-    for off in 0:(qoi.width * qoi.height - 1)
+    for off in 0:(pixels - 1)
         o = 4 * off
         r = s[o + 1]
         g = s[o + 2]
@@ -227,7 +324,7 @@ function encodeQOI(qoi::Qoi)
         a = s[o + 4]
         if r == pr && g == pg && b == pb && a == pa
             run += 1
-            if run == 62 || off == qoi.width * qoi.height - 1
+            if run == QOI_MAX_RUN || off == pixels - 1
                 push!(out, UInt8(QOI_OP_RUN | (run - 1)))
                 run = 0
             end
@@ -266,14 +363,15 @@ function encodeQOI(qoi::Qoi)
         end
     end
 
-    push!(out, zeros(UInt8, 7)...)
-    push!(out, 0x01)
+    append!(out,QOI_END_MARKER)
     return String(out)
 end
 
 """
+    encodeQOI(image::Image) -> String
+
 Encode an Image's premultiplied bytes as straight RGBA using the declared
-encoded-sRGB QOI tag; no implicit linearization or false Linear label.
+sRGB QOI tag. The result is a binary string.
 """
 function encodeQOI(image::Image)
     qoi = Qoi(image.width, image.height, 4, sRBG,

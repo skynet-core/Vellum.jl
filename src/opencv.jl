@@ -1,6 +1,11 @@
 import .NativeInterop: opencv_gray, opencv_version
 
-"""Verified OpenCV provider retained with the native outputs it can create."""
+"""
+    _OpenCVBridge
+
+A verified adapter and the OpenCV version it reports. Native outputs may
+outlive a facade call, so the originating library stays resident.
+"""
 struct _OpenCVBridge
     """Vellum ABI handle kept alive through allocated outputs."""
     library::NativeInterop.NativeLibrary
@@ -10,11 +15,21 @@ end
 
 """Resident providers indexed by canonical path and resolved request aliases."""
 const _opencv_bridges = Dict{String,_OpenCVBridge}()
-"""Verified handles supplied directly by advanced callers."""
-const _opencv_handles = Dict{Ptr{Cvoid},_OpenCVBridge}()
+"""
+    _opencv_handles
+
+Verified providers supplied directly by callers. Identity includes the
+optional entry table alongside the resident library handle.
+"""
+const _opencv_handles = IdDict{NativeInterop.NativeLibrary,_OpenCVBridge}()
 """Protect loading and publication of verified native providers."""
 const _opencv_lock = ReentrantLock()
-# Load the package on first use so importing Vellum does not open a native graphics stack.
+"""
+    _PackagedOpenCV
+
+An OpenCV C API provider with process-resident `core` and `imgproc` library
+handles and a `version` containing the major, minor and patch numbers.
+"""
 struct _PackagedOpenCV
     core::Ptr{Cvoid}
     imgproc::Ptr{Cvoid}
@@ -24,7 +39,12 @@ end
 """System OpenCV handles retained for the process when the platform lacks a packaged artifact."""
 const _system_cv = Ref{Union{Nothing,_PackagedOpenCV}}(nothing)
 
-"""Open the FreeBSD ports build of OpenCV 4 and verify the ABI major before publishing its handles."""
+"""
+    _system_opencv(core_name="libopencv_core.so", imgproc_name="libopencv_imgproc.so")
+
+Open the system core and image-processing libraries and require OpenCV major
+version 4. Close partially acquired handles on failure.
+"""
 function _system_opencv(core_name="libopencv_core.so",imgproc_name="libopencv_imgproc.so")
     core = Libdl.dlopen(core_name)
     imgproc = C_NULL
@@ -42,29 +62,44 @@ function _system_opencv(core_name="libopencv_core.so",imgproc_name="libopencv_im
     end
 end
 
-function _packaged_opencv()
+"""
+    opencv_provider()
+
+Load the optional OpenCV provider and return a handle for reuse through the
+`library` keyword of [`with_opencv`](@ref), [`opencv_invert!`](@ref) and
+[`opencv_gray`](@ref). The handle borrows process-resident libraries. It
+owns no image storage and requires no `close` call. Install `OpenCV_jll` in
+the application project, or use OpenCV 4 from ports on FreeBSD aarch64.
+Provider loading errors propagate.
+"""
+function opencv_provider()
     if Sys.isfreebsd() && Sys.ARCH===:aarch64
         return lock(_opencv_lock) do
             isnothing(_system_cv[]) && (_system_cv[] = _system_opencv())
             _system_cv[]
         end
     end
-    cv = _require_provider(Base.PkgId(Base.UUID("33b9d88c-85f9-5d73-bd91-4e2b95a9aa0b"),"OpenCV_jll"))
-    version = Base.pkgversion(cv)
-    return _PackagedOpenCV(cv.libopencv_core_handle, cv.libopencv_imgproc_handle,
-                           string(version.major, '.', version.minor, '.', version.patch))
+    _require_provider(Base.PkgId(Base.UUID("33b9d88c-85f9-5d73-bd91-4e2b95a9aa0b"),"OpenCV_jll"))
+    extension = Base.get_extension(@__MODULE__, :VellumOpenCVExt)
+    extension === nothing && error("OpenCV_jll loaded without VellumOpenCVExt")
+    return Base.invokelatest(() -> extension.provider())
 end
 
 """
-    _verify_opencv(library) -> _OpenCVBridge
+    _packaged_opencv()
+
+Resolve the default OpenCV provider for callers using the compatibility API.
+"""
+_packaged_opencv() = opencv_provider()
+
+"""
+    _verify_opencv(library::NativeInterop.NativeLibrary) -> _OpenCVBridge
 
 Read the version and check the facade's required entry points. A missing
 OpenCV provider or null version raises `ArgumentError`. Loader errors propagate.
 """
 function _verify_opencv(library::NativeInterop.NativeLibrary)
-    version_ptr = ccall(NativeInterop.symbol(library, :vtr_opencv_version), Cstring, ())
-    version_ptr == C_NULL && throw(ArgumentError("native bridge returned a null OpenCV version"))
-    version = unsafe_string(version_ptr)
+    version = NativeInterop.opencv_version(library)
     isempty(strip(version)) && throw(ArgumentError("native bridge has no OpenCV provider"))
     for name in (:vtr_borrow, :vtr_release, :vtr_invert, :vtr_rgb_to_bgr, :vtr_opencv_gray, :vtr_describe)
         NativeInterop.symbol(library, name)
@@ -72,17 +107,28 @@ function _verify_opencv(library::NativeInterop.NativeLibrary)
     return _OpenCVBridge(library, version)
 end
 
-"""Verify a caller-owned library once per resident handle."""
+"""
+    _opencv_bridge(library::NativeInterop.NativeLibrary)
+
+Verify the resident library and its entry table before caching this provider.
+"""
 function _opencv_bridge(library::NativeInterop.NativeLibrary)
     return lock(_opencv_lock) do
-        get!(_opencv_handles, library.handle) do
+        get!(_opencv_handles, library) do
             _verify_opencv(library)
         end
     end
 end
 
 """
-    _opencv_bridge(library) -> _OpenCVBridge
+    _opencv_bridge(library::_PackagedOpenCV)
+
+Use the existing provider and borrow its resident native handles.
+"""
+_opencv_bridge(library::_PackagedOpenCV) = library
+
+"""
+    _opencv_bridge(library)
 
 Resolve an explicit path or the configured default and open it lazily.
 Cache only compatible OpenCV providers. Close a newly opened handle if
@@ -91,7 +137,7 @@ validation fails. Missing and malformed paths raise `ArgumentError`.
 function _opencv_bridge(library)
     path = library === nothing ? get(ENV, "VELLUM_INTEROP_LIBRARY", nothing) : library
     path === nothing && return _packaged_opencv()
-    path isa AbstractString || throw(ArgumentError("library must be a path or NativeLibrary"))
+    path isa AbstractString || throw(ArgumentError("library must be a path, NativeLibrary or OpenCV provider"))
     request = isabspath(path) ? String(path) : abspath(path)
     return lock(_opencv_lock) do
         cached = get(_opencv_bridges, request, nothing)
@@ -119,14 +165,19 @@ end
 """
     opencv_version(; library=nothing) -> String
 
-Return the real provider's version. Set `library` to a bridge path or a
-loaded native library. The default uses the OpenCV package artifact. Set
+Return the real provider's version. Set `library` to a provider handle, bridge
+path or loaded native library. The default uses the OpenCV package artifact. Set
 `VELLUM_INTEROP_LIBRARY` to select a compatible custom bridge. Loading is lazy. Missing, incompatible and
 provider-free bridges raise an error.
 """
 opencv_version(; library=nothing) = _opencv_bridge(library).version
 
-"""A task-bound, callback-scoped native view; its fields are implementation details."""
+"""
+    _OpenCVView
+
+A borrowed OpenCV handle tied to one Julia task and callback scope. The
+view's `writable` and `active` flags govern permitted access.
+"""
 mutable struct _OpenCVView{H}
     """Native borrowed handle, valid only while the callback runs."""
     handle::H
@@ -138,14 +189,23 @@ mutable struct _OpenCVView{H}
     active::Bool
 end
 
-"""Reject views used outside their callback or from another task."""
+"""
+    _opencv_active(view::_OpenCVView)
+
+Require an active view on its owning task. Otherwise raise `ArgumentError`.
+"""
 function _opencv_active(view::_OpenCVView)
     view.active && view.task === current_task() ||
         throw(ArgumentError("OpenCV view is outside its owning task or scope"))
     nothing
 end
 
-"""Validate a zero-based ROI and return a storage view without copying."""
+"""
+    _opencv_region(source::ImageStorage.PixelBuffer, roi)
+
+Borrow a zero-based `(x,y,width,height)` view without copying pixels.
+`nothing` selects the entire source. Invalid bounds raise `ArgumentError`.
+"""
 function _opencv_region(source::ImageStorage.PixelBuffer, roi)
     m = ImageStorage.image_metadata(source)
     region = roi === nothing ? (0, 0, m.width, m.height) : roi
@@ -155,7 +215,12 @@ function _opencv_region(source::ImageStorage.PixelBuffer, roi)
     return ImageStorage.buffer_view(source, map(Int, region))
 end
 
-"""Check native OpenCV layout, dimensions, and final accessible row pitch."""
+"""
+    _opencv_compatible(buffer::ImageStorage.PixelBuffer)
+
+Check that a borrowed BGR8 sRGB region has a three-byte pixel stride,
+C-compatible dimensions and sufficient backing bytes for every row pitch.
+"""
 function _opencv_compatible(buffer::ImageStorage.PixelBuffer)
     d = buffer.descriptor
     m = d.metadata
@@ -166,12 +231,14 @@ function _opencv_compatible(buffer::ImageStorage.PixelBuffer)
 end
 
 """
-    with_opencv(f, buffer; roi=nothing, access=:read, library=nothing)
+    with_opencv(f::Function, buffer::ImageStorage.PixelBuffer; roi=nothing, access=:read, library=nothing)
 
 Borrow BGR8 sRGB pixels without copying and return the result of `f`.
 The optional ROI is zero-based `(x, y, width, height)`.
 Use the view in the owning task during the callback. Closing a write
 lease invalidates the region once, including when `f` throws.
+Pass a handle from [`opencv_provider`](@ref) to select the packaged or system
+provider explicitly.
 Invalid regions, unsupported layouts, conflicting leases and provider
 errors propagate before a callback can use the view.
 """
@@ -186,7 +253,7 @@ function with_opencv(f::Function, buffer::ImageStorage.PixelBuffer;
 end
 
 """
-    _with_opencv(f, region, access, bridge)
+    _with_opencv(f, region, access, bridge::_OpenCVBridge)
 
 Run a callback under an independent storage lease on a validated BGR
 region. The task-scoped view closes before releasing the native handle
@@ -211,67 +278,34 @@ function _with_opencv(f, region, access, bridge::_OpenCVBridge)
     end
 end
 
+"""
+    _with_packaged_opencv
+
+Run a callback with a scoped matrix for a packaged or system C API provider.
+The provider supplies the implementation on the applicable platform.
+"""
+function _with_packaged_opencv end
+
+"""
+    _with_opencv(f, region, access, cv::_PackagedOpenCV)
+
+Pass the borrowed region to the optional provider. Enter its current method
+world because the compatibility API can load the extension on this call.
+"""
 function _with_opencv(f, region, access, cv::_PackagedOpenCV)
-    ImageStorage.with_pixels(region;access) do lease
-        view = _OpenCVView((;cv,lease),current_task(),access === :write,true)
-        try
-            f(view)
-        finally
-            view.active = false
-        end
-    end
+    return Base.invokelatest(_with_packaged_opencv, f, region, access, cv)
 end
 
-# A CvMat header borrows the leased pixels. cvReleaseMat frees the header alone.
-function _opencv_mat(f, cv, lease)
-    d = lease.buffer.descriptor
-    channels = ImageStorage.channels(d.metadata.format)
-    typecode = (channels-1) << 3  # CV_MAKETYPE(CV_8U, channels)
-    header = ccall(Libdl.dlsym(cv.core,:cvCreateMatHeader),Ptr{Cvoid},(Cint,Cint,Cint),
-                   d.metadata.height,d.metadata.width,typecode)
-    header == C_NULL && error("OpenCV could not allocate a matrix header")
-    try
-        GC.@preserve lease begin
-            ccall(Libdl.dlsym(cv.core,:cvSetData),Cvoid,(Ptr{Cvoid},Ptr{UInt8},Cint),
-                  header,ImageStorage.lease_pointer(lease),d.row_stride)
-            return f(header)
-        end
-    finally
-        ccall(Libdl.dlsym(cv.core,:cvReleaseMat),Cvoid,(Ref{Ptr{Cvoid}},),Ref(header))
-    end
+@static if Sys.isfreebsd() && Sys.ARCH === :aarch64
+    include("../ext/opencv/operations.jl")
 end
 
-function opencv_invert!(view::_OpenCVView{<:NamedTuple})
-    _opencv_active(view)
-    view.writable || throw(ArgumentError("OpenCV view is read-only"))
-    cv, lease = view.handle
-    _opencv_mat(cv,lease) do input
-        ccall(Libdl.dlsym(cv.core,:cvNot),Cvoid,(Ptr{Cvoid},Ptr{Cvoid}),input,input)
-    end
-end
+"""
+    opencv_invert!(view::_OpenCVView)
 
-function opencv_gray(view::_OpenCVView{<:NamedTuple})
-    _opencv_active(view)
-    cv, lease = view.handle
-    m = lease.buffer.descriptor.metadata
-    result = ImageStorage.allocate_buffer(m.width,m.height;format=:gray8,alpha=:none)
-    try
-        _opencv_mat(cv,lease) do input
-            ImageStorage.with_pixels(result;access=:write) do output
-                _opencv_mat(cv,output) do target
-                    ccall(Libdl.dlsym(cv.imgproc,:cvCvtColor),Cvoid,(Ptr{Cvoid},Ptr{Cvoid},Cint),
-                          input,target,6)  # COLOR_BGR2GRAY
-                end
-            end
-        end
-        return (buffer=result, report=ImageStorage.CopyReport(m.width*m.height,(:opencv_gray,)))
-    catch
-        close(result)
-        rethrow()
-    end
-end
-
-"""Invert an active writable BGR region in place and return `nothing`. Errors propagate from the lease and OpenCV."""
+Invert the active writable BGR region in place. Lease and provider errors
+propagate. Return `nothing` on success.
+"""
 function opencv_invert!(view::_OpenCVView)
     _opencv_active(view)
     view.writable || throw(ArgumentError("OpenCV view is read-only"))
@@ -280,7 +314,7 @@ function opencv_invert!(view::_OpenCVView)
 end
 
 """
-    opencv_invert!(source; roi=nothing, library=nothing) -> Nothing
+    opencv_invert!(source::ImageStorage.PixelBuffer; roi=nothing, library=nothing) -> Nothing
 
 Invert a BGR8 region under one scoped write lease. The ROI is zero-based.
 Unsupported layouts, storage conflicts and provider errors propagate.
@@ -291,23 +325,34 @@ function opencv_invert!(source::ImageStorage.PixelBuffer; roi=nothing, library=n
     end
 end
 
-"""Allocate independent Gray8 output from an active OpenCV view. Returns a buffer and payload report. Close the buffer when finished."""
+"""
+    opencv_gray(view::_OpenCVView)
+
+Read the active view into an independently owned Gray8 buffer with a payload
+report. The caller closes the returned buffer. Lease and provider errors propagate.
+"""
 function opencv_gray(view::_OpenCVView)
     _opencv_active(view)
     NativeInterop.opencv_gray(view.handle)
 end
 
 """
-    _opencv_bgr(region, bridge, matte, budget_bytes)
+    _opencv_bgr(region, ::_PackagedOpenCV, matte, budget_bytes)
 
-Convert the selected region to independently owned packed BGR8 and
-return its payload report. Tight sRGB RGB8 uses the existing native
-channel swap. Other layout, alpha and color conversions use ImageStorage.
-The remaining output budget applies before either allocation.
+Convert the selected region through ImageStorage. Return the independently
+owned packed BGR8 buffer and payload report. A matte in destination sRGB
+is required when dropping alpha. Reject allocations over `budget_bytes`.
 """
 _opencv_bgr(region, ::_PackagedOpenCV, matte, budget_bytes) =
     ImageStorage.convert_buffer(region;format=:bgr8,alpha=:none,color_space=:srgb,matte,budget_bytes)
 
+"""
+    _opencv_bgr(region, bridge::_OpenCVBridge, matte, budget_bytes)
+
+Convert to an independently owned packed BGR8 buffer under the remaining
+payload budget. Use the verified native channel swap for RGB8 with tight
+pixels and account for a row repack in the copy report.
+"""
 function _opencv_bgr(region, bridge::_OpenCVBridge, matte, budget_bytes)
     d = region.descriptor
     m = d.metadata
@@ -333,8 +378,8 @@ function _opencv_bgr(region, bridge::_OpenCVBridge, matte, budget_bytes)
 end
 
 """
-    opencv_gray(source; roi=nothing, library=nothing, copy_policy=:forbid,
-                matte=nothing, budget_bytes=typemax(Int))
+    opencv_gray(source::ImageStorage.PixelBuffer; roi=nothing, library=nothing,
+                copy_policy=:forbid, matte=nothing, budget_bytes=typemax(Int))
 
 Return `(buffer, report)` with an independently owned Gray8 buffer. Borrow
 eligible BGR input, or use `:allow` for an explicit conversion of the ROI
@@ -375,7 +420,7 @@ function opencv_gray(source::ImageStorage.PixelBuffer; roi=nothing, library=noth
 end
 
 """
-    opencv_gray(source::Image; copy_policy, matte, roi, budget_bytes, library)
+    opencv_gray(source::Image; kwargs...)
 
 Read a premultiplied RGBA image and return independent Gray8 storage.
 Choose `copy_policy=:allow` and an explicit sRGB matte. ROI and budget have

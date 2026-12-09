@@ -1,59 +1,94 @@
-# ---------- fontformats/opentype (T009) ----------
-# Upstream: pixie/fontformats/opentype.nim (30bb510). Ported subset (D015):
-# table directory, cmap (Windows platform 3, formats 4 and 12), head, hhea,
-# maxp, hmtx, name, OS/2, loca (format 0/1), glyf (simple + composite
-# glyphs), kern (version 0), GPOS (pair-position format 1/2 via lookup
-# type 2), post. NOT ported: CFF outlines (L864-1770), OpenType
-# collections (parseOpenTypeCollection), GPOS script/feature lists (the
-# upstream only parses the lookup list).
-#
-# Conventions:
-# - Big-endian reads throughout (OpenType), 1-based byte positions;
-#   `_eof(b, last)` fails when the last byte index exceeds the buffer.
-# - Upstream `PixieError` maps to `ArgumentError`; upstream messages are
-#   kept verbatim ("Unexpected error reading font data, EOF",
-#   "Unsupported font <what>", "Missing required font table: <tag>").
-# - Glyph outlines are cached in `glyphPaths` with the upstream Y-flip
-#   applied once at cache fill; the typeface-level `getGlyphPath` copies
-#   them out (`addPath`) before callers transform them.
+# ---------- OpenType ----------
+# The parser supports TrueType outlines, Windows cmap formats 4 and 12,
+# horizontal metrics, names, legacy kerning, and GPOS pair positioning.
+# Table values are big-endian. Cached glyph outlines already have their
+# Y axis flipped. The typeface API returns copies for callers to transform.
 
 include("../text/preparation.jl")
 
+"""
+    _otEofMsg
+
+Diagnostic shared by the OpenType readers when the byte buffer ends early.
+"""
 const _otEofMsg = "Unexpected error reading font data, EOF"
 
+"""
+    _otEof(buf::Vector{UInt8}, last::Int)
+
+Require the last byte of a read to be present. Raise `ArgumentError` on truncation.
+"""
 function _otEof(buf::Vector{UInt8}, last::Int)
     last > length(buf) && throw(ArgumentError(_otEofMsg))
     return nothing
 end
 
+"""
+    _otUnsupported(what::String)
+
+Raise `ArgumentError` for an unsupported OpenType table or field.
+"""
 function _otUnsupported(what::String)
     throw(ArgumentError("Unsupported font $what"))
     return nothing
 end
 
+"""
+    _u8(buf::Vector{UInt8}, p::Int)
+
+Read one unsigned byte at a one-based offset as an Int.
+"""
 _u8(buf::Vector{UInt8}, p::Int) = Int(buf[p])
+"""
+    _i8(buf::Vector{UInt8}, p::Int)
+
+Read one signed byte at a one-based offset as an Int.
+"""
 _i8(buf::Vector{UInt8}, p::Int) = Int(buf[p]) - (buf[p] >> 7 != 0 ? 256 : 0)
+"""
+    _u16(buf::Vector{UInt8}, p::Int)
+
+Read an unsigned 16-bit big-endian field.
+"""
 function _u16(buf::Vector{UInt8}, p::Int)
     _otEof(buf, p + 1)
     return Int(buf[p]) << 8 | Int(buf[p + 1])
 end
+"""
+    _i16(buf::Vector{UInt8}, p::Int)
+
+Read a signed 16-bit big-endian field.
+"""
 function _i16(buf::Vector{UInt8}, p::Int)
     v = _u16(buf, p)
     return v - (v >> 15 != 0 ? 65536 : 0)
 end
+"""
+    _u32(buf::Vector{UInt8}, p::Int)
+
+Read an unsigned 32-bit big-endian field as an Int.
+"""
 function _u32(buf::Vector{UInt8}, p::Int)
     _otEof(buf, p + 3)
     return Int(buf[p]) << 24 | Int(buf[p + 1]) << 16 |
         Int(buf[p + 2]) << 8 | Int(buf[p + 3])
 end
+"""
+    _u16seq(buf::Vector{UInt8}, p::Int, count::Int)
+
+Return owned big-endian 16-bit values after charging the parse budget.
+"""
 function _u16seq(buf::Vector{UInt8}, p::Int, count::Int)
     _fontWork!(Int128(count)*16)
     _otEof(buf, p + 2 * count - 1)
     return Int[_u16(buf, p + 2 * i) for i in 0:(count - 1)]
 end
 
-"""Upstream `readVersion16Dot16` (major/minor decimal digits from a 16.16
-fixed value; invalid digit patterns are unsupported)."""
+"""
+    _otVersion16Dot16(buf::Vector{UInt8}, p::Int)
+
+Read major and minor version digits from a 16.16 fixed-point field.
+"""
 function _otVersion16Dot16(buf::Vector{UInt8}, p::Int)
     _otEof(buf, p + 3)
     data = _u32(buf, p)
@@ -63,23 +98,38 @@ function _otVersion16Dot16(buf::Vector{UInt8}, p::Int)
     return (major, minor)
 end
 
-"""Upstream `readFixed16`: 2.14 fixed point scaled to 1/16384."""
+"""`readFixed16`: 2.14 fixed point scaled to 1/16384."""
 _otFixed16(buf::Vector{UInt8}, p::Int) =
     Float32(_i16(buf, p)) / Float32(16384)
 
 # ---------- tables ----------
 
+"""
+    OtcCmap
+
+Character-to-glyph mapping in which keys are Unicode code points and values are zero-based glyph IDs.
+"""
 struct OtcCmap
     version::Int
     numTables::Int
     runeToGlyphId::Dict{UInt32,UInt16}
 end
 
+"""
+    OtcHead
+
+Font units per em and the format selector for short or long glyph offsets.
+"""
 struct OtcHead
     unitsPerEm::Int
     indexToLocFormat::Int
 end
 
+"""
+    OtcHhea
+
+Horizontal ascender, descender and line gap in font units, with the number of full horizontal metrics.
+"""
 struct OtcHhea
     ascender::Int
     descender::Int
@@ -87,22 +137,40 @@ struct OtcHhea
     numberOfHMetrics::Int
 end
 
+"""
+    OtcMaxp
+
+Glyph count extracted from a supported maximum profile table.
+"""
 struct OtcMaxp
     numGlyphs::Int
 end
 
+"""
+    OtcHmtx
+
+Full advance and bearing records followed by bearing-only glyphs. The advance of the last full record applies to all trailing glyphs.
+"""
 struct OtcHmtx
     advanceWidths::Vector{Int} # first numberOfHMetrics glyphs
     lsbHead::Vector{Int}
     lsbTail::Vector{Int}
 end
 
+"""
+    OtcName
+
+Name records in file order as name ID, language ID and decoded text.
+"""
 struct OtcName
-    # (nameID, languageID, text) records in file order (all platforms;
-    # platform 3/encoding 1 records are UTF-16BE-decoded, as upstream).
     records::Vector{Tuple{Int,Int,String}}
 end
 
+"""
+    OtcOS2
+
+OS/2 table version and strikeout and cap-height metrics in font units.
+"""
 struct OtcOS2
     version::Int
     yStrikeoutSize::Int
@@ -110,23 +178,48 @@ struct OtcOS2
     sCapHeight::Int
 end
 
+"""
+    OtcPost
+
+PostScript underline position and thickness in font units.
+"""
 struct OtcPost
     underlinePosition::Int
     underlineThickness::Int
 end
 
+"""
+    OtcLoca
+
+One zero-based byte offset per glyph relative to the glyph table.
+"""
 struct OtcLoca
     offsets::Vector{UInt32}
 end
 
+"""
+    OtcGlyf
+
+One absolute zero-based source byte offset per glyph.
+"""
 struct OtcGlyf
     offsets::Vector{UInt32}
 end
 
+"""
+    OtcKern
+
+Legacy horizontal advance adjustments keyed by pairs of glyph IDs.
+"""
 struct OtcKern
     kerningPairs::Dict{Tuple{UInt16,UInt16},Float32}
 end
 
+"""
+    OtcPairPos
+
+Pair positioning in font units, with coverage and either explicit glyph pairs or class maps.
+"""
 struct OtcPairPos
     posFormat::Int
     coveredGlyphs::Set{UInt16}
@@ -136,10 +229,20 @@ struct OtcPairPos
     classPairAdjustments::Dict{Tuple{UInt16,UInt16},Int}
 end
 
+"""
+    OtcGpos
+
+Pair-positioning subtables in lookup order.
+"""
 struct OtcGpos
     pairPosTables::Vector{OtcPairPos}
 end
 
+"""
+    OtcOpenType
+
+Parsed TrueType face backed by the supplied bytes. Table offsets are zero-based. Cached outlines are stored with the rasterizer Y axis.
+"""
 mutable struct OtcOpenType
     buf::Vector{UInt8}
     tables::Dict{String,Tuple{Int,Int}} # tag -> (offset, length), 0-based
@@ -158,7 +261,6 @@ mutable struct OtcOpenType
     glyphPaths::Dict{UInt32,Path}
 end
 
-# ---------- table parsers (upstream offsets are 0-based) ----------
 
 function _otParseCmap(buf::Vector{UInt8}, off::Int)
     _fontWork!(4096)
@@ -172,7 +274,7 @@ function _otParseCmap(buf::Vector{UInt8}, off::Int)
         platformID = _u16(buf, i)
         off32 = _u32(buf, i + 4)
         i += 8
-        platformID == 3 || continue # Windows only (upstream: other TODOs)
+        platformID == 3 || continue
         s = off + off32 # 1-based subtable start
         _otEof(buf, s + 1)
         format = _u16(buf, s)
@@ -289,19 +391,30 @@ function _otParseHhea(buf::Vector{UInt8}, off::Int)
     return OtcHhea(ascender, descender, lineGap, numberOfHMetrics)
 end
 
+"""
+    _otParseMaxp(buf::Vector{UInt8}, off::Int)
+
+Read a six-byte version 0.5 header or a full version 1.0 maximum profile.
+"""
 function _otParseMaxp(buf::Vector{UInt8}, off::Int)
-    _otEof(buf, off + 31)
+    _otEof(buf, off + 5)
     (major, minor) = _otVersion16Dot16(buf, off)
     numGlyphs = _u16(buf, off + 4)
     if (major, minor) == (0, 5)
         return OtcMaxp(numGlyphs)
     end
     if (major, minor) == (1, 0)
+        _otEof(buf, off + 31)
         return OtcMaxp(numGlyphs)
     end
     _otUnsupported("Maxp version")
 end
 
+"""
+    _otParseHmtx(buf::Vector{UInt8}, off::Int, hhea::OtcHhea, maxp::OtcMaxp)
+
+Read full metrics and trailing left bearings from the declared glyph and metric counts.
+"""
 function _otParseHmtx(buf::Vector{UInt8}, off::Int,
     hhea::OtcHhea, maxp::OtcMaxp)
     n = maxp.numGlyphs
@@ -324,6 +437,11 @@ function _otParseHmtx(buf::Vector{UInt8}, off::Int,
     return OtcHmtx(advanceWidths, lsbHead, lsbTail)
 end
 
+"""
+    _otParseName(buf::Vector{UInt8}, off::Int)
+
+Read format-zero name records. Decode Unicode and supported Windows records as UTF-16BE within their declared spans.
+"""
 function _otParseName(buf::Vector{UInt8}, off::Int)
     _otEof(buf, off + 5)
     _u16(buf, off) != 0 && _otUnsupported("Name format")
@@ -344,9 +462,8 @@ function _otParseName(buf::Vector{UInt8}, off::Int)
         p = off + stringOffset + recOff
         _otEof(buf, p + len - 1)
         text = String(buf[p:(p + len - 1)])
-        if platformID == 3 && encodingID == 1 && languageID == 1033
-            # Keep the legacy U+25A1 replacement, but never read outside this
-            # record or consume a non-surrogate following an unpaired high one.
+        if platformID == 0 || (platformID == 3 && encodingID in (0, 1, 10))
+            # Decode each UTF-16BE record within its declared byte extent.
             cps = Vector{UInt32}()
             q = p
             while q + 1 <= p + len - 1
@@ -440,7 +557,7 @@ function _otParseKern(buf::Vector{UInt8}, off::Int)
             end
         end
     elseif version == 1
-        discard = nothing # Mac format: upstream skips it
+        discard = nothing
     else
         _otUnsupported("Kern version")
     end
@@ -484,8 +601,7 @@ function _otParseCoverage(buf::Vector{UInt8}, off::Int)
     return covered
 end
 
-"""Upstream `parseValueRecord`: only xAdvance is consumed by the port;
-the full record is skipped by its value-format size."""
+"""Read xAdvance from a GPOS value record and skip the other fields."""
 function _otParseValueRecordXAdvance(buf::Vector{UInt8}, off::Int,
     valueFormat::Int)
     _otEof(buf, off + _otValueFormatSize(valueFormat) - 1)
@@ -655,9 +771,6 @@ function _otParseGpos(buf::Vector{UInt8}, off::Int)
     elseif minorVersion != 0
         _otUnsupported("Gpos minor version")
     end
-    # Upstream offsets are PARENT-relative: lookup offsets are relative to
-    # the lookup-list start, subtable offsets to their lookup start, and
-    # pairPos internals to the pairPos start.
     ll = off + lookupListOffset
     _otEof(buf, ll + 1)
     lookupCount = _u16(buf, ll)
@@ -683,7 +796,7 @@ end
 
 function _otParsePost(buf::Vector{UInt8}, off::Int)
     _otEof(buf, off + 13)
-    _otVersion16Dot16(buf, off) # validates the 16.16 nibbles, as upstream
+    _otVersion16Dot16(buf, off)
     underlinePosition = _i16(buf, off + 8)
     underlineThickness = _i16(buf, off + 10)
     return OtcPost(underlinePosition, underlineThickness)
@@ -709,8 +822,6 @@ function _otParseGlyphPath(buf::Vector{UInt8}, i0::Int,
     i += instructionLength
     numPoints = endPts[end] + 1
     _fontWork!(Int128(numPoints)*128+Int128(numberOfContours)*512)
-    # Upstream walks `while point < numPoints`; REPEAT can overshoot, and
-    # the X/Y loops below then hit the "point out of bounds" guard.
     flags = Vector{Int}()
     point = 0
     while point < numPoints
@@ -772,15 +883,11 @@ function _otParseGlyphPath(buf::Vector{UInt8}, i0::Int,
     end
     startIdx = 1
     for c in 1:numberOfContours
-        # endPts are 0-based; upstream slices points[startIdx .. endIdx]
-        # inclusive, so the 1-based stop is endPts[c] + 1.
         endIdx = endPts[c] + 1
         contourX = xs[startIdx:(endIdx)]
         contourY = ys[startIdx:(endIdx)]
         contourOn = on[startIdx:(endIdx)]
         startIdx = endIdx + 1
-        # Upstream walks (curr, next) with wrap-around; the first segment
-        # decides the moveTo target.
         n = length(contourX)
         x0 = contourX[n]; y0 = contourY[n]; o0 = contourOn[n]
         x1 = contourX[1]; y1 = contourY[1]; o1 = contourOn[1]
@@ -792,10 +899,6 @@ function _otParseGlyphPath(buf::Vector{UInt8}, i0::Int,
             moveTo(result, (x0 + x1) / Float32(2), (y0 + y1) / Float32(2))
         end
         for pt in 1:n
-            # Upstream reassigns `curr = next` then branches on `curr`, so
-            # the on-curve segment targets the CURRENT point (px,py) and the
-            # quadratic control is current with endpoint at next (or its
-            # midpoint when next is off-curve).
             px = contourX[pt]; py = contourY[pt]; po = contourOn[pt]
             nx = contourX[pt % n + 1]; ny = contourY[pt % n + 1]
             no = contourOn[pt % n + 1]
@@ -815,6 +918,11 @@ function _otParseGlyphPath(buf::Vector{UInt8}, i0::Int,
     return result
 end
 
+"""
+    _otParseCompositeGlyph(ot::OtcOpenType, i0::Int, recursionDepth::Int)
+
+Append recursively parsed component contours with their F2DOT14 transforms. Apply the component matrix to offsets marked as scaled.
+"""
 function _otParseCompositeGlyph(ot::OtcOpenType, i0::Int,
     recursionDepth::Int)
     buf = ot.buf
@@ -859,15 +967,18 @@ function _otParseCompositeGlyph(ot::OtcOpenType, i0::Int,
         elseif (flags & 0b10000000) != 0 # WE_HAVE_A_TWO_BY_TWO
             _otEof(buf, i + 7)
             xScale = _otFixed16(buf, i)
-            scale10 = _otFixed16(buf, i + 2)
-            scale01 = _otFixed16(buf, i + 4)
+            scale01 = _otFixed16(buf, i + 2)
+            scale10 = _otFixed16(buf, i + 4)
             yScale = _otFixed16(buf, i + 6)
             i += 8
         end
+        if (flags & 0x1802) == 0x0802
+            dx,dy = xScale * dx + scale10 * dy, scale01 * dx + yScale * dy
+        end
         subPath = _otParseGlyfGlyph(ot, UInt16(glyphId), recursionDepth + 1)
         _fontWork!(Int128(length(subPath.commands))*16)
-        transform(subPath, Mat3((xScale, scale10, Float32(0),
-            scale01, yScale, Float32(0), dx, dy, Float32(1))))
+        transform(subPath, Mat3((xScale, scale01, Float32(0),
+            scale10, yScale, Float32(0), dx, dy, Float32(1))))
         addPath(result, subPath)
         moreComponents = (flags & 0b100000) != 0
     end
@@ -901,7 +1012,7 @@ end
 # ---------- entry point ----------
 
 """
-Parse an OpenType/TTF buffer (upstream `parseOpenType`). Required tables:
+Parse an OpenType/TTF buffer. Required tables:
 cmap, head, hhea, maxp, hmtx, name, OS/2, post; outlines via glyf+loca
 (CFF-only fonts raise "Unsupported font CFF outlines" — D015).
 """
@@ -959,14 +1070,17 @@ end
 # ---------- consumers ----------
 
 _otGlyphId(ot::OtcOpenType, rune::UInt32) =
-    get(ot.cmap.runeToGlyphId, rune, 0)
+    get(ot.cmap.runeToGlyphId, rune, UInt16(0))
 
-"""Upstream `hasGlyph`."""
+"""Return whether the character map contains the code point."""
 hasGlyph(ot::OtcOpenType, rune::UInt32) =
     haskey(ot.cmap.runeToGlyphId, rune)
 
-"""Upstream `getGlyphPath` (cached in the table; the flip is applied once
-at cache fill). Callers copy it out (`addPath`) before transforming."""
+"""
+    getGlyphPath(ot::OtcOpenType, rune::UInt32)
+
+Return the cached outline in rasterizer coordinates. An unmapped code point selects glyph zero. Copy the path before mutation.
+"""
 function getGlyphPath(ot::OtcOpenType, rune::UInt32)
     if !haskey(ot.glyphPaths, rune)
         path = _otParseGlyfGlyph(ot, _otGlyphId(ot, rune))
@@ -976,7 +1090,11 @@ function getGlyphPath(ot::OtcOpenType, rune::UInt32)
     return ot.glyphPaths[rune]
 end
 
-"""Upstream `getAdvance` (hmtx; out-of-range glyphs use the last metric)."""
+"""
+    getAdvance(ot::OtcOpenType, rune::UInt32)
+
+Return the horizontal advance in font units. Trailing glyphs use the last full metric.
+"""
 function getAdvance(ot::OtcOpenType, rune::UInt32)
     glyphId = Int(_otGlyphId(ot, rune))
     if glyphId < length(ot.hmtx.advanceWidths)
@@ -985,22 +1103,24 @@ function getAdvance(ot::OtcOpenType, rune::UInt32)
     return Float32(ot.hmtx.advanceWidths[end])
 end
 
-"""Upstream `getLeftSideBearing`."""
+"""
+    getLeftSideBearing(ot::OtcOpenType, rune::UInt32)
+
+Return the glyph bearing in font units, including the compact trailing table.
+"""
 function getLeftSideBearing(ot::OtcOpenType, rune::UInt32)
     glyphId = Int(_otGlyphId(ot, rune))
     if glyphId < length(ot.hmtx.lsbHead)
         return Float32(ot.hmtx.lsbHead[glyphId + 1])
     end
     index = glyphId - length(ot.hmtx.lsbHead)
-    # Upstream (opentype.nim getLeftSideBearing) guards with `index > 0`,
-    # so the first trailing glyph returns 0.
-    if index > 0 && index < length(ot.hmtx.lsbTail)
+    if 0 <= index < length(ot.hmtx.lsbTail)
         return Float32(ot.hmtx.lsbTail[index + 1])
     end
     return Float32(0)
 end
 
-"""Upstream `getKerningAdjustment` (GPOS pair-position first, then the
+"""`getKerningAdjustment` (GPOS pair-position first, then the
 legacy kern table; font units)."""
 function getKerningAdjustment(ot::OtcOpenType, left::UInt32, right::UInt32)
     if !haskey(ot.cmap.runeToGlyphId, left) ||
@@ -1027,17 +1147,19 @@ function getKerningAdjustment(ot::OtcOpenType, left::UInt32, right::UInt32)
         return Float32(0)
     end
     if ot.kern !== nothing
-        return get(ot.kern.kerningPairs, (leftGlyphId, rightGlyphId), 0)
+        return get(ot.kern.kerningPairs, (leftGlyphId, rightGlyphId), 0f0)
     end
     return Float32(0)
 end
 
-"""Upstream `isCCW`: `opentype.cff == nil` — true for glyf fonts (the
-upstream comment contradicts its code; the code is pinned). computePaths
-passes this straight to `rect`'s `clockwise` argument."""
+"""Return true for fonts with TrueType glyph outlines."""
 isCCW(ot::OtcOpenType) = ot.glyf !== nothing
 
-"""Upstream `fullName`: name record 6 in language 1033, first match."""
+"""
+    fullName(ot::OtcOpenType)
+
+Read the first US-English full-name record or return an empty string.
+"""
 function fullName(ot::OtcOpenType)
     for (nameID, languageID, text) in ot.name.records
         nameID == 6 && languageID == 1033 && return text

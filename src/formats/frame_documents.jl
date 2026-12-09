@@ -27,15 +27,16 @@ overflow Float32 before opening the destination.
 """
 function _document_path(path::PathData)
     result = newPath()
-    for (kind, coordinates...) in path.commands
-        if kind === :move
-            moveTo(result, coordinates...)
-        elseif kind === :line
-            lineTo(result, coordinates...)
-        elseif kind === :quad
-            quadraticCurveTo(result, coordinates...)
-        elseif kind === :cubic
-            bezierCurveTo(result, coordinates...)
+    for cmd in path._commands
+        op = cmd.opcode
+        if op == Int32(1)
+            moveTo(result, cmd.a[1], cmd.a[2])
+        elseif op == Int32(2)
+            lineTo(result, cmd.a[1], cmd.a[2])
+        elseif op == Int32(3)
+            quadraticCurveTo(result, cmd.a[1], cmd.a[2], cmd.b[1], cmd.b[2])
+        elseif op == Int32(4)
+            bezierCurveTo(result, cmd.a[1], cmd.a[2], cmd.b[1], cmd.b[2], cmd.c[1], cmd.c[2])
         else
             closePath(result)
         end
@@ -73,12 +74,12 @@ end
 Build a solid paint using the drawing state's opacity. Solid color is
 independent of `matrix`. Raise `CapabilityError` for non-sRGB colors.
 """
-function _document_paint(paint::Solid, state::DrawingState, node::UInt64, ::Mat3)
+function _document_paint(paint::Solid, state::DrawingState, node::UInt64, ::Mat3, state_transform::Transform2D=state.transform)
     return Paint(_document_color(paint.color, node); opacity=state.opacity)
 end
 
 """
-    _document_paint(paint::LinearGradient, state, node, matrix) -> Paint
+    _document_paint(paint::LinearGradient, state, node, matrix, state_transform=state.transform) -> Paint
 
 Re-express the gradient's scalar projection as two canvas-space handles.
 This preserves its sampled parameter under local or canvas-space affine
@@ -86,7 +87,7 @@ maps, including skew. The common vector profile preserves sRGB and alpha
 stops with strictly increasing Float32 offsets and finite, distinct handles.
 Unsupported values raise `CapabilityError` on the owning node.
 """
-function _document_paint(paint::LinearGradient, state::DrawingState, node::UInt64, matrix::Mat3)
+function _document_paint(paint::LinearGradient, state::DrawingState, node::UInt64, matrix::Mat3, state_transform::Transform2D=state.transform)
     result = newPaint(LinearGradientPaint)
     previous = -Inf32
     for stop in paint.stops
@@ -95,8 +96,8 @@ function _document_paint(paint::LinearGradient, state::DrawingState, node::UInt6
         push!(result.gradientStops, ColorStop(_document_color(stop.color, node), position))
         previous = position
     end
-    paint_to_canvas = paint.space === :local ? state.transform * paint.transform : paint.transform
-    canvas_to_paint = PortableGeometry.paint_mapping(paint, state.transform)
+    paint_to_canvas = paint.space === :local ? state_transform * paint.transform : paint.transform
+    canvas_to_paint = PortableGeometry.paint_mapping(paint, state_transform)
     a, b, c, d, _, _ = canvas_to_paint.coefficients
     dx, dy = paint.stop .- paint.start
     axis_length = hypot(dx, dy)
@@ -126,7 +127,7 @@ operation. Glyphs become outlines at their recorded positions. Unsupported
 paint, fill-rule and stroke combinations raise `CapabilityError`; malformed
 captured text errors propagate from the shared outline decoder.
 """
-function _document_leaf(operation, frame::Frame, node::UInt64, matrix::Mat3)
+function _document_leaf(operation, frame::Frame, node::UInt64, matrix::Mat3, state_transform::Transform2D=operation.state.transform)
     state = operation.state
     if operation isa StrokePath
         style = state.stroke_style
@@ -135,22 +136,22 @@ function _document_leaf(operation, frame::Frame, node::UInt64, matrix::Mat3)
             throw(CapabilityError(node, :document_solid_undashed_stroke))
         cap = (butt=ButtCap, round=RoundCap, square=SquareCap)[style.cap]
         join = (miter=MiterJoin, round=RoundJoin, bevel=BevelJoin)[style.join]
-        return StrokeOp(_document_path(operation.path), _document_paint(state.stroke, state, node, matrix),
+        return StrokeOp(_document_path(operation.path), _document_paint(state.stroke, state, node, matrix, state_transform),
             matrix, width, cap, join, miter, Float32[])
     end
     if operation isa TextRun
         isempty(operation.glyphs) && throw(CapabilityError(node, :document_captured_text))
         path = _portable_text_path(operation, frame, node; max_commands=DOCUMENT_TEXT_COMMANDS)
-        return FillOp(_document_path(path), _document_paint(state.fill, state, node, matrix), matrix, NonZero)
+        return FillOp(_document_path(path), _document_paint(state.fill, state, node, matrix, state_transform), matrix, NonZero)
     end
     winding = operation.winding === :evenodd ? EvenOdd : NonZero
     winding == EvenOdd && state.fill isa LinearGradient &&
         throw(CapabilityError(node, :document_nonzero_gradient_fill))
-    return FillOp(_document_path(operation.path), _document_paint(state.fill, state, node, matrix), matrix, winding)
+    return FillOp(_document_path(operation.path), _document_paint(state.fill, state, node, matrix, state_transform), matrix, winding)
 end
 
 """
-    _document_image(operation, frame, node, matrix, crops)
+    _document_image(operation, frame, node, matrix, crops, group_transform=Transform2D())
 
 Resolve a dense RGBA8 image revision and retain only the source crop's
 contributing texels. Return its image operation and a destination clip
@@ -158,7 +159,7 @@ for a fractional crop, or `nothing` for an empty placement. Source and
 destination coordinates use top-left coordinates. Reject tiled sources,
 invalid regions, and nonrepresentable image transforms during preflight.
 """
-function _document_image(operation::ImageRegion, frame::Frame, node::UInt64, matrix::Mat3, crops::DocumentCrops)
+function _document_image(operation::ImageRegion, frame::Frame, node::UInt64, matrix::Mat3, crops::DocumentCrops, group_transform::Transform2D=Transform2D())
     source = resource(frame, operation.image)
     source isa ImageData || throw(CapabilityError(node, :document_dense_image))
     placement = _image_crop_layout(operation,node,source.width,source.height)
@@ -166,7 +167,7 @@ function _document_image(operation::ImageRegion, frame::Frame, node::UInt64, mat
     regions = get!(() -> Dict{NTuple{4,Int},Image}(),crops,source)
     crop = get!(() -> _dense_crop(source,placement.crop),regions,placement.crop)
     clip = placement.fractional ? PicClip(_document_path(rectangle_path(operation.destination...)),NonZero,matrix) : nothing
-    return DocumentImageOp(crop, _document_matrix(placement.transform,node), operation.state.sampling), clip
+    return DocumentImageOp(crop, _document_matrix(group_transform * placement.transform,node), operation.state.sampling), clip
 end
 
 """
@@ -218,7 +219,10 @@ canvas coordinates and retain effect-free, source-over isolation groups. When
 `rasterize` is true, stage source-over blur groups for bounded CPU rendering.
 Fail on unsupported operations or profiles before any file is opened.
 """
-function _document_operations!(output::Vector{PicOp}, nodes, frame::Frame, crops::DocumentCrops, rasterize::Bool)
+_document_operations!(output::Vector{PicOp}, nodes, frame::Frame, crops::DocumentCrops, rasterize::Bool) =
+    _document_ops!(output, nodes, frame, crops, rasterize, Transform2D())
+
+function _document_ops!(output::Vector{PicOp}, nodes, frame::Frame, crops::DocumentCrops, rasterize::Bool, group_transform::Transform2D)
     for node in nodes
         operation = node.operation
         if operation isa CompositeGroup
@@ -226,12 +230,27 @@ function _document_operations!(output::Vector{PicOp}, nodes, frame::Frame, crops
                 throw(CapabilityError(node.id, :document_source_over_group))
             if operation.effect !== nothing
                 rasterize || throw(CapabilityError(node.id, :document_source_over_group))
-                push!(output, DocumentRasterGroup(node))
+                raster_node = if group_transform == Transform2D()
+                    node
+                else
+                    dx, dy = group_transform.coefficients[5], group_transform.coefficients[6]
+                    shifted = CompositeGroup(operation.nodes, operation.opacity, operation.blend, operation.effect,
+                        (operation.offset[1] + dx, operation.offset[2] + dy), operation.clips)
+                    SemanticNode(node.id, node.revision, shifted)
+                end
+                push!(output, DocumentRasterGroup(raster_node))
                 continue
             end
+            group_clips = PicClip[]
+            for clip in operation.clips
+                push!(group_clips, PicClip(_document_path(clip.path), clip.winding === :evenodd ? EvenOdd : NonZero,
+                    _document_matrix(group_transform * clip.transform, node.id)))
+            end
+            child_transform = (operation.offset[1] == 0.0 && operation.offset[2] == 0.0) ? group_transform :
+                group_transform * Transform2D(1.0, 0.0, 0.0, 1.0, operation.offset[1], operation.offset[2])
             push!(output, GroupStart(Float32(operation.opacity)))
-            _document_operations!(output, operation.nodes, frame, crops, rasterize)
-            push!(output, GroupEnd(PicClip[]))
+            _document_ops!(output, operation.nodes, frame, crops, rasterize, child_transform)
+            push!(output, GroupEnd(group_clips))
             continue
         end
         operation isa Union{FillPath,StrokePath,TextRun,ImageRegion} ||
@@ -239,14 +258,15 @@ function _document_operations!(output::Vector{PicOp}, nodes, frame::Frame, crops
         state = operation.state
         state.profile === :portable2d && state.blend === :source_over ||
             throw(CapabilityError(node.id, :document_source_over_srgb))
-        matrix = _document_matrix(state.transform, node.id)
+        state_transform = group_transform * state.transform
+        matrix = _document_matrix(state_transform, node.id)
         if operation isa ImageRegion
-            placement = _document_image(operation, frame, node.id, matrix, crops)
+            placement = _document_image(operation, frame, node.id, matrix, crops, group_transform)
             isnothing(placement) && continue
             leaf, destination_clip = placement
             opacity = Float32(state.opacity)
         else
-            leaf = _document_leaf(operation, frame, node.id, matrix)
+            leaf = _document_leaf(operation, frame, node.id, matrix, state_transform)
             destination_clip = nothing
             opacity = 1f0
         end
@@ -256,7 +276,7 @@ function _document_operations!(output::Vector{PicOp}, nodes, frame::Frame, crops
             clips = PicClip[]
             for clip in state.clips
                 push!(clips, PicClip(_document_path(clip.path), clip.winding === :evenodd ? EvenOdd : NonZero,
-                    _document_matrix(clip.transform, node.id)))
+                    _document_matrix(group_transform * clip.transform, node.id)))
             end
             isnothing(destination_clip) || push!(clips, destination_clip)
             append!(output, (GroupStart(opacity), leaf, GroupEnd(clips)))

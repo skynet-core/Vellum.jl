@@ -1,7 +1,6 @@
 # ---------- PDF export ----------
 #
-# No upstream writer: pixie has no PDF writer; ISO 32000-1:2008 (PDF 1.4)
-# is the export reference. Single page; content units are picture units
+# Export follows ISO 32000-1:2008 (PDF 1.4). Single-page content uses picture units
 # mapped to points via `dpi` (page = W*72/dpi x H*72/dpi pt). The root CTM
 # does the top-left/y-down -> bottom-left/y-up mapping:
 #
@@ -14,12 +13,12 @@
 # Mapping from recorded operations to PDF operators
 # - Paths -> m/l/c/h (quadratics -> exact cubic, PDF has no `q`); S/T
 #   reflection tracked as in the raster; elliptical
-#   arcs flatten to <=90-degree cubic segments via the pinned
+#   arcs flatten to <=90-degree cubic segments via
 #   endpointToCenterArcParams (k = (4/3)tan(d/4), the classical Bezier arc
 #   approximation; affine-invariant under the group transforms below).
 #   Gradient fills clip the path with `W n` first: `sh` paints the whole
 #   (clipped) user space, not the current path (ISO 32000-2, Table 76).
-# - Clips -> successive `W n` (EvenOdd: `W *`) at the start of the owning
+# - Clips -> successive `W n` (EvenOdd: `W* n`) at the start of the owning
 #   group's content — intersecting, as in the cumulative raster mask.
 # - Solid fills/strokes -> DeviceRGB (straight) + constant alpha /ca, /CA
 #   in an ExtGState (the same clamp01(opacity)*a/255 formula as SVG).
@@ -66,6 +65,7 @@ digit cap, no integer promotion — see _pdfExpanded). Signed zero
 normalizes to `0` (inverses produce -0.0); non-finite values are
 rejected earlier by the pre-scan / isfinite validation."""
 function _pdfNum(v)
+    isfinite(v) || throw(ArgumentError("PDF numbers must be finite"))
     v == 0 && return "0"
     s = string(v)
     if !occursin('e', s) && !occursin('E', s)
@@ -137,7 +137,8 @@ function _pdfPath(p::Path, st::_PdfPathState)
     while i <= length(cmds)
         kind = PathCommandKind(Int(cmds[i]))
         i += 1
-        c0 = kind === Close ? nothing : Vec2(cmds[i], cmds[i + 1])
+        count = parameterCount(kind)
+        c0 = count < 2 ? nothing : Vec2(cmds[i], cmds[i + 1])
         if kind === Close
             print(st.io, "h\n")
             st.cur = st.subStart
@@ -232,7 +233,7 @@ function _pdfPath(p::Path, st::_PdfPathState)
             _pdfArc(st, st.cur, Vec2(rx, ry), rotDeg, large, sweep, to)
             st.cur = to
         end
-        i += parameterCount(kind)
+        i += count
         st.prevKind = kind
     end
     return nothing
@@ -259,6 +260,11 @@ discretizes), so the arc's shape matches the raster's.
 """
 function _pdfArc(st::_PdfPathState, at::Vec2, radii::Vec2, rotDeg::Float32,
     large::Bool, sweep::Bool, to::Vec2)
+    at == to && return nothing
+    if iszero(radii.x) || iszero(radii.y)
+        print(st.io, _pdfPt(to) * " l\n")
+        return nothing
+    end
     arc = endpointToCenterArcParams(at, radii, rotDeg, large, sweep, to)
     sgn = arc.delta >= 0f0 ? Float32(1) : Float32(-1)
     total = abs(arc.delta)
@@ -297,7 +303,8 @@ function _affinePath(p::Path, m::Mat3)
     while i <= length(cmds)
         kind = PathCommandKind(Int(cmds[i]))
         i += 1
-        c0 = kind === Close ? nothing : Vec2(cmds[i], cmds[i + 1])
+        count = parameterCount(kind)
+        c0 = count < 2 ? nothing : Vec2(cmds[i], cmds[i + 1])
         if kind === Close
             closePath(out)
             src = srcStart
@@ -384,7 +391,7 @@ function _affinePath(p::Path, m::Mat3)
             _affineArc(out, m, src, Vec2(rx, ry), rotDeg, large, sweep, to)
             src = to
         end
-        i += parameterCount(kind)
+        i += count
         prevKind = kind
     end
     return out
@@ -393,6 +400,11 @@ end
 """The affine image of an endpoint arc: flatten the source arc (same
 center parameters as the raster) and map the Bezier control points."""
 function _affineArc(out, m, at, radii, rotDeg, large, sweep, to)
+    at == to && return nothing
+    if iszero(radii.x) || iszero(radii.y)
+        lineTo(out, m * to)
+        return nothing
+    end
     arc = endpointToCenterArcParams(at, radii, rotDeg, large, sweep, to)
     sgn = arc.delta >= 0f0 ? Float32(1) : Float32(-1)
     total = abs(arc.delta)
@@ -748,7 +760,8 @@ end
 """
 Write `picture` to `file` as a standalone single-page PDF (D030 §6.2;
 T026) and return the document bytes (a binary-safe String). Page size is
-`picture.size * 72 / dpi` points; `dpi` defaults to 96. Strict by default:
+`picture.size * 72 / dpi` points. `dpi` defaults to 96 and must be finite
+and positive. Strict by default:
 the first unexportable op (clearRect, angular / ImagePaint fills,
 non-Normal blends, even-odd gradient fills, degenerate gradients,
 out-of-range or non-strictly-increasing stops, non-finite geometry,
@@ -758,6 +771,7 @@ to one embedded image XObject instead of vector content.
 """
 function writePdf(file::String, picture::Picture; dpi::Float32 =
     Float32(96), rasterFallback::Bool = false)
+    isfinite(dpi) && dpi > 0 || throw(ArgumentError("document DPI must be finite and positive"))
     W = Int(picture.size.x)
     H = Int(picture.size.y)
     s = Float64(72) / Float64(dpi)
@@ -869,7 +883,7 @@ function writePdf(file::String, picture::Picture; dpi::Float32 =
                 st = _PdfPathState(prefix)
                 path = c.transform == mat3() ? c.path : _affinePath(c.path, c.transform)
                 _pdfPath(path, st)
-                print(prefix, c.windingRule === EvenOdd ? "W *\n" : "W n\n")
+                print(prefix, c.windingRule === EvenOdd ? "W* n\n" : "W n\n")
             end
             forms[fm] = vcat(prefix.data[1:prefix.size],
                 buf.data[1:buf.size])

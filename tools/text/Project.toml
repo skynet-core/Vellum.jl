@@ -1,12 +1,16 @@
 [deps]
 Cairo_jll = "83423d85-b0ee-5818-9007-b63ccbeb887a"
 Fontconfig_jll = "a3f928ae-7b40-5064-980b-68af3947d34b"
+Glib_jll = "7746bdde-850d-59dc-9ae8-88ece973131d"
 HarfBuzz_jll = "2e76f6c2-a576-52d4-95c1-20adfe4de566"
+Pango_jll = "36c8627f-9965-5494-a995-c6b170f724f3"
 Skia = "d59498f3-381e-4841-a765-4609d464ae1b"
 
 [compat]
 Cairo_jll = "1.18"
 Fontconfig_jll = "2"
+Glib_jll = "2.90"
 HarfBuzz_jll = "100.15001"
+Pango_jll = "1.58"
 Skia = "0.1.5"
 julia = "1.10"

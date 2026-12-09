@@ -7,6 +7,13 @@
 !src/**
 !ext/
 !ext/**
+!packages/
+!packages/*/
+!packages/*/Project.toml
+!packages/*/src/
+!packages/*/src/**
+!packages/VellumUI/assets/
+!packages/VellumUI/assets/**
 !public/
 !public/playground/
 !public/playground/*.jl

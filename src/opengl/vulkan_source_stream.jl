@@ -69,9 +69,9 @@ failures quarantine the surface for teardown on its owner thread.
 """
 function enqueue_source_stream!(surface,plan,packet,base,uploads;combined::Bool=false)
     session = require_session(surface)
-    begin_stream = raster_entry(session.library,:vulkan,:begin_stream)
-    finish = raster_entry(session.library,:vulkan,combined ? :finish_stream_combined : :finish_stream)
-    abort = raster_entry(session.library,:vulkan,:abort_stream)
+    begin_stream = raster_entry(session,:vulkan,:begin_stream)
+    finish = raster_entry(session,:vulkan,combined ? :finish_stream_combined : :finish_stream)
+    abort = raster_entry(session,:vulkan,:abort_stream)
     item = Token(surface,plan.frame,packet.assets,UInt64(0),:pending)
     token = Ref{UInt64}(0)
     overwritten = BitSet()
@@ -84,7 +84,7 @@ function enqueue_source_stream!(surface,plan,packet,base,uploads;combined::Bool=
         if combined
             RasterPages.visit_uploads(item -> push!(uploads,item),plan,surface.assets,packet.assets,registry)
         else
-            transfer = raster_entry(session.library,:vulkan,:stream_pages)
+            transfer = raster_entry(session,:vulkan,:stream_pages)
             stream_page_uploads!(surface,plan,packet.assets,registry,overwritten,transfer)
         end
         require_owner(surface.backend)
@@ -137,10 +137,10 @@ with the drawing. Older bridges return zero. An invalid session raises
 the normal session error.
 """
 function combined_source_capacity(surface)
-    library = require_session(surface).library
-    query = Libdl.dlsym_e(library,:vetra_vulkan_combined_source_capacity)
+    session = require_session(surface)
+    query = session.lookup(session.library,:vetra_vulkan_combined_source_capacity)
     query == C_NULL && return 0
-    Libdl.dlsym_e(library,:vetra_vulkan_finish_stream_combined) == C_NULL && return 0
+    session.lookup(session.library,:vetra_vulkan_finish_stream_combined) == C_NULL && return 0
     return Int(min(ccall(query,Csize_t,()),Csize_t(RasterPages.STREAM_BATCH_BYTES)))
 end
 

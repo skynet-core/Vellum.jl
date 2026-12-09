@@ -21,6 +21,53 @@ function test_data_drawing()
     @test prog.layers == ["items"]
     @test "pos" in prog.fields && "label" in prog.fields
     @test wasm_export_names(prog.bytes) == Set(["render"])
+    clipped_layer = drawing_layer(:items) do edit,row,_
+        draw_label!(edit,"MMMMMM",6,21;size=16,max_width=row.width)
+    end
+    clipped_view = DataDrawing("Clipped label",(96,28),font,[clipped_layer])
+    bounded = rasterize(drawing(clipped_view,(items=[(width=15,)],)))
+    @test any(bounded[y,x].a > 0 for y in 1:28,x in 7:21)
+    @test all(bounded[y,x].a == 0 for y in 1:28,x in 22:96)
+    @test isempty(drawing(clipped_view,(items=[(width=0,)],)).nodes)
+    @test_throws ModelError drawing(clipped_view,(items=[(width=-1,)],))
+    @test_throws ModelError draw_label!(clipped_layer,"x",0,0;max_width=Inf)
+    clipped_program = Vellum.data_program(clipped_view)
+    @test "width" in clipped_program.fields
+    @test wasm_export_names(clipped_program.bytes) == Set(["render"])
+    alt = FontData("Hack",read(joinpath(@__DIR__,"..","packages","VellumUI","assets","Hack-Regular.ttf")))
+    variants = drawing_layer(:items) do e,row,_
+        draw_label!(e,"iiiiWWWW",2,22;size=16,fill=0xffffff,max_width=90,font_variant=row.variant)
+    end
+    variant_view = DataDrawing("Variants",(100,28),font,[variants];alternate_font=alt)
+    normal = rasterize(drawing(variant_view,(items=[(variant=0,)],)))
+    monospace = rasterize(drawing(variant_view,(items=[(variant=1,)],)))
+    @test normal.data != monospace.data
+    @test "variant" in Vellum.data_program(variant_view).fields
+    @test_throws ArgumentError draw_label!(variants,"x",0,0;font_variant=1)
+    shadow = Vellum.data_shadow(80.0,28.0,6.0,15.0,25.0)
+    alpha(x,y) = shadow.data[4*((y-1)*shadow.width+x)]
+    profile = [alpha(40,y) for y in 1:10]
+    @test issorted(profile) && length(unique(profile)) >= 6
+    @test alpha(40,15) == 25 && alpha(1,1) == 0
+    @test_throws ArgumentError Vellum.data_shadow(Inf,28,6,15,25)
+    shadows = drawing_layer(:items) do e,row,_
+        Vellum.draw_shadow!(e,row.x,row.y,row.w,row.h,6,15,25)
+    end
+    shadow_view = DataDrawing("Shadow",(140,80),font,[shadows])
+    frame = drawing(shadow_view,(items=[(x=20,y=15,w=80,h=28)],))
+    @test any(r -> r.reference.kind === :image,frame.resources)
+    @test wasm_export_names(Vellum.data_program(shadow_view).bytes) == Set(["render"])
+    shapes = drawing_layer(:items) do e,row,_
+        Vellum.draw_round!(e,row.x,row.y,row.w,row.h,row.radius,row.color,row.cx,row.cy,row.cw,row.ch,row.mode)
+    end
+    shape_view = DataDrawing("Clipped rounded geometry",(40,40),font,[shapes])
+    round_row = (x=5,y=5,w=20,h=20,radius=5,color=0xffffff,cx=10,cy=0,cw=20,ch=40,mode=1)
+    rounded = rasterize(drawing(shape_view,(items=[round_row],)))
+    @test all(rounded[y,x].a == 0 for x in 1:10,y in 1:40)
+    @test rounded[15,15].a > 0
+    diagonal = merge(round_row,(x=5,y=5,w=20,h=20,radius=1,cx=0,mode=4))
+    line_image = rasterize(drawing(shape_view,(items=[diagonal],)))
+    @test line_image[15,15].a > 0 && line_image[8,8].a == 0
     frames = [drawing(view,model)]
     controls = [(label="Next",kind=:button,rect=(0,0,8,8),steps=1)]
     @test_throws ArgumentError InteractiveDrawing("timed",frames,controls,ones(Int,1,1),ones(Int,1,1);timers=[(-1,1)])

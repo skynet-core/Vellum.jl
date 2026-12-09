@@ -62,8 +62,8 @@ function check_open(s::DesktopSurface)
     s.renderer != C_NULL || throw(ArgumentError("GSK surface is closed"))
 end
 
-"""Operations admitted by the Vulkan scene renderer, including captured font outlines."""
-Vellum.capabilities(b::DesktopBackend) = Vellum.capabilities(OpenGLBackend.DesktopBackend(raster_registry=b.raster_registry))
+"""Operations emitted by GTK snapshots, including captured font outlines."""
+Vellum.capabilities(b::DesktopBackend) = OpenGLBackend.desktop_path_capabilities(b.raster_registry)
 
 """Pin the exact source revisions of a Vulkan plan until its owner closes the plan."""
 Vellum.prepare_retention(b::DesktopBackend,frame::Vellum.Frame) =
@@ -74,22 +74,26 @@ function Vellum.make_surface(backend::DesktopBackend,size)
     return with_gdk_context(() -> open_desktop_surface(size;backend))
 end
 
-"""Restore GDK's graphics binding after probing the display, drawing or downloading a texture."""
+"""Retain GDK's current GL context during renderer work and restore its binding on exit."""
 function with_gdk_context(f)
     main_thread()
-    # A GDK display probe may bind a temporary GL context even for a Vulkan renderer.
-    # Release that binding through GDK, which also tracks the current context in TLS.
     prior = ccall((:gdk_gl_context_get_current,GTK),Ptr{Cvoid},())
+    # Rebinding can release GDK's last reference to this borrowed context.
+    prior != C_NULL && ref_object(prior)
     try
         return f()
     finally
-        current = ccall((:gdk_gl_context_get_current,GTK),Ptr{Cvoid},())
-        if current != prior
-            if prior == C_NULL
-                ccall((:gdk_gl_context_clear_current,GTK),Cvoid,())
-            else
-                ccall((:gdk_gl_context_make_current,GTK),Cvoid,(Ptr{Cvoid},),prior)
+        try
+            current = ccall((:gdk_gl_context_get_current,GTK),Ptr{Cvoid},())
+            if current != prior
+                if prior == C_NULL
+                    ccall((:gdk_gl_context_clear_current,GTK),Cvoid,())
+                else
+                    ccall((:gdk_gl_context_make_current,GTK),Cvoid,(Ptr{Cvoid},),prior)
+                end
             end
+        finally
+            prior != C_NULL && unref_object(prior)
         end
     end
 end
@@ -97,6 +101,7 @@ end
 """Realize the requested GSK renderer for a borrowed GDK window or offscreen textures."""
 function open_desktop_surface(size,window=C_NULL,target=:vulkan;backend=DesktopBackend())
     dims = Vellum.checked_dimensions(size...)
+    Vellum._configure_x11_locale!()
     ccall((:gtk_init_check,GTK),Cint,()) != 0 || throw(ArgumentError("GSK requires an accessible desktop display"))
     ccall((:gtk_check_version,GTK),Cstring,(Cuint,Cuint,Cuint),4,14,0) == C_NULL ||
         throw(ArgumentError("GSK requires GTK 4.14 or newer"))
@@ -133,8 +138,8 @@ function open_desktop_surface(size,window=C_NULL,target=:vulkan;backend=DesktopB
 end
 
 """Append a winding-aware vector mask and leave its content open until the matching snapshot pop."""
-function push_path(snapshot,geom)
-    contours = OpenGLBackend.device_contours(geom)
+function push_path(snapshot,geom,node,requirement)
+    contours = OpenGLBackend.device_contours(geom,node,requirement)
     builder = ccall((:gsk_path_builder_new,GTK),Ptr{Cvoid},())
     try
         for points in contours
@@ -159,19 +164,19 @@ function push_path(snapshot,geom)
 end
 
 """Append the painted area of a solid or linear-gradient drawing operation."""
-function append_brush(snap,brush,state,viewport,bounds)
+function append_brush(snap,brush,state,viewport,bounds,node,root_viewport=viewport)
     if brush isa Vellum.Solid
         r,g,b,a = brush.color.channels
         rgba = Float32.((r,g,b,a*state.opacity))
         ccall((:gtk_snapshot_append_color,GTK),Cvoid,
               (Ptr{Cvoid},Ref{NTuple{4,Cfloat}},Ref{NTuple{4,Cfloat}}),snap,rgba,bounds)
     else
-        firstpoint,lastpoint = OpenGLBackend.gradient_axis(brush,state,viewport)
-        stops = [(Float32(s.position),Float32.(s.color.channels)) for s in brush.stops]
+        (firstpoint,lastpoint),positions = OpenGLBackend.device_gradient(brush,state,viewport,(bounds[3],bounds[4]),node,root_viewport)
+        stops = [(position,Float32.(s.color.channels)) for (position,s) in zip(positions,brush.stops)]
         ccall((:gtk_snapshot_push_opacity,GTK),Cvoid,(Ptr{Cvoid},Cdouble),snap,state.opacity)
         ccall((:gtk_snapshot_append_linear_gradient,GTK),Cvoid,(Ptr{Cvoid},Ref{NTuple{4,Cfloat}},
               Ref{NTuple{2,Cfloat}},Ref{NTuple{2,Cfloat}},Ptr{Tuple{Float32,NTuple{4,Float32}}},Csize_t),
-              snap,bounds,Float32.(firstpoint),Float32.(lastpoint),stops,length(stops))
+              snap,bounds,firstpoint,lastpoint,stops,length(stops))
         ccall((:gtk_snapshot_pop,GTK),Cvoid,(Ptr{Cvoid},),snap)
     end
 end
@@ -249,6 +254,7 @@ end
 function append_image(snap,node,frame,viewport,s,candidate,used,retention)
     p = OpenGLBackend.image_placement(node,frame,viewport)
     isnothing(p) && return
+    a,b,c,d,x,y = OpenGLBackend.device_image_matrix(p,node.id)
     tiled = p.source isa Vellum.RasterReference
     texture = if tiled
         tiled_texture(s,candidate,used,p,retention)
@@ -256,18 +262,25 @@ function append_image(snap,node,frame,viewport,s,candidate,used,retention)
         resident_texture!(() -> Vellum._dense_crop(p.source,p.crop).data,s,candidate,used,(p.source,p.crop),p.size)
     end
     try
-        isnothing(p.mask) || push_path(snap,p.mask)
+        isnothing(p.mask) || push_path(snap,p.mask,node.id,:device_image_precision)
         ccall((:gtk_snapshot_push_opacity,GTK),Cvoid,(Ptr{Cvoid},Cdouble),snap,node.operation.state.opacity)
-        matrix = ccall((:graphene_matrix_alloc,GTK),Ptr{Cvoid},())
         try
-            a,b,c,d,x,y = p.transform.coefficients
-            ccall((:graphene_matrix_init_from_2d,GTK),Ptr{Cvoid},(Ptr{Cvoid},Cdouble,Cdouble,Cdouble,Cdouble,Cdouble,Cdouble),matrix,a,b,c,d,x,y)
-            ccall((:gtk_snapshot_transform_matrix,GTK),Cvoid,(Ptr{Cvoid},Ptr{Cvoid}),snap,matrix)
+            if iszero(b) && iszero(c)
+                ccall((:gtk_snapshot_translate,GTK),Cvoid,(Ptr{Cvoid},Ref{NTuple{2,Cfloat}}),snap,(x,y))
+                ccall((:gtk_snapshot_scale,GTK),Cvoid,(Ptr{Cvoid},Cfloat,Cfloat),snap,a,d)
+            else
+                matrix = ccall((:graphene_matrix_alloc,GTK),Ptr{Cvoid},())
+                try
+                    ccall((:graphene_matrix_init_from_2d,GTK),Ptr{Cvoid},(Ptr{Cvoid},Cdouble,Cdouble,Cdouble,Cdouble,Cdouble,Cdouble),matrix,a,b,c,d,x,y)
+                    ccall((:gtk_snapshot_transform_matrix,GTK),Cvoid,(Ptr{Cvoid},Ptr{Cvoid}),snap,matrix)
+                finally
+                    ccall((:graphene_matrix_free,GTK),Cvoid,(Ptr{Cvoid},),matrix)
+                end
+            end
             rect = (0f0,0f0,Float32.(p.size)...)
             ccall((:gtk_snapshot_append_scaled_texture,GTK),Cvoid,(Ptr{Cvoid},Ptr{Cvoid},Cint,Ref{NTuple{4,Cfloat}}),
                   snap,texture,node.operation.state.sampling===:nearest ? 1 : 0,rect)
         finally
-            ccall((:graphene_matrix_free,GTK),Cvoid,(Ptr{Cvoid},),matrix)
             ccall((:gtk_snapshot_pop,GTK),Cvoid,(Ptr{Cvoid},),snap)
             isnothing(p.mask) || ccall((:gtk_snapshot_pop,GTK),Cvoid,(Ptr{Cvoid},),snap)
         end
@@ -277,23 +290,34 @@ function append_image(snap,node,frame,viewport,s,candidate,used,retention)
 end
 
 """Record a prepared node and its clips into a GTK snapshot in physical pixel coordinates."""
-function append_node(snap,node,frame,viewport,bounds,s,candidate,used,retention)
+append_node(snap,node,frame,viewport,bounds,s,candidate,used,retention) =
+    _append_node(snap,node,frame,viewport,bounds,s,candidate,used,retention,viewport)
+
+function _append_node(snap,node,frame,viewport,bounds,s,candidate,used,retention,root_viewport)
     op = node.operation
     layers = 0
     try
         if op isa Vellum.CompositeGroup
             ccall((:gtk_snapshot_push_opacity,GTK),Cvoid,(Ptr{Cvoid},Cdouble),snap,op.opacity)
             layers += 1
-            foreach(child -> append_node(snap,child,frame,viewport,bounds,s,candidate,used,retention),op.nodes)
+            for clip in op.clips
+                geom = OpenGLBackend.device_geometry(clip.path,viewport*clip.transform,clip.winding)
+                push_path(snap,geom,node.id,:device_clip_precision)
+                layers += 1
+            end
+            child_viewport = (op.offset[1] == 0.0 && op.offset[2] == 0.0) ? viewport :
+                viewport * Vellum.Transform2D(1.0,0.0,0.0,1.0,op.offset[1],op.offset[2])
+            foreach(child -> _append_node(snap,child,frame,child_viewport,bounds,s,candidate,used,retention,root_viewport),op.nodes)
         else
             for clip in op.state.clips
-                push_path(snap,OpenGLBackend.device_geometry(clip.path,viewport*clip.transform,clip.winding))
+                geom = OpenGLBackend.device_geometry(clip.path,viewport*clip.transform,clip.winding)
+                push_path(snap,geom,node.id,:device_clip_precision)
                 layers += 1
             end
             op isa Vellum.ImageRegion && return append_image(snap,node,frame,viewport,s,candidate,used,retention)
-            push_path(snap,OpenGLBackend.node_geometry(node,frame,viewport))
+            push_path(snap,OpenGLBackend.node_geometry(node,frame,viewport),node.id,OpenGLBackend.outline_precision(op))
             layers += 1
-            append_brush(snap,op isa Vellum.StrokePath ? op.state.stroke : op.state.fill,op.state,viewport,bounds)
+            append_brush(snap,op isa Vellum.StrokePath ? op.state.stroke : op.state.fill,op.state,viewport,bounds,node.id,root_viewport)
         end
     finally
         for _ in 1:layers
@@ -325,6 +349,13 @@ end
 
 """Submit a retained tree to a window or texture. Rebuild size-dependent nodes after resize."""
 function draw_retained!(s,plan,size=s.size;to_window=false)
+    return OpenGLBackend.with_precision_fallback(plan) do candidate
+        draw_native_retained!(s,candidate,size;to_window)
+    end
+end
+
+"""Render one native tree or its raster replacement against the current device extent."""
+function draw_native_retained!(s,plan,size;to_window)
     s.drawing && throw(ArgumentError("GSK draw is already recording"))
     frame = plan.frame
     viewport = Vellum.Transform2D(size[1]/frame.size[1],0,0,size[2]/frame.size[2],0,0)

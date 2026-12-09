@@ -1,30 +1,34 @@
-# ---------- JPEG (T008) ----------
-# Upstream: pixie/fileformats/jpeg.nim (stb-derived decoder, reference-only
-# per D008). Pixel decoding is the `JpegTurbo` package (libjpeg-turbo);
-# this file ports natively what upstream exposes around it:
-# - jpegStartOfImage (L45): the 0xFFD8 marker check;
-# - decodeJpegDimensions (L675-706): marker scan, SOF0/SOF2, the
-#   "unsupported extended sequential DCT format" error for SOF1, and Exif
-#   orientation (decodeExif L460-538) swapping width/height for
-#   orientations 5..8;
-# - readMarker resync (L188-222): up to 64 junk bytes between markers.
-#
-# JPEG is lossy: decoded pixels match libjpeg-turbo, which may differ from
-# upstream's own stb-derived decoder (no pinned fixture compares the two;
-# our test fixture jpeg_*.raw is the upstream decoder's output and is used
-# for structure/dimension checks, not exact pixels).
+# ---------- JPEG ----------
+# JpegTurbo decodes pixel data. The dimensions scanner reads frame markers
+# and applies the width/height swap for Exif orientations 5 through 8.
 
+"""
+    JPEG_START_OF_IMAGE
+
+Two-byte JPEG start-of-image signature.
+"""
 const JPEG_START_OF_IMAGE = (0xff, 0xd8)
 
+"""
+    _JPEGTURBO_PKGID
+
+Package identity of the lazy JPEG encoder and decoder provider.
+"""
 const _JPEGTURBO_PKGID = Base.PkgId(
     Base.UUID("b835a17e-a41a-41e7-81f0-2f016b05efe0"), "JpegTurbo")
 
-"""Load the packaged JpegTurbo dependency on first use."""
+"""
+    _requireJpegTurbo()
+
+Load the packaged JpegTurbo dependency on first use.
+"""
 _requireJpegTurbo() = Base.require(_JPEGTURBO_PKGID)
 
 """
-Decode JPEG bytes into an `Image` (upstream `decodeJpeg`): 8-bit RGB in,
-opaque premultiplied pixels out (a = 255 throughout).
+    decodeJPEG(data::Vector{UInt8})
+
+Decode 8-bit gray or RGB JPEG bytes to owned opaque premultiplied pixels.
+The image uses the stored scan orientation. Invalid input raises `ArgumentError`.
 """
 function decodeJPEG(data::Vector{UInt8})
     m = _requireJpegTurbo()
@@ -44,12 +48,11 @@ function decodeJPEG(data::Vector{UInt8})
     return image
 end
 
-"""Kernel for `decodeJPEG`: the provider's `[row, col]` color matrix into
-premultiplied `image` bytes (opaque, `a = 255` — JPEG carries no alpha;
-grayscale yields `Gray` colors with a `val` field). Called with
-`Base.invokelatest`: the `N0f8 → Float64` conversion is defined by
-FixedPointNumbers, which may be required (lazy discovery, D028) by this
-very decode call.
+"""
+    _decodeJPEGPixels!(image::Image, pixels, w::Int, h::Int)
+
+Write the provider's row-by-column matrix to `image` as opaque RGBA8.
+Replicate gray values across RGB. The caller supplies the matching extent.
 """
 function _decodeJPEGPixels!(image::Image, pixels, w::Int, h::Int)
     d = image.data
@@ -75,24 +78,33 @@ function _decodeJPEGPixels!(image::Image, pixels, w::Int, h::Int)
     return nothing
 end
 
-# ---- native dimensions scan (upstream decodeJpegDimensions) ----
 
+"""
+    _JPEG_MAX_MARKER_RESYNC
+
+Maximum padding and stuffed bytes a legacy dimensions scan skips at one marker.
+"""
 const _JPEG_MAX_MARKER_RESYNC = 64
 
+"""
+    _jpegFail(reason::String="unable to load")
+
+Raise an `ArgumentError` for an invalid JPEG and the observed reason.
+"""
 function _jpegFail(reason::String = "unable to load")
     throw(ArgumentError("Invalid JPEG, $(reason)"))
 end
 
 """
-Upstream `readMarker` resync: find the next 0xFFxx marker, skipping up to
-64 non-marker bytes (0xD9 is reported once SOS was found -- unreachable in
-the dimensions scan, which stops at SOF).
+    _jpegReadMarker(data::Vector{UInt8}, pos::Int)
+
+Find the next marker and return its ID and the cursor after the ID.
+Bound non-marker scanning and reject a truncated marker.
 """
 function _jpegReadMarker(data::Vector{UInt8}, pos::Int)
     n = length(data)
     skipped = 0
     while true
-        # 1-based; upstream 0-based `pos >= len`.
         pos > n && _jpegFail("missing marker")
         marker = Int(data[pos])
         if marker != 0xff
@@ -117,22 +129,26 @@ function _jpegReadMarker(data::Vector{UInt8}, pos::Int)
     end
 end
 
-"""Upstream `skipChunk`: skip a length-prefixed marker payload."""
+"""
+    _jpegSkipChunk(data::Vector{UInt8}, pos::Int)
+
+Read a big-endian marker length at `pos`. Check its extent and return the
+first byte after the segment.
+"""
 function _jpegSkipChunk(data::Vector{UInt8}, pos::Int)
     n = length(data)
     pos + 1 > n && _jpegFail()
     lenField = (Int(data[pos]) << 8) | Int(data[pos + 1])
-    # The chunk's last payload byte (pos + lenField - 1) must be in the
-    # buffer; upstream `skipBytes` allows pos + len == state.len.
-    pos + lenField - 1 > n && _jpegFail()
+    2 <= lenField <= n-pos+1 || _jpegFail()
     return pos + lenField
 end
 
-"""Upstream `decodeDHT` on the dimensions path — validates the Huffman
-chunk structure (per-table info byte, 16 counts, count sum, symbol bytes,
-exact remaining length) and returns the position past the chunk. Malformed
-tables raise, as upstream `failInvalid` does (upstream's foundSOS clamps
-never trigger here: the scan stops at SOF)."""
+"""
+    _jpegDHT(data::Vector{UInt8}, pos::Int)
+
+Validate the Huffman table records and return the cursor after the segment.
+Reject invalid selector IDs, counts and truncated records.
+"""
 function _jpegDHT(data::Vector{UInt8}, pos::Int)
     n = length(data)
     pos + 1 > n && _jpegFail()
@@ -163,20 +179,13 @@ function _jpegDHT(data::Vector{UInt8}, pos::Int)
 end
 
 """
-Upstream `decodeExif`: parse the APP1 "Exif" chunk and return the
-orientation tag (1..8), or 0 when absent/invalid (the upstream
-skipInvalidExif paths leave orientation at its default 0). `pos` is the
-chunk's length field. Upstream's fixed reads check against the whole
-buffer; the IFD/tag bounds check against the chunk end.
+    _jpegExifOrientation(data::Vector{UInt8}, pos::Int)
+
+Read an inline SHORT orientation tag in the APP1 segment's TIFF byte order.
+Return zero for an absent orientation. `pos` points to the segment length.
 """
 function _jpegExifOrientation(data::Vector{UInt8}, pos::Int)
-    n = length(data)
-    pos + 1 > n && _jpegFail()
-    lenField = (Int(data[pos]) << 8) | Int(data[pos + 1])
-    chunkEnd = pos + lenField
-    # Upstream `if chunkEnd > state.len: failInvalid()` (0-based exclusive
-    # chunkEnd); 1-based, the last payload byte is chunkEnd - 1.
-    chunkEnd - 1 > n && _jpegFail()
+    chunkEnd = _jpegSkipChunk(data,pos)
     p = pos + 2
 
     be16(q::Int) = (Int(data[q]) << 8) | Int(data[q + 1])
@@ -187,15 +196,14 @@ function _jpegExifOrientation(data::Vector{UInt8}, pos::Int)
         ((Int(data[q]) << 24) | (Int(data[q + 1]) << 16) |
             (Int(data[q + 2]) << 8) | Int(data[q + 3]))
 
-    p + 5 > n && _jpegFail()
+    p + 6 > chunkEnd && return 0
     exifHeader = String(data[p:(p + 5)])
     p += 6
     if exifHeader != "Exif\0\0"
-        # Upstream: happens with progressive images; skip instead of error.
         return 0
     end
 
-    p + 1 > n && _jpegFail()
+    p + 8 > chunkEnd && _jpegFail()
     tiffHeader = be16(p)
     p += 2
     littleEndian = if tiffHeader == 0x4d4d
@@ -203,14 +211,12 @@ function _jpegExifOrientation(data::Vector{UInt8}, pos::Int)
     elseif tiffHeader == 0x4949
         true
     else
-        return 0 # upstream skipInvalidExif
+        return 0
     end
 
-    p + 1 > n && _jpegFail()
     rd16(littleEndian, p) != 0x002a && return 0
     p += 2
 
-    p + 3 > n && _jpegFail()
     offsetToFirstIFD = rd32(littleEndian, p)
     p += 4
     offsetToFirstIFD < 8 && return 0
@@ -223,24 +229,24 @@ function _jpegExifOrientation(data::Vector{UInt8}, pos::Int)
 
     orientation = 0
     for i in 0:(numTags - 1)
-        # Upstream: `pos + 12 > chunkEnd` -> skipInvalidExif, which returns
-        # with the orientation accumulated so far. (1-based: the 12 bytes
-        # are p..p+11, so the last byte p+11 must be < chunkEnd.)
         p + 12 > chunkEnd && return orientation
         tagNumber = rd16(littleEndian, p)
-        dataOffset = rd32(littleEndian, p + 8)
-        p += 12
         if tagNumber == 0x0112
-            orientation = (dataOffset >> 16) & 0xffff
+            rd16(littleEndian,p+2) == 3 && rd32(littleEndian,p+4) == 1 || return 0
+            orientation = rd16(littleEndian,p+8)
         end
+        p += 12
     end
 
     return orientation
 end
 
 """
-Upstream `decodeJpegDimensions`: scan to SOF0/SOF2, apply Exif orientation.
-Returns `(width, height)`.
+    decodeJPEGDimensions(data::Vector{UInt8})
+
+Scan to the baseline or progressive frame header and return display
+dimensions `(width, height)` after applying Exif orientation. The scan
+requires no pixel decoder.
 """
 function decodeJPEGDimensions(data::Vector{UInt8})
     orientation = 0
@@ -251,7 +257,6 @@ function decodeJPEGDimensions(data::Vector{UInt8})
     be16(q::Int) = (Int(data[q]) << 8) | Int(data[q + 1])
 
     while true
-        # Upstream readMarker resync (junk counting included).
         (id, pos) = _jpegReadMarker(data, pos)
 
         if id == 0xd8
@@ -270,18 +275,16 @@ function decodeJPEGDimensions(data::Vector{UInt8})
             continue
         elseif id == 0xe1
             # Exif/APP1
-            orientation = _jpegExifOrientation(data, pos)
+            value = _jpegExifOrientation(data, pos)
+            iszero(value) || (orientation = value)
             pos = _jpegSkipChunk(data, pos)
         elseif id == 0xc4
-            # DHT: upstream `decodeJpegDimensions` calls `decodeDHT`, which
-            # validates the table structure (not a plain skip).
             pos = _jpegDHT(data, pos)
         elseif id in (0xdb, 0xdc, 0xdd, 0xe0) ||
             (0xe2 <= id <= 0xef) || id == 0xfe
             # DQT / DNL / APP0 / APP2-15 / COM: length-prefixed, skipped.
             pos = _jpegSkipChunk(data, pos)
         else
-            # Upstream `failInvalid("invalid chunk " & chunkId.toHex())`.
             _jpegFail("invalid chunk $(
                 _upperHex4(id))")
         end
@@ -298,25 +301,29 @@ end
 
 # ---- encode (baseline JFIF) ----
 
-"""libjpeg-turbo's MAX_JPEG_DIMENSION: the provider segfaults in
-`jinit_compress_master` at 65501 (C-level, uncatchable — bisected in the
-T030 probe), so the API boundary rejects before encoding."""
+"""
+    _JPEG_MAX_DIMENSION
+
+Largest dimension in pixels accepted by the native JPEG encoder.
+"""
 const _JPEG_MAX_DIMENSION = 65500
 
-"""Contract §2.2: composite a premultiplied channel `p8` over background
-`b8` with alpha `a8`. Exact integer, no division by alpha:
-`(p8*255 + b8*(255-a8) + 127) div 255`, clamped to 0..255 (`a8 = 255` →
-`p8`, `a8 = 0` → `b8`)."""
+"""
+    _jpegComposite(p8::Int, b8::Int, a8::Int)
+
+Composite one premultiplied channel over an opaque background, rounding
+the result to the closest 8-bit level.
+"""
 function _jpegComposite(p8::Int, b8::Int, a8::Int)
     v = (p8 * 255 + b8 * (255 - a8) + 127) ÷ 255
     return clamp(v, 0, 255)
 end
 
-"""Kernel for `encodeJPEG`: composite the premultiplied `d` bytes over the
-background into the straight `RGB{N0f8}` matrix `out` (contract §2.2). The
-channel type is read once from the matrix eltype (function barrier, as in
-`toColors`); call via `Base.invokelatest` because ColorTypes may be
-required (lazy discovery, D028) by this very call.
+"""
+    _encodeJPEGMatrix!(out::Matrix{C}, d::Vector{UInt8}, w::Int, h::Int, br::Int, bg::Int, bb::Int) where {C}
+
+Composite premultiplied bytes against the 8-bit background and write them
+as a straight color matrix with `h` rows and `w` columns.
 """
 function _encodeJPEGMatrix!(out::Matrix{C}, d::Vector{UInt8}, w::Int, h::Int,
     br::Int, bg::Int, bb::Int) where {C}
@@ -336,14 +343,11 @@ function _encodeJPEGMatrix!(out::Matrix{C}, d::Vector{UInt8}, w::Int, h::Int,
 end
 
 """
-Encode an `Image` as JPEG bytes.
-Straight RGB is composited over `background` (default white — the
-contract's transparency policy; alpha is never silently dropped).
-Output is baseline JFIF with the contract-mandated 72×72 dpi density
-(§2.3), no EXIF/Adobe; `quality` is 1..100 (default 92, the provider
-default) and dimensions must be ≤ 65500 per side (§2.4). Out-of-range
-arguments raise named `ArgumentError`s; without `JpegTurbo` the existing
-install hint applies.
+    encodeJPEG(image::Image; quality=92, background=rgb(255,255,255))
+
+Composite over `background` and encode baseline JFIF at 72 dpi. `quality`
+is 1 through 100 and both dimensions are at most 65,500 pixels. Invalid
+quality or extent raises `ArgumentError`.
 """
 function encodeJPEG(image::Image; quality::Int = 92,
     background::ColorRGB = rgb(255, 255, 255))

@@ -42,13 +42,13 @@ end
 include("workshop_window.jl")
 
 """
-    explore(app, name; host=:browser, renderer=:webgl2, directory=pwd())
+    explore(app, name; host=:browser, renderer=:webgl2, directory=joinpath(pkgdir(Vellum),"tutorials","output"))
 
 Write a self-contained HTML lesson and its standalone Wasm module or open the
 same drawing in a native window. In IJulia the browser drawing is interactive inline.
 """
 function explore(app,name;host=Symbol(get(ENV,"VELLUM_TUTORIAL_HOST","browser")),
-renderer=Symbol(get(ENV,"VELLUM_TUTORIAL_RENDERER",host===:browser ? "webgl2" : "cpu")),directory=get(ENV,"VELLUM_TUTORIAL_OUTPUT",pwd()))
+renderer=Symbol(get(ENV,"VELLUM_TUTORIAL_RENDERER",host===:browser ? "webgl2" : "cpu")),directory=get(ENV,"VELLUM_TUTORIAL_OUTPUT",joinpath(pkgdir(Vellum),"tutorials","output")))
     host in (:desktop,:wayland,:x11) && return show_window(app,host;target=renderer)
     host === :browser || throw(ArgumentError("choose :browser, :desktop, :wayland or :x11"))
     mkpath(directory)

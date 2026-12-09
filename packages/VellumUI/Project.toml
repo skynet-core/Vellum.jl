@@ -1,0 +1,24 @@
+name = "VellumUI"
+uuid = "c946e20c-62ba-45fc-8430-41a1d1684b29"
+version = "0.1.0"
+
+[deps]
+FileWatching = "7b1f6079-737a-58dc-b8bc-7a2ca5c1b5ee"
+Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
+HarfBuzz_jll = "2e76f6c2-a576-52d4-95c1-20adfe4de566"
+Unicode = "4ec0a83e-493e-50e2-b9ac-8f72acf5a8f5"
+Vellum = "273bb84c-244c-4f17-9eb9-5a651004d3c7"
+VellumCanvasViews = "bb0086ce-feb3-4a2d-adf6-713e87bf7337"
+
+[compat]
+HarfBuzz_jll = "100.15001"
+Unicode = "1"
+Vellum = "0.1"
+VellumCanvasViews = "0.1"
+julia = "1.10"
+
+[extras]
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["Test"]

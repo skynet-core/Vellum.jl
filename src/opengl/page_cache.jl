@@ -14,6 +14,8 @@ struct PageCache <: AbstractDict{TileKey,Int}
     partitions::Vector{Dict{TileKey,Int}}
     """One partition number per page slot, or zero for a vacant slot."""
     slot_partitions::Vector{UInt8}
+    """Dense slots preceding the first physical page slot."""
+    dense_slots::Int
     """Total count of physically retained pages."""
     count::Int
 end
@@ -71,23 +73,23 @@ Base.haskey(cache::PageCache,key::TileKey) = haskey(cache.partitions[page_partit
 Base.copy(cache::PageCache) = Dict(cache)
 
 """Reuse a partitioned cache without touching the completed publication."""
-partitioned_cache(cache::PageCache) = cache
+partitioned_cache(cache::PageCache,dense_slots::Int) = cache
 
 """
-    partitioned_cache(pages) -> PageCache
+    partitioned_cache(pages, dense_slots) -> PageCache
 
 Index the validated completed pages using the streamed slot capacity. Invalid
 physical slots raise a bounds error. The original dictionary is read-only.
 """
-function partitioned_cache(pages::Dict{TileKey,Int})
+function partitioned_cache(pages::Dict{TileKey,Int},dense_slots::Int)
     partitions = [Dict{TileKey,Int}() for _ in 1:CACHE_PARTITIONS]
     owners = zeros(UInt8,STREAM_SLOTS)
     for (key,slot) in pages
         part = page_partition(key)
         partitions[part][key] = slot
-        owners[slot-Dense.SLOT_COUNT+1] = part
+        owners[slot-dense_slots+1] = part
     end
-    return PageCache(partitions,owners,length(pages))
+    return PageCache(partitions,owners,dense_slots,length(pages))
 end
 
 """
@@ -115,7 +117,7 @@ function replace_pages(cache::PageCache,removed::BitVector,keys,missing,resolved
         part = trailing_zeros(touched)+1
         touched &= touched-1
         entries = copy(partitions[part])
-        filter!(entry -> !removed[last(entry)-Dense.SLOT_COUNT+1],entries)
+        filter!(entry -> !removed[last(entry)-cache.dense_slots+1],entries)
         partitions[part] = entries
     end
     for ordinal in missing
@@ -125,16 +127,16 @@ function replace_pages(cache::PageCache,removed::BitVector,keys,missing,resolved
             partitions[part] = copy(partitions[part])
         end
         partitions[part][key] = slot
-        owners[slot-Dense.SLOT_COUNT+1] = part
+        owners[slot-cache.dense_slots+1] = part
     end
-    return PageCache(partitions,owners,cache.count-lost+length(missing))
+    return PageCache(partitions,owners,cache.dense_slots,cache.count-lost+length(missing))
 end
 
 """Discard overwritten physical slots while retaining untouched partitions."""
 function forget_cached_slots(cache::PageCache,overwritten)
     removed = falses(length(cache.slot_partitions))
     for slot in overwritten
-        index = slot-Dense.SLOT_COUNT+1
+        index = slot-cache.dense_slots+1
         1 <= index <= length(removed) && (removed[index] = true)
     end
     return replace_pages(cache,removed,(),(),())

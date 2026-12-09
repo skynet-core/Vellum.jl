@@ -581,18 +581,21 @@ uuid = "4ec0a83e-493e-50e2-b9ac-8f72acf5a8f5"
 version = "1.11.0"
 
 [[deps.Vellum]]
-deps = ["Base64", "ColorTypes", "FreeType2_jll", "FriBidi_jll", "JSON", "JpegTurbo", "Libdl", "LinearAlgebra", "PNGFiles", "SHA", "StaticArrays", "Wasmtime_jll", "XML"]
+deps = ["Base64", "ColorTypes", "FileWatching", "FreeType2_jll", "FriBidi_jll", "JSON", "JpegTurbo", "Libdl", "LinearAlgebra", "PNGFiles", "SHA", "StaticArrays", "Wasmtime_jll", "XML"]
 path = "../.."
 uuid = "273bb84c-244c-4f17-9eb9-5a651004d3c7"
 version = "0.1.0"
 
     [deps.Vellum.extensions]
+    VellumGLFWExt = "GLFW_jll"
     VellumGLXExt = ["Skia", "Xorg_libX11_jll"]
+    VellumOpenCVExt = "OpenCV_jll"
     VellumVulkanExt = ["VulkanCore", "Shaderc_jll"]
 
     [deps.Vellum.weakdeps]
     GLFW_jll = "0656b61e-2033-5cc2-a64a-77c0f6c09b89"
     HarfBuzz_jll = "2e76f6c2-a576-52d4-95c1-20adfe4de566"
+    LittleCMS_jll = "d3a379c0-f9a3-5b72-a4c0-6bf4d2e8af0f"
     OpenCV_jll = "33b9d88c-85f9-5d73-bd91-4e2b95a9aa0b"
     Shaderc_jll = "6bef4a77-805f-5404-b838-981e48d6e429"
     Skia = "d59498f3-381e-4841-a765-4609d464ae1b"

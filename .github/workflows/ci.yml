@@ -31,12 +31,52 @@ jobs:
       - name: Build and test on Linux
         if: matrix.os == 'Linux'
         run: julia --startup-file=no --project=. tools/ci.jl Linux "${{ matrix.arch }}"
-      - name: Check headless Vulkan queue pixels and fences on Mesa
+      - name: Compare FreeType C layouts with the Julia text adapter
         if: matrix.os == 'Linux'
+        run: julia --startup-file=no --project=. tools/text/check_freetype_layout.jl
+      - name: Check headless GSK and Vulkan, then run the Mesa providers
+        if: matrix.os == 'Linux'
+        env:
+          LIBGL_ALWAYS_SOFTWARE: 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y mesa-vulkan-drivers xvfb weston libgtk-4-1
-          julia --startup-file=no --project=. tools/ci.jl --vulkan-queue
+          sudo apt-get install -y mesa-vulkan-drivers xvfb xauth weston libxtst6 libgtk-4-1 libegl1 libegl-mesa0 libgl1-mesa-dri
+          julia --startup-file=no --project=. tools/ci.jl --gsk-unit
+          julia --startup-file=no --project=. tools/ci.jl --vulkan-unit
+          xvfb-run -a julia --startup-file=no --project=. tools/ci.jl --native-providers
+      - name: Check the retained panel and sleeping workshop windows on X11 and Wayland
+        if: matrix.os == 'Linux'
+        timeout-minutes: 10
+        env:
+          LIBGL_ALWAYS_SOFTWARE: 'true'
+        run: |
+          julia --startup-file=no --project=. tools/ci.jl --ui --vulkan --test
+          julia --startup-file=no --project=. tools/ci.jl --ui --window --smoke
+          julia --startup-file=no --project=. tools/ci.jl --workshop-idle
+      - name: Check scheduler allocations and profile retained edits and CPU redraws
+        if: matrix.os == 'Linux'
+        run: |
+          julia --startup-file=no --project=. tools/ci.jl --canvas-views
+          julia --startup-file=no --project=. tools/ci.jl --ui --benchmark
+          head -n 3 reports/ui-performance/profile.txt
+      - name: Publish UI timings, allocations and GC samples
+        if: matrix.os == 'Linux'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ui-performance-${{ matrix.arch }}
+          path: reports/ui-performance/
+          if-no-files-found: error
+      - name: Check mesh interchange and compare imported scene pixels on CPU and Vulkan
+        if: matrix.os == 'Linux'
+        env:
+          VELLUM_TEST_VULKAN: required
+          VELLUM_TEST_MESH_WINDOW: required
+        run: julia --startup-file=no --project=. tools/ci.jl --mesh-io
+      - name: Verify borrowed EGL drawables and native X11 resize
+        if: matrix.os == 'Linux'
+        env:
+          LIBGL_ALWAYS_SOFTWARE: 'true'
+        run: xvfb-run -a julia --startup-file=no --project=. tools/ci.jl --egl-window x11
       - name: Compare raw Vulkan pixels on X11 and an isolated Wayland compositor
         id: window_pixels
         if: matrix.os == 'Linux'
@@ -48,11 +88,47 @@ jobs:
           name: vulkan-window-pixels-${{ matrix.arch }}
           path: reports/vulkan-windows/
           if-no-files-found: error
+      - name: Compare borrowed OpenGL pixels on isolated Wayland and X11 displays
+        id: opengl_window_pixels
+        if: matrix.os == 'Linux'
+        env:
+          LIBGL_ALWAYS_SOFTWARE: 'true'
+        run: |
+          julia --startup-file=no --project=. tools/ci.jl --virtual-opengl-windows
+          julia --startup-file=no --project=. tools/ci.jl --virtual-opengl-windows --x11-fractional
+      - name: Publish the OpenGL compositor captures and measurements
+        if: "!cancelled() && (steps.opengl_window_pixels.outcome == 'success' || steps.opengl_window_pixels.outcome == 'failure')"
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: opengl-window-pixels-${{ matrix.arch }}
+          path: reports/opengl-windows/
+          if-no-files-found: error
       - name: Verify Wasm calls and pixels on Canvas 2D, WebGL2 and WebGPU
         if: matrix.os == 'Linux' && matrix.arch == 'x86_64'
+        run: julia --startup-file=no --project=. tools/ci.jl --browser --enable-unsafe-swiftshader --use-angle=swiftshader --enable-features=Vulkan --use-vulkan=swiftshader
+      - name: Exercise offline touch controls in a phone-sized Chromium viewport
+        if: matrix.os == 'Linux' && matrix.arch == 'x86_64'
+        run: julia --startup-file=no --project=. tools/ci.jl --browser --mobile-smoke --enable-unsafe-swiftshader --use-angle=swiftshader --enable-features=Vulkan --use-vulkan=swiftshader
+      - name: Exercise offline retained panels and floating windows
+        if: matrix.os == 'Linux' && matrix.arch == 'x86_64'
+        id: retained_ui
+        run: julia --startup-file=no --project=. tools/ci.jl --browser --retained-ui --desktop-ui --enable-unsafe-swiftshader --use-angle=swiftshader --enable-features=Vulkan --use-vulkan=swiftshader
+      - name: Publish the browser desktop screenshots and measurements
+        if: "!cancelled() && (steps.retained_ui.outcome == 'success' || steps.retained_ui.outcome == 'failure')"
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: browser-desktop
+          path: reports/desktop-ui/
+          if-no-files-found: error
+      - name: Verify glTF and GLB exports in the Khronos validator and an independent viewer
+        if: matrix.os == 'Linux' && matrix.arch == 'x86_64'
         run: |
-          julia --startup-file=no --project=tools/browser -e 'using Pkg; Pkg.instantiate()'
-          JULIA_LOAD_PATH="@:$GITHUB_WORKSPACE/tools/browser:@stdlib" julia --startup-file=no --project=. tools/browser/check.jl --enable-unsafe-swiftshader --use-angle=swiftshader --enable-features=Vulkan --use-vulkan=swiftshader
+          mesh_check=$(mktemp -d)
+          npm install --prefix "$mesh_check" --ignore-scripts --no-audit --no-fund gltf-validator@2.0.0-dev.3.10 three@0.180.0
+          cp packages/VellumMeshIO/test/fixtures/BoxTextured.glb "$mesh_check"
+          julia --project=packages/VellumMeshIO -e 'using Pkg; Pkg.instantiate()'
+          julia --project=packages/VellumMeshIO -e 'using VellumMeshIO; cd(only(ARGS)) do; model=readmesh("BoxTextured.glb"); writemesh("exported.gltf",model); writemesh("exported.glb",model); end' "$mesh_check"
+          node tools/mesh/check_gltf.mjs "$mesh_check" "$mesh_check/BoxTextured.glb" "$mesh_check/exported.gltf" "$mesh_check/exported.glb"
       - name: Compare tutorial scripts, published guides and fresh IJulia notebooks
         if: matrix.os == 'Linux' && matrix.arch == 'x86_64'
         run: |
@@ -60,6 +136,7 @@ jobs:
           "$RUNNER_TEMP/vellum-jupyter/bin/pip" install 'nbclient==0.11.0'
           julia --startup-file=no --project=docs -e 'using Pkg; Pkg.instantiate()'
           JUPYTER_EXECUTE="$RUNNER_TEMP/vellum-jupyter/bin/jupyter-execute" julia --startup-file=no --project=docs docs/check_notebooks.jl
+          julia --startup-file=no --project=. tools/check_workshop_commands.jl
       - name: Compare all committed playground previews with the Julia lessons
         if: matrix.os == 'Linux' && matrix.arch == 'x86_64'
         run: |
@@ -99,8 +176,15 @@ jobs:
               fetch -o /tmp/julia-src.tgz https://github.com/JuliaLang/julia/releases/download/v1.13.4/julia-1.13.4-full.tar.gz
               test "$(sha256 -q /tmp/julia-src.tgz)" = 55bb4442c887a3e99f287b53c467fdd5e78e376344ea2a84865742d13a27d71c
               tar -xf /tmp/julia-src.tgz -C /tmp
-              gmake -C /tmp/julia-1.13.4 -j2 USE_BINARYBUILDER=0 prefix=/opt/julia install
+              fortran_runtime=$(gfortran -print-file-name=libgfortran.so)
+              test -f "$fortran_runtime"
+              LIBRARY_PATH="$(dirname "$fortran_runtime")${LIBRARY_PATH:+:$LIBRARY_PATH}" \
+                gmake -C /tmp/julia-1.13.4 -j2 USE_BINARYBUILDER=0 prefix=/opt/julia install
             fi
           run: |
             set -eu
             /opt/julia/bin/julia --startup-file=no --project=. tools/ci.jl FreeBSD "$EXPECTED_ARCH"
+            /opt/julia/bin/julia --startup-file=no --project=. tools/ci.jl --mesh-io
+            if [ "$EXPECTED_ARCH" = x86_64 ]; then
+              /opt/julia/bin/julia --startup-file=no --project=. tools/text/check_freetype_layout.jl
+            fi

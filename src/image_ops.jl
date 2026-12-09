@@ -1,27 +1,20 @@
-# ---------- image ops (T007a) ----------
-# Upstream: pixie/images.nim -- getRgbaSmooth (L367), minifyBy2 (L168),
-# magnifyBy2 (L232), applyOpacity (L261), subImage (L111), blendRect (L484),
-# drawSmooth (L547), draw (L652), drawTiled/drawCorrect (L696/L421).
-#
-# Pinned arithmetic notes:
-# - `image[x, y]` returns transparent for out-of-bounds (images.nim L37).
-# - `h = 0.5` is the half-pixel sampling offset (images.nim L5).
-# - `mix` is pixie common.nim's byte mix (already ported in Vellum.jl).
-# - `round` in minify/applyOpacity is the tie-away-from-zero chroma/Nim round
-#   (roundHalfAway here), and `*`(ColorRGBX, float32) is the opacity formula
-#   from Vellum.jl (`x = round(o * 255)`, `c = (c * x + 127) div 255`).
-# - The `draw` smooth/blending decision, minify/magnify loops (including the
-#   transform rescale `transform * scale(2|1/2)`) and the drawSmooth
-#   scanline walk are ported exactly (integer trunc/ceil/floor casts; the
-#   MaskBlend branches zero the uncovered regions as upstream's zeroMem
-#   calls do). `drawTiled` is upstream `drawCorrect(tiled = true)`; it
-#   dispatches per pixel through `blender`, which now carries the mask modes
-#   (T007b) -- upstream has no zeroMem special cases in drawCorrect; those
-#   live in blendRect/drawSmooth only.
+# ---------- image operations ----------
+# Smooth sampling treats out-of-bounds pixels as transparent and uses a
+# half-pixel offset. The integer blit and smooth draw paths clear uncovered
+# regions for MaskBlend. Tiled draws use per-pixel blend dispatch.
 
-const DRAW_H = Float32(0.5) # images.nim `const h = 0.5`
+"""
+    DRAW_H
 
-"""`bumpy`-free pixel read used by the smooth samplers: transparent outside."""
+Offset from the edge of a pixel to its center, in pixels.
+"""
+const DRAW_H = Float32(0.5)
+
+"""
+    _at(image::Image, x::Int, y::Int)
+
+Read a pixel at one-based coordinates. Return transparent black outside `image`.
+"""
 function _at(image::Image, x::Int, y::Int)
     if inside(image, x, y)
         return getColor(image, x, y)
@@ -30,14 +23,21 @@ function _at(image::Image, x::Int, y::Int)
 end
 
 """
-Bilinear sample at float coordinates (upstream `getRgbaSmooth`): the four
-corner pixels (transparent when outside and not `wrapped`, modulo-wrapped
-otherwise), mixed `x` then `y` with pixie `mix` when the fractional part is
-non-zero and the two neighbors differ.
+    getRgbaSmooth(image::Image, x::Float32, y::Float32, wrapped::Bool=false)
+
+Interpolate premultiplied pixels at zero-based coordinates, mixing along
+x then y. With `wrapped=true`, sample the image periodically. Otherwise
+out-of-bounds pixels are transparent black.
 """
 function getRgbaSmooth(image::Image, x::Float32, y::Float32, wrapped::Bool = false)
     _getRgbaSmooth(image,x,y,wrapped)
 end
+
+"""
+    _getRgbaSmooth(image, x::Float32, y::Float32, wrapped::Bool=false)
+
+Sample an image or a leased image level with bilinear interpolation.
+"""
 function _getRgbaSmooth(image, x::Float32, y::Float32, wrapped::Bool = false)
     x0 = Int(floor(x))
     y0 = Int(floor(y))
@@ -74,7 +74,7 @@ function _getRgbaSmooth(image, x::Float32, y::Float32, wrapped::Bool = false)
 end
 
 """
-Downscale by `2^power` (upstream `minifyBy2`): 2x2 averaging with `+ 2 div 4`,
+Downscale by `2^power`: 2x2 averaging with `+ 2 div 4`,
 odd trailing rows/columns as `mix(pixels, 0.5) * 0.5`, the odd corner as
 `* 0.25`.
 """
@@ -127,7 +127,7 @@ function minifyBy2(image::Image, power::Int = 1)
     return src
 end
 
-"""Upscale by `2^power` by duplicating pixels (upstream `magnifyBy2`)."""
+"""Upscale by `2^power` by duplicating pixels."""
 function magnifyBy2(image::Image, power::Int = 1)
     power < 0 && throw(ArgumentError("Cannot magnifyBy2 with negative power"))
     s = 2 ^ power
@@ -146,7 +146,7 @@ function magnifyBy2(image::Image, power::Int = 1)
 end
 
 """
-Multiply every channel by `opacity` (upstream `applyOpacity`):
+Multiply every channel by `opacity`:
 `o = round(255 * opacity)`; 255 is the identity, 0 clears the image.
 """
 function applyOpacity(image::Image, opacity::Float32)
@@ -172,8 +172,8 @@ applyOpacity(image::Image, opacity::Real) = # T014
     applyOpacity(image, Float32(opacity))
 
 """
-Copy the (x, y, w, h) sub-rectangle of `image` (upstream `subImage`);
-invalid parameters raise (upstream `PixieError`).
+Copy the (x, y, w, h) sub-rectangle of `image`;
+invalid parameters raise.
 """
 function subImage(image::Image, x::Int, y::Int, w::Int, h::Int)
     # Overflow-safe (M004): the end-coordinate test `x + w > width`
@@ -199,6 +199,11 @@ end
 
 # ---------- zeroMem helpers (MaskBlend branches) ----------
 
+"""
+    _zeroRows(image::Image, y0::Int, count::Int)
+
+Clear `count` complete rows from zero-based row `y0`. The caller clips the span.
+"""
 function _zeroRows(image::Image, y0::Int, count::Int)
     count <= 0 && return nothing
     d = image.data
@@ -209,6 +214,11 @@ function _zeroRows(image::Image, y0::Int, count::Int)
     return nothing
 end
 
+"""
+    _zeroRowSegment(image::Image, x0::Int, y::Int, count::Int)
+
+Clear `count` pixels from zero-based coordinates `(x0, y)` on one clipped row.
+"""
 function _zeroRowSegment(image::Image, x0::Int, y::Int, count::Int)
     count <= 0 && return nothing
     d = image.data
@@ -217,13 +227,13 @@ function _zeroRowSegment(image::Image, x0::Int, y::Int, count::Int)
     return nothing
 end
 
-# ---------- blendRect (upstream L484) ----------
+# ---------- blendRect ----------
 
 """
-Blit `b` onto `a` at integer pixel `pos` (upstream `blendRect`): Normal/
+Blit `b` onto `a` at integer pixel `pos`: Normal/
 Overwrite copy the rows, MaskBlend zeros the uncovered parts and multiplies
 by the mask alpha (blendMask), anything else dispatches through `blender`.
-Completely outside `a` + MaskBlend clears `a` (upstream).
+Completely outside `a` + MaskBlend clears `a`.
 """
 function blendRect(a::Image, b::Image, pos::NTuple{2,Int}, blendMode)
     px, py = pos
@@ -330,7 +340,7 @@ function blendRect(a::Image, b::Image, pos::NTuple{2,Int}, blendMode)
     return nothing
 end
 
-# ---------- drawSmooth (upstream L547) ----------
+# ---------- drawSmooth ----------
 
 """
 Scanline intersection check (bumpy `intersects(Line, Segment, at)`, L507):
@@ -349,14 +359,22 @@ function _intersectsLine(l::Line, s::Segment)
 end
 
 """
-Smooth-draw `b` onto `a` under `transform` (upstream `drawSmooth`): clip the
-destination scanlines to the transformed source perimeter, sample
-`getRgbaSmooth` per pixel along the inverse movement vectors, and blend the
-rows (Normal/Overwrite/MaskBlend special cases as upstream, else `blender`).
+    drawSmooth(a::Image, b::Image, tform::Mat3, blendMode)
+
+Draw `b` into `a` with bilinear sampling under the source-to-destination
+transform. `MaskBlend` clears destination pixels outside the source.
 """
 function drawSmooth(a::Image, b::Image, tform::Mat3, blendMode)
     _drawSmooth(a,b,tform,blendMode)
 end
+
+"""
+    _drawSmooth(a::Image, b, tform::Mat3, blendMode)
+
+Composite an image or leased image level into `a`. Clip destination
+scanlines to the transformed source perimeter and sample through the
+inverse transform.
+"""
 function _drawSmooth(a::Image, b, tform::Mat3, blendMode)
     corners = [
         tform * Vec2(0f0, 0f0),
@@ -418,7 +436,10 @@ function _drawSmooth(a::Image, b, tform::Mat3, blendMode)
         end
         xStart = clamp(Int(floor(xMin)), 0, aw)
         xEnd = clamp(Int(ceil(xMax)), 0, aw)
-        xEnd - xStart == 0 && continue
+        if xEnd <= xStart
+            blendMode === MaskBlend && _zeroRows(a, y, 1)
+            continue
+        end
 
         srcPos = p + dx * Float32(xStart) + dy * Float32(y)
         srcPos = Vec2(srcPos.x - DRAW_H, srcPos.y - DRAW_H)
@@ -464,7 +485,7 @@ end
 _fract(v::Float32) = abs(v) - trunc(abs(v))
 
 """
-Draw `b` onto `a` with `transform` and `blendMode` (upstream `draw`, L652):
+Draw `b` onto `a` with `transform` and `blendMode`:
 normalize the sampling step with `minifyBy2`/`magnifyBy2`, then take the
 smooth path when anything is rotated/scaled or the translation has a
 fractional part, else the integer `blendRect` fast path.
@@ -488,7 +509,7 @@ function draw(
         dx = dx / Float32(2)
         dy = dy / Float32(2)
         filterBy2 = filterBy2 / Float32(2)
-        # Pinned: transform rescaled in the loops (images.nim `draw`).
+        # Rescale the transform with the source image.
         tform = tform * scale(Vec2(Float32(2), Float32(2)))
     end
 
@@ -523,10 +544,8 @@ function draw(
 end
 
 """
-Draw `src` tiled (repeating) onto `dst` under `mat` (upstream `drawTiled`,
-L696 = `drawCorrect(..., tiled = true)`): the minify/magnify normalization
-also rescales the inverse transform (where `draw` does not), then per-pixel
-wrapped sampling blended through `blender` (all 20 modes, masks included).
+Draw `src` repeatedly onto `dst` using `mat`. The sampling transform accounts
+for source rescaling, and wrapped samples use the selected per-pixel blend mode.
 """
 function drawTiled(
     dst::Image, src::Image, mat::Mat3 = mat3(); blendMode = NormalBlend
@@ -582,40 +601,14 @@ function _drawTiled(dst::Image,b,inv::Mat3,blendMode)
 end
 
 # ---------- image effects (T007b) ----------
-# Upstream: pixie/images.nim -- flipHorizontal (L78), flipVertical (L90),
-# rotate90 (L100), diff (L138), invert (L279), ceil (L294), blur (L304),
-# resize (L701), spread (L716), shadow (L776), superImage (L794),
-# opaqueBounds (L805); pixie/internal.nim -- gaussianKernel (L17),
-# toPremultipliedAlpha (L86).
-#
-# Pinned arithmetic notes:
-# - `gaussianKernel`: `s` is Float32; `2 * PI * s^2`, the `1/sqrt(...)`
-#   factor and the product `a` are Float64 (Nim widens mixed float ops);
-#   only `exp(...)` stays Float32 (expf); `total` is the Float64 sum and
-#   the normalized weights are re-stored as Float32. `f * 255 * 256` is
-#   Float32, rounded tie-away-from-zero, then truncated to UInt16. All
-#   288 fixture weights (radii 1..16, gaussian_kernel.tsv) match exactly.
-# - `spread` and `blur` retain their X passes in bounded row rings.
-# - `blur` accumulates in integers that stay below 255 * sum(kernel)
-#   (< 2^32, upstream's uint32 accumulators), so Int64 is exact; the
-#   final channel is `(acc div 256) div 255` (images.nim L332-338).
-# - `rotate90` is the only effect that upstream mutates in place while
-#   also changing dimensions; `Image` is immutable here, so it returns
-#   the rotated image. Every other effect mutates `image.data` in place
-#   and returns nothing, as upstream.
-# - `invert` re-premultiplies with the two-pass `toPremultipliedAlpha`
-#   (internal.nim L86): per channel `(c * a + 127) div 255` when
-#   `a != 255` (a no-op at 255, so a single pass is equivalent).
+# Blur uses two separable passes with integer weights. Each channel is
+# quantized as (acc div 256) div 255 after each pass.
 
-"""
-1D Gaussian kernel weights for `radius` (upstream `gaussianKernel`,
-internal.nim L17): `2*radius+1` UInt16 values in [0, 255]*256, summing to
-~65280.
-"""
+"""Return `2*radius+1` Gaussian weights as UInt16 values scaled by 256."""
 function gaussianKernel(radius::Int)
     out = Vector{UInt16}(undef, 2 * radius + 1)
     floats = Vector{Float32}(undef, 2 * radius + 1)
-    total = 0.0 # Float64, as upstream infers `var total = 0.0`
+    total = 0.0
     for step in -radius:radius
         s = Float32(radius) / Float32(2.2) # 2.2 matches Figma
         a = (1.0 / sqrt(2.0 * pi * Float64(s * s))) *
@@ -634,7 +627,7 @@ function gaussianKernel(radius::Int)
     return out
 end
 
-"""Flip the image in place around the Y axis (upstream `flipHorizontal`)."""
+"""Flip the image in place around the Y axis."""
 function flipHorizontal(image::Image)
     halfW = image.width ÷ 2
     for y in 1:image.height
@@ -647,7 +640,7 @@ function flipHorizontal(image::Image)
     return nothing
 end
 
-"""Flip the image in place around the X axis (upstream `flipVertical`)."""
+"""Flip the image in place around the X axis."""
 function flipVertical(image::Image)
     halfH = image.height ÷ 2
     for y in 1:halfH
@@ -660,11 +653,7 @@ function flipVertical(image::Image)
     return nothing
 end
 
-"""
-Rotate the image 90 degrees clockwise (upstream `rotate90`). Upstream
-mutates the image in place; `Image` is immutable here, so the rotated
-image is returned instead.
-"""
+"""Return a new image rotated 90 degrees clockwise."""
 function rotate90(image::Image)
     rotated = newImage(image.height, image.width)
     for y in 1:rotated.height
@@ -676,9 +665,9 @@ function rotate90(image::Image)
 end
 
 """
-Compare `image` against `master` (upstream `diff`): returns
+Compare `image` against `master`: returns
 `(score, diffImage)`. The score is the mean absolute per-channel
-difference in percent, computed in Float32 as upstream
+difference in percent, computed in Float32
 (`100 * diffScore / diffTotal`); `diffImage` is the `max` of both sizes,
 alpha 255, `r = |Δa|`, `g = clamp(Δrgb, 0, 255)`, `b = clamp(-Δrgb, 0,
 255)`, with out-of-bounds pixels reading as transparent.
@@ -709,8 +698,7 @@ function diff(master::Image, image::Image)
 end
 
 """
-Invert all channels in place, then restore premultiplied alpha
-(upstream `invert`): `c = 255 - c`, then the (straight) rgb channels are
+Invert all channels in place, then restore premultiplied alpha: `c = 255 - c`, then the (straight) rgb channels are
 rescaled by the inverted alpha with `(c * a + 127) div 255`.
 """
 function invert(image::Image)
@@ -733,7 +721,7 @@ function invert(image::Image)
 end
 
 """
-`ceil` in place (upstream `ceil`): per channel, 0 stays 0, anything else
+`ceil` in place: per channel, 0 stays 0, anything else
 becomes 255. Extends the (imported) Base generic, so `ceil(Float32)`
 calls elsewhere in the module are unaffected.
 """
@@ -757,7 +745,7 @@ function _roundRadius(v::Float32)
 end
 
 """
-Gaussian blur in place (upstream `blur`): `radius` is rounded to an int
+Gaussian blur in place: `radius` is rounded to an int
 (0 is a no-op, negative raises); separable X then Y passes quantize between
 passes, with samples outside the image reading as `outOfBounds`.
 """
@@ -888,7 +876,7 @@ blur(image::Image, radius::Real, outOfBounds::ColorRGBX =
     blur(image, Float32(radius), outOfBounds)
 
 """
-Resize to (width, height) (upstream `resize`): a copy when the size is
+Resize to (width, height): a copy when the size is
 unchanged, else an OverwriteBlend `draw` under the box scale.
 """
 function resize(srcImage::Image, width::Int, height::Int)
@@ -905,8 +893,7 @@ function resize(srcImage::Image, width::Int, height::Int)
 end
 
 """
-Grow (spread > 0) or shrink (spread < 0) the mask in place (upstream
-`spread`): max/min pooling of alpha over a rounded `spread` window with
+Grow (spread > 0) or shrink (spread < 0) the mask in place: max/min pooling of alpha over a rounded `spread` window with
 early break at the extremum, the result written as an alpha-only mask
 (rgbx(0,0,0,a)); 0 is a no-op.
 """
@@ -959,7 +946,7 @@ spread(image::Image, s::Real) = # T014
     spread(image, Float32(s))
 
 """
-Build a shadow image (upstream `shadow`): the source at `offset`
+Build a shadow image: the source at `offset`
 (OverwriteBlend), grown by `spread`, blurred by `blur`, used as a mask
 over a `color`-filled canvas (MaskBlend draw).
 """
@@ -1000,19 +987,9 @@ function _shadow_colorize(mask::Image, color)
 end
 
 """
-Sub-image or padded super image (upstream `superImage`): copy the exact
-integer intersection into a new transparent (w, h) image.
-Deviation (M004): upstream's `abs(offset) >= extent` early exit wrongly
-reported "no overlap" for negative offsets whose window still reaches
-the image (e.g. x = -width with w > width); the no-overlap test here is
-the derived rectangle intersection `[x, x+w) × [y, y+h)` vs
-`[0, width) × [0, height)`. Both predicates are written as size
-comparisons (`x <= -w`), never as end coordinates (`x + w`), which
-would overflow for extreme x (M004 correction:
-`superImage(Image(3, 2), typemax(Int), 0, 1, 1)` wrapped into the
-subImage branch and raised BoundsError instead of a transparent 1×1).
-Invalid (non-positive) w/h still raise the checked constructor's
-dimension error.
+Copy the intersection of the requested rectangle and the source image into
+a transparent image of size (w, h). Uncovered pixels remain transparent.
+The overlap check uses size comparisons to avoid integer overflow.
 """
 function superImage(image::Image, x::Int, y::Int, w::Int, h::Int)
     result = newImage(w, h)
@@ -1035,7 +1012,7 @@ function superImage(image::Image, x::Int, y::Int, w::Int, h::Int)
 end
 
 """
-Bounds of the non-transparent pixels (upstream `opaqueBounds`): a zero
+Bounds of the non-transparent pixels: a zero
 Rect when nothing is visible, otherwise the tight box of alpha != 0.
 """
 function opaqueBounds(image::Image)

@@ -1,11 +1,28 @@
-"""Capture glyf text as contiguous face-homogeneous nodes in one isolated group.
+"""
+    Vellum.capture_text!(edit, text, (x,y); language="", script=:auto, features=(), fallback_fonts=())
 
-Call inside transaction!. Tuple origins remain relative to the common position;
-the complete original String and exact font revisions remain in every child.
+Shape text during the transaction and capture glyph positions in an isolated
+retained group. Register a `FontData` resource, then set the edit's `font`,
+`font_size` and `fill` before calling. Captured glyphs can be exported to
+standalone HTML as well as rendered on the CPU. Font bytes must cover the text;
+text shaping requires the HarfBuzz provider in the application environment.
+For an empty string the node contains no glyphs and can be deferred.
+
+By contrast `draw_text!` without glyphs defers shaping until rendering and is
+useful when the destination has a shaping provider; standalone document export
+requires captured glyphs. Origins are relative to the supplied position and
+the source text and exact font revisions are retained.
 """
 function capture_text!(edit::CanvasEdit,text::AbstractString,position::Tuple{Real,Real};
                        language::AbstractString="",script::Symbol=:auto,features=(),
                        fallback_fonts=())
+    return _capture_text!(edit,text,position,nothing;language,script,features,fallback_fonts)
+end
+
+"""Capture glyphs using an optional owner-managed face cache. Runs remain local to each capture."""
+function _capture_text!(edit::CanvasEdit,text::AbstractString,position::Tuple{Real,Real},face_cache;
+                        language::AbstractString="",script::Symbol=:auto,features=(),
+                        fallback_fonts=())
     active_edit(edit)
     content = String(text)
     isvalid(content) && ncodeunits(content) <= 1_000_000 ||
@@ -19,9 +36,9 @@ function capture_text!(edit::CanvasEdit,text::AbstractString,position::Tuple{Rea
     run = TextRun(content,map(logical,position),state,(),String(language),script,tags,refs)
     work = _TextPreparation(128*1024*1024)
     _withTextPreparation(work) do
-        faces,keys,allrefs = _textFaces(run,edit.resources,edit.canvas,UInt64(0),nothing)
+        faces,keys,allrefs = _textFaces(run,edit.resources,edit.canvas,UInt64(0),face_cache)
         try
-            layout,faces = _textLayout(run,faces,keys,UInt64(0),nothing)
+            layout,faces = _textLayout(run,faces,keys,UInt64(0),face_cache)
             segments = Tuple{ResourceRef,Vector{Tuple{UInt32,Float64,Float64,UInt32}}}[]
             count = 0
             _foreachTextGlyph(run,layout,faces,keys) do index,gid,x,y,byte
@@ -48,7 +65,7 @@ function capture_text!(edit::CanvasEdit,text::AbstractString,position::Tuple{Rea
                 end
             end
         finally
-            foreach(face -> _hbRetireFont!(face.opentype),faces)
+            isnothing(face_cache) && foreach(face -> _hbRetireFont!(face.opentype),faces)
         end
     end
 end

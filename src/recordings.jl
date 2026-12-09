@@ -1,7 +1,6 @@
 # ---------- recording and replay ----------
 #
-# New capability (no upstream reference — D011 reserved the
-# Picture/PictureRecorder seam). The display list records core-kernel
+# The display list records core-kernel
 # invocations (fillPath/strokePath/clear/draw-image lowering + group ops),
 # so CPU replay re-executes exactly the calls the immediate pipeline would
 # have made: default-size replay is byte-identical to direct drawing by
@@ -15,17 +14,38 @@
 
 # ---------- op records ----------
 
+"""
+    PicOp
+
+Base type for commands and scope records in a picture display list.
+"""
 abstract type PicOp end
 
-"""Cumulative clip entry with its insertion-time transform."""
+"""
+    PicClip
+
+Store the path and winding rule for a clip in picture coordinates under the
+identity transform. The caller supplies the path reference.
+"""
 struct PicClip
     path::Path
     windingRule::WindingRule
     transform::Mat3
 end
+"""
+    PicClip(path::Path, rule::WindingRule)
+
+Store the path and winding rule for a clip in picture coordinates under the
+identity transform. The caller supplies the path reference.
+"""
 PicClip(path::Path, rule::WindingRule) = PicClip(path,rule,mat3())
 
-"""`fillPath(target, path, paint; transform = T * tform, windingRule)`."""
+"""
+    FillOp
+
+A filled outline with owned path and paint, a picture-space transform, and the
+rule for contour winding.
+"""
 struct FillOp <: PicOp
     path::Path
     paint::Paint
@@ -33,8 +53,12 @@ struct FillOp <: PicOp
     windingRule::WindingRule
 end
 
-"""`strokePath(target, path, paint; transform = T * tform, ...settings)`
-(solid paints only — record boundary)."""
+"""
+    StrokeOp
+
+An owned outline path, its paint, transform and stroke parameters. Width and
+dash lengths use picture units.
+"""
 struct StrokeOp <: PicOp
     path::Path
     paint::Paint
@@ -46,17 +70,31 @@ struct StrokeOp <: PicOp
     dashes::Vector{Float32}
 end
 
-"""Erase `r` under the recorded transform and clipping region."""
+"""
+    ClearOp
+
+Create an erasure command with an empty clip list and the supplied picture-
+space transform.
+"""
 struct ClearOp <: PicOp
     r::Rect
     tform::Mat3
     clips::Vector{PicClip}
 end
+"""
+    ClearOp(r::Rect,tform::Mat3)
+
+Create an erasure command with an empty clip list and the supplied picture-
+space transform.
+"""
 ClearOp(r::Rect,tform::Mat3) = ClearOp(r,tform,PicClip[])
 
-"""drawImage lowering: ImagePaint fill of the dest rect `r`; `imageMat` is
-the picture-space matrix the Context computes (ctx.mat * translate *
-scale). Replay applies the canvas mapping to both matrices."""
+"""
+    DrawImageOp
+
+A captured source image and its destination rectangle. `imageMat` maps source
+pixels to picture space and `tform` maps the destination path.
+"""
 struct DrawImageOp <: PicOp
     image::Image
     imageMat::Mat3
@@ -65,9 +103,11 @@ struct DrawImageOp <: PicOp
 end
 
 """
-Dense crop owned by a retained document export. `imageMat` maps its
-top-left pixel coordinates into the document, and `sampling` records the
-viewer's requested resampling. Multiple placements can share `image`.
+    DocumentImageOp
+
+Dense crop owned by a retained document export. `imageMat` maps its top-left
+pixel coordinates into the document, and `sampling` records the viewer's
+requested resampling. Multiple placements can share `image`.
 """
 struct DocumentImageOp <: PicOp
     image::Image
@@ -75,26 +115,34 @@ struct DocumentImageOp <: PicOp
     sampling::Symbol
 end
 
-"""Group scope (explicit saveLayer or the implicit wrappers the Context
-routers add: clip-at-root and the globalAlpha != 1 layer). `opacity` is
-applied to the scratch before compositing (the raster applyOpacity)."""
+"""
+    GroupStart
+
+Open an isolated scratch layer. Its opacity is applied once when the group
+closes.
+"""
 struct GroupStart <: PicOp
     opacity::Float32
 end
 
-"""Close a group: the ambient clip list at restore time is rasterized onto
-the scratch (first Overwrite-white, rest MaskBlend-white), MaskBlended,
-then the scratch is Normal-drawn onto the parent. Matches the raster
-restore's poppedMask semantics exactly (clips leak to the outer group,
-as in the immediate pipeline)."""
+"""
+    GroupEnd
+
+Composite one scratch layer onto the parent, using the clip entries captured
+when the group closes. Clips are in logical picture coordinates.
+"""
 struct GroupEnd <: PicOp
     clips::Vector{PicClip}
 end
 
 # ---------- picture / recorder ----------
 
-"""Immutable display list. Owns all snapshots; `size` is the logical
-canvas (Int pixel components); `ops` is the kernel-call list in order."""
+"""
+    Picture
+
+View of a finished display list. `size` gives its logical dimensions and `ops`
+holds the captured operations in paint order.
+"""
 struct Picture
     ops::Vector{PicOp}
     size::Vec2
@@ -102,7 +150,12 @@ end
 
 # ---------- recording context ----------
 
-"""Saved recording state, including the layer depth at the time of the save."""
+"""
+    RecState
+
+Saved recording state, including the paint references, copied clip list and
+dash vector, and the explicit layer depth at the time of the save.
+"""
 struct RecState
     fillStyle::SomePaint
     strokeStyle::SomePaint
@@ -122,10 +175,10 @@ struct RecState
 end
 
 """
-Drawing surface of a `PictureRecorder`: same state fields and method
-signatures as `Context` (D011 coordinate conventions, T014 Real boundary
-forms), but drawing appends snapshot ops instead of rasters. The current
-path is state, as in `Context`.
+    RecordingContext
+
+Draw into a stateful command recorder. Path and paint are snapshotted at draw
+time, and the recorder rejects mutation once its picture is finished.
 """
 mutable struct RecordingContext
     size::Vec2
@@ -151,14 +204,22 @@ mutable struct RecordingContext
     finished::Bool
 end
 
-"""One-shot recording surface (D030): `recorder.ctx` is the
-`RecordingContext`; `finishRecording` consumes it."""
+"""
+    PictureRecorder
+
+One-shot picture recorder. Draw on `ctx`, then call `finishRecording` to obtain
+the captured display list.
+"""
 mutable struct PictureRecorder
     ctx::RecordingContext
 end
 
-"""Recording context over a logical `width x height` canvas (defaults
-mirror `Context(image)`)."""
+"""
+    RecordingContext(width::Int, height::Int)
+
+Initialize a recorder state with an empty path and display list for the given
+logical dimensions.
+"""
 function RecordingContext(width::Int, height::Int)
     return RecordingContext(
         Vec2(Float32(width), Float32(height)),
@@ -184,14 +245,24 @@ function RecordingContext(width::Int, height::Int)
         false)
 end
 
+"""
+    PictureRecorder(width::Int, height::Int)
+
+Open a new recorder with its own drawing state and an empty display list of the
+given logical size.
+"""
 function PictureRecorder(width::Int, height::Int)
     return PictureRecorder(RecordingContext(width, height))
 end
 
-"""Consume the recorder: returns the Picture and blocks further drawing
-(one-shot contract; drawing on a finished recorder raises ArgumentError).
-Unclosed saveLayer groups are allowed: as in the immediate pipeline,
-their content is never composited and the replay discards it."""
+"""
+    finishRecording(r::PictureRecorder)
+
+Consume the recorder: returns the Picture and blocks further drawing (one-shot
+contract; drawing on a finished recorder raises ArgumentError). Unclosed
+saveLayer groups are allowed: as in the immediate pipeline, their content is
+never composited and the replay discards it.
+"""
 function finishRecording(r::PictureRecorder)
     r.ctx.finished && throw(ArgumentError("recorder already finished"))
     p = Picture(r.ctx.ops, r.ctx.size)
@@ -201,15 +272,23 @@ end
 
 # ---------- internals ----------
 
-"""Reject drawing on a finished recorder."""
+"""
+    _recCheck(rctx::RecordingContext)
+
+Reject drawing on a finished recorder.
+"""
 function _recCheck(rctx::RecordingContext)
     rctx.finished && throw(ArgumentError("recorder already finished"))
     return nothing
 end
 
-"""Snapshot a SomePaint: convert at the record boundary (a bad color
-string raises here, before any op is appended), deep-copy the paint, and
-copy the referenced image so the Picture is self-contained."""
+"""
+    _snapPaint(sp::SomePaint)
+
+Snapshot a SomePaint: convert at the record boundary (a bad color string raises
+here, before any op is appended), deep-copy the paint, and copy the referenced
+image so the Picture is self-contained.
+"""
 function _snapPaint(sp::SomePaint)
     p = copy(convert(Paint, sp))
     if p.image !== nothing
@@ -218,17 +297,29 @@ function _snapPaint(sp::SomePaint)
     return p
 end
 
-"""Begin a group scope (explicit saveLayer or an implicit Context wrapper)."""
+"""
+    _recBegin(rctx::RecordingContext, opacity::Float32)
+
+Begin a group scope (explicit saveLayer or an implicit Context wrapper).
+"""
 _recBegin(rctx::RecordingContext, opacity::Float32) =
     push!(rctx.ops, GroupStart(opacity))
 
-"""Close a group scope with the ambient clip list at restore time."""
+"""
+    _recEnd(rctx::RecordingContext)
+
+Close a group scope with the ambient clip list at restore time.
+"""
 _recEnd(rctx::RecordingContext) =
     push!(rctx.ops, GroupEnd(copy(rctx.clips)))
 
-"""The Context routing wrappers around a draw call: an implicit clip group
-when a clip is active at the root, then the globalAlpha layer — in the
-raster's nesting order (implicit outer, alpha inner)."""
+"""
+    _recWrap(rctx::RecordingContext, f)
+
+Call `f()` inside the implicit clip and opacity groups used by the immediate
+context. Truncate appended operations to the entry length if the callback
+raises.
+"""
 function _recWrap(rctx::RecordingContext, f)
     start = length(rctx.ops)
     implicit = !isempty(rctx.clips) && rctx.layer == 0
@@ -246,8 +337,12 @@ function _recWrap(rctx::RecordingContext, f)
     return nothing
 end
 
-"""Mirror of the Context `_ctxFont`: load (and cache) the typeface for
-`rctx.font`, then build a `Font` at `rctx.fontSize`."""
+"""
+    _recFont(rctx::RecordingContext)
+
+Load the configured typeface on its first use and construct a font at the
+current pixel size. An unset font raises `ArgumentError`.
+"""
 function _recFont(rctx::RecordingContext)
     if rctx.font == ""
         throw(ArgumentError("No font has been set on this Context"))
@@ -262,6 +357,12 @@ end
 
 # ---------- state ----------
 
+"""
+    _recState(rctx::RecordingContext; layerDepth::Int = rctx.layer)
+
+Snapshot recording state, including the current transform and copies of the
+clip list and dash vector. Record the supplied saved layer depth.
+"""
 function _recState(rctx::RecordingContext; layerDepth::Int = rctx.layer)
     return RecState(
         rctx.fillStyle, rctx.strokeStyle, rctx.globalAlpha,
@@ -272,8 +373,12 @@ function _recState(rctx::RecordingContext; layerDepth::Int = rctx.layer)
         rctx.font, rctx.fontSize, rctx.textAlign, rctx.textBaseline, copy(rctx.lineDash))
 end
 
-"""Mirror of `Context.save` (snapshot pushed, then the solid paints are
-re-copied in place)."""
+"""
+    save(rctx::RecordingContext)
+
+Mirror of `Context.save` (snapshot pushed, then the solid paints are re-copied
+in place).
+"""
 function save(rctx::RecordingContext)
     _recCheck(rctx)
     push!(rctx.stateStack, _recState(rctx))
@@ -286,8 +391,12 @@ function save(rctx::RecordingContext)
     return nothing
 end
 
-"""Mirror of `Context.saveLayer`: push state (parent layer depth) and open
-a group scope. `restore` closes it."""
+"""
+    saveLayer(rctx::RecordingContext)
+
+Mirror of `Context.saveLayer`: push state (parent layer depth) and open a group
+scope. `restore` closes it.
+"""
 function saveLayer(rctx::RecordingContext)
     _recCheck(rctx)
     push!(rctx.stateStack, _recState(rctx; layerDepth = rctx.layer))
@@ -296,7 +405,11 @@ function saveLayer(rctx::RecordingContext)
     return nothing
 end
 
-"""Restore the saved state and close the group opened by a matching layer save."""
+"""
+    restore(rctx::RecordingContext)
+
+Restore the saved state and close the group opened by a matching layer save.
+"""
 function restore(rctx::RecordingContext)
     _recCheck(rctx)
     isempty(rctx.stateStack) &&
@@ -325,49 +438,115 @@ end
 
 # ---------- transforms ----------
 
+"""
+    transform(rctx::RecordingContext, m::Mat3)
+
+Post-multiply the current drawing transform by the supplied affine matrix. The
+recorder must remain open.
+"""
 function transform(rctx::RecordingContext, m::Mat3)
     _recCheck(rctx)
     rctx.mat = rctx.mat * m
     return nothing
 end
 
+"""
+    translate(rctx::RecordingContext, v::Vec2)
+
+Post-multiply the current drawing transform by a translation in canvas units.
+The recorder must remain open.
+"""
 function translate(rctx::RecordingContext, v::Vec2)
     _recCheck(rctx)
     rctx.mat = rctx.mat * translate(v)
     return nothing
 end
+"""
+    translate(rctx::RecordingContext, x::Float32, y::Float32)
+
+Post-multiply the current drawing transform by a translation in canvas units.
+The recorder must remain open.
+"""
 translate(rctx::RecordingContext, x::Float32, y::Float32) =
     translate(rctx, Vec2(x, y))
+"""
+    translate(rctx::RecordingContext, x::Real, y::Real)
+
+Post-multiply the current drawing transform by a translation in canvas units.
+The recorder must remain open.
+"""
 translate(rctx::RecordingContext, x::Real, y::Real) =
     translate(rctx, Vec2(x, y))
 
+"""
+    scale(rctx::RecordingContext, v::Vec2)
+
+Post-multiply the current drawing transform by the supplied axis scale factors.
+The recorder must remain open.
+"""
 function scale(rctx::RecordingContext, v::Vec2)
     _recCheck(rctx)
     rctx.mat = rctx.mat * scale(v)
     return nothing
 end
+"""
+    scale(rctx::RecordingContext, x::Float32, y::Float32)
+
+Post-multiply the current drawing transform by the supplied axis scale factors.
+The recorder must remain open.
+"""
 scale(rctx::RecordingContext, x::Float32, y::Float32) =
     scale(rctx, Vec2(x, y))
+"""
+    scale(rctx::RecordingContext, x::Real, y::Real)
+
+Post-multiply the current drawing transform by the supplied axis scale factors.
+The recorder must remain open.
+"""
 scale(rctx::RecordingContext, x::Real, y::Real) = scale(rctx, Vec2(x, y))
 
+"""
+    rotate(rctx::RecordingContext, angle::Float32)
+
+Post-multiply the current drawing transform by a rotation by `angle` radians.
+The recorder must remain open.
+"""
 function rotate(rctx::RecordingContext, angle::Float32)
     _recCheck(rctx)
     rctx.mat = rctx.mat * rotate(angle)
     return nothing
 end
+"""
+    rotate(rctx::RecordingContext, angle::Real)
+
+Post-multiply the current drawing transform by a rotation by `angle` radians.
+The recorder must remain open.
+"""
 rotate(rctx::RecordingContext, angle::Real) = rotate(rctx, Float32(angle))
 
-"""`rctx.mat = m` (mirror of `Context.setTransform`)."""
+"""
+    setTransform(rctx::RecordingContext, m::Mat3)
+
+`rctx.mat = m` (mirror of `Context.setTransform`).
+"""
 function setTransform(rctx::RecordingContext, m::Mat3)
     _recCheck(rctx)
     rctx.mat = m
     return nothing
 end
 
-"""The current transform (mirror of `Context.getTransform`)."""
+"""
+    getTransform(rctx::RecordingContext)
+
+The current transform (mirror of `Context.getTransform`).
+"""
 getTransform(rctx::RecordingContext) = rctx.mat
 
-"""`rctx.mat = mat3()` (mirror of `Context.resetTransform`)."""
+"""
+    resetTransform(rctx::RecordingContext)
+
+`rctx.mat = mat3()` (mirror of `Context.resetTransform`).
+"""
 function resetTransform(rctx::RecordingContext)
     _recCheck(rctx)
     rctx.mat = mat3()
@@ -376,182 +555,413 @@ end
 
 # ---------- path builders (delegate to the current path, as Context) ----------
 
+"""
+    beginPath(rctx::RecordingContext)
+
+Replace the current path with an empty one. The recorder must remain open.
+"""
 function beginPath(rctx::RecordingContext)
     _recCheck(rctx)
     rctx.path = newPath()
     return nothing
 end
 
+"""
+    moveTo(rctx::RecordingContext, v::Vec2)
+
+Start a new subpath at the supplied point in canvas units. The recorder must
+remain open.
+"""
 function moveTo(rctx::RecordingContext, v::Vec2)
     _recCheck(rctx)
     moveTo(rctx.path, v)
     return nothing
 end
+"""
+    moveTo(rctx::RecordingContext, x::Float32, y::Float32)
+
+Start a new subpath at the supplied point in canvas units. The recorder must
+remain open.
+"""
 moveTo(rctx::RecordingContext, x::Float32, y::Float32) =
     moveTo(rctx, Vec2(x, y))
+"""
+    moveTo(rctx::RecordingContext, x::Real, y::Real)
+
+Start a new subpath at the supplied point in canvas units. The recorder must
+remain open.
+"""
 moveTo(rctx::RecordingContext, x::Real, y::Real) = moveTo(rctx, Vec2(x, y))
 
+"""
+    lineTo(rctx::RecordingContext, v::Vec2)
+
+Append a straight segment from the current point to the supplied endpoint. The
+recorder must remain open.
+"""
 function lineTo(rctx::RecordingContext, v::Vec2)
     _recCheck(rctx)
     lineTo(rctx.path, v)
     return nothing
 end
+"""
+    lineTo(rctx::RecordingContext, x::Float32, y::Float32)
+
+Append a straight segment from the current point to the supplied endpoint. The
+recorder must remain open.
+"""
 lineTo(rctx::RecordingContext, x::Float32, y::Float32) =
     lineTo(rctx, Vec2(x, y))
+"""
+    lineTo(rctx::RecordingContext, x::Real, y::Real)
+
+Append a straight segment from the current point to the supplied endpoint. The
+recorder must remain open.
+"""
 lineTo(rctx::RecordingContext, x::Real, y::Real) = lineTo(rctx, Vec2(x, y))
 
+"""
+    bezierCurveTo(rctx::RecordingContext, c1::Vec2, c2::Vec2, to::Vec2)
+
+Append a cubic Bézier segment with two controls and an endpoint in canvas
+units. The recorder must remain open.
+"""
 function bezierCurveTo(rctx::RecordingContext, c1::Vec2, c2::Vec2, to::Vec2)
     _recCheck(rctx)
     bezierCurveTo(rctx.path, c1, c2, to)
     return nothing
 end
+"""
+    bezierCurveTo(rctx::RecordingContext, c1x::Float32, c1y::Float32, c2x::Float32, c2y::Float32, x::Float32, y::Float32)
+
+Append a cubic Bézier segment with two controls and an endpoint in canvas
+units. The recorder must remain open.
+"""
 function bezierCurveTo(
     rctx::RecordingContext, c1x::Float32, c1y::Float32, c2x::Float32,
     c2y::Float32, x::Float32, y::Float32
 )
     return bezierCurveTo(rctx, Vec2(c1x, c1y), Vec2(c2x, c2y), Vec2(x, y))
 end
+"""
+    bezierCurveTo(rctx::RecordingContext, c1x::Real, c1y::Real, c2x::Real, c2y::Real, x::Real, y::Real)
+
+Append a cubic Bézier segment with two controls and an endpoint in canvas
+units. The recorder must remain open.
+"""
 bezierCurveTo(rctx::RecordingContext, c1x::Real, c1y::Real, c2x::Real,
     c2y::Real, x::Real, y::Real) =
         bezierCurveTo(rctx, Vec2(c1x, c1y), Vec2(c2x, c2y), Vec2(x, y))
 
+"""
+    quadraticCurveTo(rctx::RecordingContext, c::Vec2, to::Vec2)
+
+Append a quadratic Bézier segment with one control and an endpoint in canvas
+units. The recorder must remain open.
+"""
 function quadraticCurveTo(rctx::RecordingContext, c::Vec2, to::Vec2)
     _recCheck(rctx)
     quadraticCurveTo(rctx.path, c, to)
     return nothing
 end
+"""
+    quadraticCurveTo(rctx::RecordingContext, cpx::Float32, cpy::Float32, x::Float32, y::Float32)
+
+Append a quadratic Bézier segment with one control and an endpoint in canvas
+units. The recorder must remain open.
+"""
 function quadraticCurveTo(
     rctx::RecordingContext, cpx::Float32, cpy::Float32, x::Float32, y::Float32
 )
     return quadraticCurveTo(rctx, Vec2(cpx, cpy), Vec2(x, y))
 end
+"""
+    quadraticCurveTo(rctx::RecordingContext, cpx::Real, cpy::Real, x::Real, y::Real)
+
+Append a quadratic Bézier segment with one control and an endpoint in canvas
+units. The recorder must remain open.
+"""
 quadraticCurveTo(rctx::RecordingContext, cpx::Real, cpy::Real,
     x::Real, y::Real) = quadraticCurveTo(rctx, Vec2(cpx, cpy), Vec2(x, y))
 
+"""
+    arc(rctx::RecordingContext, x::Float32, y::Float32, r::Float32, a0::Float32, a1::Float32; ccw::Bool = false)
+
+Append a circular arc with center and radius in canvas units. Interpret the
+angle endpoints in radians and `ccw` as the counterclockwise direction flag.
+The recorder must remain open.
+"""
 function arc(
     rctx::RecordingContext, x::Float32, y::Float32, r::Float32,
     a0::Float32, a1::Float32; ccw::Bool = false
 )
+    _recCheck(rctx)
     arc(rctx.path, x, y, r, a0, a1; ccw = ccw)
     return nothing
 end
+"""
+    arc(rctx::RecordingContext, x::Real, y::Real, r::Real, a0::Real, a1::Real; ccw::Bool = false)
+
+Append a circular arc with center and radius in canvas units. Interpret the
+angle endpoints in radians and `ccw` as the counterclockwise direction flag.
+The recorder must remain open.
+"""
 function arc(
     rctx::RecordingContext, x::Real, y::Real, r::Real, a0::Real, a1::Real;
     ccw::Bool = false
 )
+    _recCheck(rctx)
     arc(rctx.path, x, y, r, a0, a1; ccw = ccw)
     return nothing
 end
+"""
+    arc(rctx::RecordingContext, pos::Vec2, r::Float32, a::Vec2; ccw::Bool = false)
+
+Append a circular arc with center and radius in canvas units. Interpret the
+angle endpoints in radians and `ccw` as the counterclockwise direction flag.
+The recorder must remain open.
+"""
 function arc(rctx::RecordingContext, pos::Vec2, r::Float32, a::Vec2;
     ccw::Bool = false)
+    _recCheck(rctx)
     arc(rctx.path, pos, r, a; ccw = ccw)
     return nothing
 end
 
+"""
+    arcTo(rctx::RecordingContext, x1::Float32, y1::Float32, x2::Float32, y2::Float32, radius::Float32)
+
+Append lines and an arc tangent to the given corner segments. The radius is in
+canvas units. The recorder must remain open.
+"""
 function arcTo(
     rctx::RecordingContext, x1::Float32, y1::Float32, x2::Float32,
     y2::Float32, radius::Float32
 )
+    _recCheck(rctx)
     arcTo(rctx.path, x1, y1, x2, y2, radius)
     return nothing
 end
+"""
+    arcTo(rctx::RecordingContext, x1::Real, y1::Real, x2::Real, y2::Real, radius::Real)
+
+Append lines and an arc tangent to the given corner segments. The radius is in
+canvas units. The recorder must remain open.
+"""
 function arcTo(
     rctx::RecordingContext, x1::Real, y1::Real, x2::Real, y2::Real,
     radius::Real
 )
+    _recCheck(rctx)
     arcTo(rctx.path, x1, y1, x2, y2, radius)
     return nothing
 end
+"""
+    arcTo(rctx::RecordingContext, a::Vec2, b::Vec2, r::Float32)
+
+Append lines and an arc tangent to the given corner segments. The radius is in
+canvas units. The recorder must remain open.
+"""
 function arcTo(rctx::RecordingContext, a::Vec2, b::Vec2, r::Float32)
+    _recCheck(rctx)
     arcTo(rctx.path, a, b, r)
     return nothing
 end
 
+"""
+    closePath(rctx::RecordingContext)
+
+Close the current subpath and move its cursor to its starting point. The
+recorder must remain open.
+"""
 function closePath(rctx::RecordingContext)
     _recCheck(rctx)
     closePath(rctx.path)
     return nothing
 end
 
+"""
+    rect(rctx::RecordingContext, r::Rect)
+
+Append the rectangle as a closed subpath in canvas coordinates. The recorder
+must remain open.
+"""
 function rect(rctx::RecordingContext, r::Rect)
     _recCheck(rctx)
     rect(rctx.path, r)
     return nothing
 end
+"""
+    rect(rctx::RecordingContext, x::Float32, y::Float32, w::Float32, h::Float32)
+
+Append the rectangle as a closed subpath in canvas coordinates. The recorder
+must remain open.
+"""
 function rect(rctx::RecordingContext, x::Float32, y::Float32, w::Float32,
     h::Float32)
+    _recCheck(rctx)
     rect(rctx.path, x, y, w, h)
     return nothing
 end
+"""
+    rect(rctx::RecordingContext, x::Real, y::Real, w::Real, h::Real)
+
+Append the rectangle as a closed subpath in canvas coordinates. The recorder
+must remain open.
+"""
 function rect(rctx::RecordingContext, x::Real, y::Real, w::Real, h::Real)
+    _recCheck(rctx)
     rect(rctx.path, x, y, w, h)
     return nothing
 end
 
+"""
+    ellipse(rctx::RecordingContext, c::Vec2, rx::Float32, ry::Float32)
+
+Append a closed ellipse with its center and horizontal and vertical radii in
+canvas units. The recorder must remain open.
+"""
 function ellipse(rctx::RecordingContext, c::Vec2, rx::Float32, ry::Float32)
     _recCheck(rctx)
     ellipse(rctx.path, c, rx, ry)
     return nothing
 end
+"""
+    ellipse(rctx::RecordingContext, x::Float32, y::Float32, rx::Float32, ry::Float32)
+
+Append a closed ellipse with its center and horizontal and vertical radii in
+canvas units. The recorder must remain open.
+"""
 function ellipse(rctx::RecordingContext, x::Float32, y::Float32, rx::Float32,
     ry::Float32)
+    _recCheck(rctx)
     ellipse(rctx.path, x, y, rx, ry)
     return nothing
 end
+"""
+    ellipse(rctx::RecordingContext, x::Real, y::Real, rx::Real, ry::Real)
+
+Append a closed ellipse with its center and horizontal and vertical radii in
+canvas units. The recorder must remain open.
+"""
 function ellipse(rctx::RecordingContext, x::Real, y::Real, rx::Real,
     ry::Real)
+    _recCheck(rctx)
     ellipse(rctx.path, x, y, rx, ry)
     return nothing
 end
 
+"""
+    roundedRect(rctx::RecordingContext, x::Float32, y::Float32, w::Float32, h::Float32, nw::Float32, ne::Float32, se::Float32, sw::Float32)
+
+Append a closed rectangle with northwest, northeast, southeast, and southwest
+corner radii in canvas units. The recorder must remain open.
+"""
 function roundedRect(
     rctx::RecordingContext, x::Float32, y::Float32, w::Float32, h::Float32,
     nw::Float32, ne::Float32, se::Float32, sw::Float32
 )
+    _recCheck(rctx)
     roundedRect(rctx.path, x, y, w, h, nw, ne, se, sw)
     return nothing
 end
+"""
+    roundedRect(rctx::RecordingContext, r::Rect, nw::Float32, ne::Float32, se::Float32, sw::Float32)
+
+Append a closed rectangle with northwest, northeast, southeast, and southwest
+corner radii in canvas units. The recorder must remain open.
+"""
 function roundedRect(
     rctx::RecordingContext, r::Rect, nw::Float32, ne::Float32, se::Float32,
     sw::Float32
 )
+    _recCheck(rctx)
     roundedRect(rctx.path, r, nw, ne, se, sw)
     return nothing
 end
+"""
+    roundedRect(rctx::RecordingContext, x::Real, y::Real, w::Real, h::Real, nw::Real, ne::Real, se::Real, sw::Real)
+
+Append a closed rectangle with northwest, northeast, southeast, and southwest
+corner radii in canvas units. The recorder must remain open.
+"""
 function roundedRect(
     rctx::RecordingContext, x::Real, y::Real, w::Real, h::Real, nw::Real,
     ne::Real, se::Real, sw::Real
 )
+    _recCheck(rctx)
     roundedRect(rctx.path, x, y, w, h, nw, ne, se, sw)
     return nothing
 end
 
+"""
+    circle(rctx::RecordingContext, cx::Float32, cy::Float32, r::Float32)
+
+Append a closed circle using the specified center and radius in canvas units.
+The recorder must remain open.
+"""
 function circle(rctx::RecordingContext, cx::Float32, cy::Float32,
     r::Float32)
+    _recCheck(rctx)
     circle(rctx.path, cx, cy, r)
     return nothing
 end
+"""
+    circle(rctx::RecordingContext, cx::Real, cy::Real, r::Real)
+
+Append a closed circle using the specified center and radius in canvas units.
+The recorder must remain open.
+"""
 function circle(rctx::RecordingContext, cx::Real, cy::Real, r::Real)
+    _recCheck(rctx)
     circle(rctx.path, cx, cy, r)
     return nothing
 end
+"""
+    circle(rctx::RecordingContext, c::Circle)
+
+Append a closed circle using the specified center and radius in canvas units.
+The recorder must remain open.
+"""
 function circle(rctx::RecordingContext, c::Circle)
+    _recCheck(rctx)
     circle(rctx.path, c)
     return nothing
 end
 
+"""
+    polygon(rctx::RecordingContext, x::Float32, y::Float32, size::Float32, sides::Int)
+
+Append a closed regular polygon with the requested center, radius, and number
+of sides. The recorder must remain open.
+"""
 function polygon(rctx::RecordingContext, x::Float32, y::Float32,
     size::Float32, sides::Int)
+    _recCheck(rctx)
     polygon(rctx.path, x, y, size, sides)
     return nothing
 end
+"""
+    polygon(rctx::RecordingContext, x::Real, y::Real, size::Real, sides::Int)
+
+Append a closed regular polygon with the requested center, radius, and number
+of sides. The recorder must remain open.
+"""
 function polygon(rctx::RecordingContext, x::Real, y::Real, size::Real,
     sides::Int)
+    _recCheck(rctx)
     polygon(rctx.path, x, y, size, sides)
     return nothing
 end
+"""
+    polygon(rctx::RecordingContext, pos::Vec2, size::Float32, sides::Int)
+
+Append a closed regular polygon with the requested center, radius, and number
+of sides. The recorder must remain open.
+"""
 function polygon(rctx::RecordingContext, pos::Vec2, size::Float32,
     sides::Int)
+    _recCheck(rctx)
     polygon(rctx.path, pos, size, sides)
     return nothing
 end
@@ -559,10 +969,12 @@ end
 # ---------- drawing ----------
 
 """
+    fill(rctx::RecordingContext, path::Path, windingRule = NonZero)
+
 Fill `path` with the current fillStyle (D030 §1/§5): snapshot the paint and
-record a FillOp under the Context routing wrappers (implicit clip group
-at the root, globalAlpha layer). TiledImagePaint fills are not recordable
-(bounded vector model) and raise at the record boundary.
+record a FillOp under the Context routing wrappers (implicit clip group at the
+root, globalAlpha layer). TiledImagePaint fills are not recordable (bounded
+vector model) and raise at the record boundary.
 """
 function fill(rctx::RecordingContext, path::Path, windingRule = NonZero)
     _recCheck(rctx)
@@ -580,10 +992,20 @@ function fill(rctx::RecordingContext, path::Path, windingRule = NonZero)
     return nothing
 end
 
+"""
+    fill(rctx::RecordingContext, windingRule = NonZero)
+
+Record a fill of the current path with a snapshot of the current paint and
+transform. The recorder must remain open.
+"""
 fill(rctx::RecordingContext, windingRule = NonZero) =
     fill(rctx, rctx.path, windingRule)
 
-"""Stroke `path` with a snapshotted paint and the current stroke settings."""
+"""
+    stroke(rctx::RecordingContext, path::Path)
+
+Stroke `path` with a snapshotted paint and the current stroke settings.
+"""
 function stroke(rctx::RecordingContext, path::Path)
     _recCheck(rctx)
     paint = _paintForDraw(_snapPaint(rctx.strokeStyle))
@@ -597,40 +1019,86 @@ function stroke(rctx::RecordingContext, path::Path)
     return nothing
 end
 
+"""
+    stroke(rctx::RecordingContext)
+
+Record the current path with a snapshot of the stroke paint, width and
+geometry. The recorder must remain open.
+"""
 stroke(rctx::RecordingContext) = stroke(rctx, rctx.path)
 
-"""Fill a rect per fillStyle (mirror of Context.fillRect)."""
+"""
+    fillRect(rctx::RecordingContext, r::Rect)
+
+Fill the specified rectangle using the current fill state. The recorder must
+remain open.
+"""
 function fillRect(rctx::RecordingContext, r::Rect)
     fill(rctx, _rectPath(r))
     return nothing
 end
+"""
+    fillRect(rctx::RecordingContext, x::Float32, y::Float32, w::Float32, h::Float32)
+
+Fill the specified rectangle using the current fill state. The recorder must
+remain open.
+"""
 function fillRect(rctx::RecordingContext, x::Float32, y::Float32,
     w::Float32, h::Float32)
     fillRect(rctx, rect(x, y, w, h))
     return nothing
 end
+"""
+    fillRect(rctx::RecordingContext, x::Real, y::Real, w::Real, h::Real)
+
+Fill the specified rectangle using the current fill state. The recorder must
+remain open.
+"""
 function fillRect(rctx::RecordingContext, x::Real, y::Real, w::Real,
     h::Real)
     fillRect(rctx, rect(x, y, w, h))
     return nothing
 end
 
-"""Stroke a rect per stroke settings (mirror of Context.strokeRect)."""
+"""
+    strokeRect(rctx::RecordingContext, r::Rect)
+
+Stroke the outline of the rectangle with the current stroke state. The recorder
+must remain open.
+"""
 function strokeRect(rctx::RecordingContext, r::Rect)
     stroke(rctx, _rectPath(r))
     return nothing
 end
+"""
+    strokeRect(rctx::RecordingContext, x::Float32, y::Float32, w::Float32, h::Float32)
+
+Stroke the outline of the rectangle with the current stroke state. The recorder
+must remain open.
+"""
 function strokeRect(rctx::RecordingContext, x::Float32, y::Float32,
     w::Float32, h::Float32)
     strokeRect(rctx, rect(x, y, w, h))
     return nothing
 end
+"""
+    strokeRect(rctx::RecordingContext, x::Real, y::Real, w::Real, h::Real)
+
+Stroke the outline of the rectangle with the current stroke state. The recorder
+must remain open.
+"""
 function strokeRect(rctx::RecordingContext, x::Real, y::Real, w::Real,
     h::Real)
     strokeRect(rctx, rect(x, y, w, h))
     return nothing
 end
 
+"""
+    strokeSegment(rctx::RecordingContext, seg::Segment)
+
+Stroke the segment with the current stroke state and preserve the current path.
+The recorder must remain open.
+"""
 function strokeSegment(rctx::RecordingContext, seg::Segment)
     p = newPath()
     moveTo(p, seg.at)
@@ -638,46 +1106,91 @@ function strokeSegment(rctx::RecordingContext, seg::Segment)
     stroke(rctx, p)
     return nothing
 end
+"""
+    strokeSegment(rctx::RecordingContext, ax::Float32, ay::Float32, bx::Float32, by::Float32)
+
+Stroke the segment with the current stroke state and preserve the current path.
+The recorder must remain open.
+"""
 function strokeSegment(
     rctx::RecordingContext, ax::Float32, ay::Float32, bx::Float32, by::Float32
 )
     strokeSegment(rctx, segment(Vec2(ax, ay), Vec2(bx, by)))
     return nothing
 end
+"""
+    strokeSegment(rctx::RecordingContext, ax::Real, ay::Real, bx::Real, by::Real)
+
+Stroke the segment with the current stroke state and preserve the current path.
+The recorder must remain open.
+"""
 function strokeSegment(rctx::RecordingContext, ax::Real, ay::Real, bx::Real,
     by::Real)
     strokeSegment(rctx, segment(Vec2(ax, ay), Vec2(bx, by)))
     return nothing
 end
 
-"""Record a clipped rectangle erase using the current transform."""
+"""
+    clearRect(rctx::RecordingContext, r::Rect)
+
+Erase the rectangle under the current transform and clip. Global alpha and
+paint are ignored. The recorder must remain open.
+"""
 function clearRect(rctx::RecordingContext, r::Rect)
     _recCheck(rctx)
     push!(rctx.ops, ClearOp(r, rctx.mat, copy(rctx.clips)))
     return nothing
 end
+"""
+    clearRect(rctx::RecordingContext, x::Float32, y::Float32, w::Float32, h::Float32)
+
+Erase the rectangle under the current transform and clip. Global alpha and
+paint are ignored. The recorder must remain open.
+"""
 function clearRect(rctx::RecordingContext, x::Float32, y::Float32,
     w::Float32, h::Float32)
     clearRect(rctx, rect(x, y, w, h))
     return nothing
 end
+"""
+    clearRect(rctx::RecordingContext, x::Real, y::Real, w::Real, h::Real)
+
+Erase the rectangle under the current transform and clip. Global alpha and
+paint are ignored. The recorder must remain open.
+"""
 function clearRect(rctx::RecordingContext, x::Real, y::Real, w::Real,
     h::Real)
     clearRect(rctx, rect(x, y, w, h))
     return nothing
 end
 
-"""Intersect the cumulative clip with `path`, capturing the current transform."""
+"""
+    clip(rctx::RecordingContext, path::Path, windingRule = NonZero)
+
+Intersect the cumulative clip with `path`, capturing the current transform.
+"""
 function clip(rctx::RecordingContext, path::Path, windingRule = NonZero)
     _recCheck(rctx)
     push!(rctx.clips, PicClip(copy(path), windingRule, rctx.mat))
     return nothing
 end
+"""
+    clip(rctx::RecordingContext, windingRule = NonZero)
+
+Intersect with the current path, capturing its coordinates and the active
+transform. The recorder must remain open.
+"""
 clip(rctx::RecordingContext, windingRule = NonZero) =
     clip(rctx, rctx.path, windingRule)
 
-"""Draw `image` into the dest rect (mirror of Context.drawImage: the
-ImagePaint fill lowering with the same imageMat computation)."""
+"""
+    drawImage(rctx::RecordingContext, image::Image, dx::Float32, dy::Float32, dWidth::Float32, dHeight::Float32)
+
+Draw the source image into the supplied destination rectangle in canvas
+coordinates, applying the current transform and opacity. Reject nonfinite or
+singular placement. Capture a copy of the image pixels. The recorder must
+remain open.
+"""
 function drawImage(
     rctx::RecordingContext, image::Image,
     dx::Float32, dy::Float32, dWidth::Float32, dHeight::Float32
@@ -685,6 +1198,7 @@ function drawImage(
     _recCheck(rctx)
     imageMat = rctx.mat * translate(Vec2(dx, dy)) * scale(Vec2(
         dWidth / Float32(image.width), dHeight / Float32(image.height)))
+    _checkImagePaintTransform(imageMat)
     img = copy(image)
     r = Rect(dx, dy, dWidth, dHeight)
     tform = rctx.mat
@@ -695,30 +1209,73 @@ function drawImage(
     return nothing
 end
 
+"""
+    drawImage(rctx::RecordingContext, image::Image, dx::Float32, dy::Float32)
+
+Draw the source image at its intrinsic size from the specified top-left canvas
+position, using the current transform and opacity. Capture a copy of the image
+pixels. The recorder must remain open.
+"""
 function drawImage(rctx::RecordingContext, image::Image, dx::Float32,
     dy::Float32)
     drawImage(rctx, image, dx, dy, Float32(image.width), Float32(image.height))
     return nothing
 end
+"""
+    drawImage(rctx::RecordingContext, image::Image, dx::Real, dy::Real)
+
+Draw the source image at its intrinsic size from the specified top-left canvas
+position, using the current transform and opacity. Capture a copy of the image
+pixels. The recorder must remain open.
+"""
 drawImage(rctx::RecordingContext, image::Image, dx::Real, dy::Real) =
     drawImage(rctx, image, Float32(dx), Float32(dy))
+"""
+    drawImage(rctx::RecordingContext, image::Image, dx::Real, dy::Real, dWidth::Real, dHeight::Real)
+
+Draw the source image into the supplied destination rectangle in canvas
+coordinates, applying the current transform and opacity. Reject nonfinite or
+singular placement. Capture a copy of the image pixels. The recorder must
+remain open.
+"""
 drawImage(rctx::RecordingContext, image::Image, dx::Real, dy::Real,
     dWidth::Real, dHeight::Real) =
         drawImage(rctx, image, Float32(dx), Float32(dy),
             Float32(dWidth), Float32(dHeight))
 
+"""
+    drawImage(rctx::RecordingContext, image::Image, pos::Vec2)
+
+Draw the source image at its intrinsic size from the specified top-left canvas
+position, using the current transform and opacity. Capture a copy of the image
+pixels. The recorder must remain open.
+"""
 function drawImage(rctx::RecordingContext, image::Image, pos::Vec2)
     drawImage(rctx, image, pos.x, pos.y)
     return nothing
 end
 
+"""
+    drawImage(rctx::RecordingContext, image::Image, r::Rect)
+
+Draw the source image into the supplied destination rectangle in canvas
+coordinates, applying the current transform and opacity. Reject nonfinite or
+singular placement. Capture a copy of the image pixels. The recorder must
+remain open.
+"""
 function drawImage(rctx::RecordingContext, image::Image, r::Rect)
     drawImage(rctx, image, r.x, r.y, r.w, r.h)
     return nothing
 end
 
-"""Draw the sub-rect of `image` into the dest rect (mirror of
-Context.drawImage: integer-truncated subImage, then the 5-arg form)."""
+"""
+    drawImage(rctx::RecordingContext, image::Image, sx::Float32, sy::Float32, sWidth::Float32, sHeight::Float32, dx::Float32, dy::Float32, dWidth::Float32, dHeight::Float32)
+
+Draw a source crop into the destination rectangle under the current transform.
+Crop coordinates truncate to source pixels. An out-of-bounds crop or invalid
+destination raises `ArgumentError`. Capture a copy of the image pixels. The
+recorder must remain open.
+"""
 function drawImage(
     rctx::RecordingContext, image::Image,
     sx::Float32, sy::Float32, sWidth::Float32, sHeight::Float32,
@@ -730,6 +1287,14 @@ function drawImage(
     drawImage(rctx, sub, dx, dy, dWidth, dHeight)
     return nothing
 end
+"""
+    drawImage(rctx::RecordingContext, image::Image, sx::Real, sy::Real, sWidth::Real, sHeight::Real, dx::Real, dy::Real, dWidth::Real, dHeight::Real)
+
+Draw a source crop into the destination rectangle under the current transform.
+Crop coordinates truncate to source pixels. An out-of-bounds crop or invalid
+destination raises `ArgumentError`. Capture a copy of the image pixels. The
+recorder must remain open.
+"""
 function drawImage(
     rctx::RecordingContext, image::Image,
     sx::Real, sy::Real, sWidth::Real, sHeight::Real,
@@ -742,6 +1307,14 @@ function drawImage(
     return nothing
 end
 
+"""
+    drawImage(rctx::RecordingContext, image::Image, src::Rect, dest::Rect)
+
+Draw a source crop into the destination rectangle under the current transform.
+Crop coordinates truncate to source pixels. An out-of-bounds crop or invalid
+destination raises `ArgumentError`. Capture a copy of the image pixels. The
+recorder must remain open.
+"""
 function drawImage(rctx::RecordingContext, image::Image, src::Rect,
     dest::Rect)
     drawImage(
@@ -752,9 +1325,13 @@ end
 
 # ---------- text (D030 §3: lowered to outline paths at record time) ----------
 
-"""Fill `text` at `at` with the current fillStyle (mirror of
-Context.fillText: baseline adjustment, globalAlpha wrapper, per-span
-outline FillOps with tform = mat * translate(var_at))."""
+"""
+    fillText(rctx::RecordingContext, text::String, at::Vec2)
+
+Capture text at the supplied canvas position and fill glyphs relative to the
+current text baseline. Use the active font, alignment and paint. An unset font
+raises `ArgumentError`. The recorder must remain open.
+"""
 function fillText(rctx::RecordingContext, text::String, at::Vec2)
     _recCheck(rctx)
     font = _recFont(rctx)
@@ -786,17 +1363,35 @@ function fillText(rctx::RecordingContext, text::String, at::Vec2)
     return nothing
 end
 
+"""
+    fillText(rctx::RecordingContext, text::String, x::Float32, y::Float32)
+
+Capture text at the supplied canvas position and fill glyphs relative to the
+current text baseline. Use the active font, alignment and paint. An unset font
+raises `ArgumentError`. The recorder must remain open.
+"""
 function fillText(rctx::RecordingContext, text::String, x::Float32,
     y::Float32)
     fillText(rctx, text, Vec2(x, y))
     return nothing
 end
+"""
+    fillText(rctx::RecordingContext, text::String, x::Real, y::Real)
+
+Capture text at the supplied canvas position and fill glyphs relative to the
+current text baseline. Use the active font, alignment and paint. An unset font
+raises `ArgumentError`. The recorder must remain open.
+"""
 fillText(rctx::RecordingContext, text::String, x::Real, y::Real) =
     fillText(rctx, text, Vec2(x, y))
 
-"""Stroke `text` at `at` with the current strokeStyle (mirror of
-Context.strokeText: the fixed ascent adjustment, globalAlpha wrapper,
-per-span outline StrokeOps with the context stroke settings)."""
+"""
+    strokeText(rctx::RecordingContext, text::String, at::Vec2)
+
+Capture text at the supplied canvas position and stroke glyph outlines relative
+to the alphabetic baseline. Use the active font, alignment and paint. An unset
+font raises `ArgumentError`. The recorder must remain open.
+"""
 function strokeText(rctx::RecordingContext, text::String, at::Vec2)
     _recCheck(rctx)
     paint = _paintForDraw(_snapPaint(rctx.strokeStyle))
@@ -818,16 +1413,34 @@ function strokeText(rctx::RecordingContext, text::String, at::Vec2)
     return nothing
 end
 
+"""
+    strokeText(rctx::RecordingContext, text::String, x::Float32, y::Float32)
+
+Capture text at the supplied canvas position and stroke glyph outlines relative
+to the alphabetic baseline. Use the active font, alignment and paint. An unset
+font raises `ArgumentError`. The recorder must remain open.
+"""
 function strokeText(rctx::RecordingContext, text::String, x::Float32,
     y::Float32)
     strokeText(rctx, text, Vec2(x, y))
     return nothing
 end
+"""
+    strokeText(rctx::RecordingContext, text::String, x::Real, y::Real)
+
+Capture text at the supplied canvas position and stroke glyph outlines relative
+to the alphabetic baseline. Use the active font, alignment and paint. An unset
+font raises `ArgumentError`. The recorder must remain open.
+"""
 strokeText(rctx::RecordingContext, text::String, x::Real, y::Real) =
     strokeText(rctx, text, Vec2(x, y))
 
-"""The typeset width in pixels (mirror of Context.measureText; records
-nothing)."""
+"""
+    measureText(rctx::RecordingContext, text::String)
+
+Measure the horizontal typeset width in pixels. A missing font raises
+`ArgumentError`. The recorder must remain open.
+"""
 function measureText(rctx::RecordingContext, text::String)
     _recCheck(rctx)
     font = _recFont(rctx)
@@ -835,26 +1448,32 @@ function measureText(rctx::RecordingContext, text::String)
     return TextMetrics(bounds.x)
 end
 
-"""Mirror of Context.setLineDash (copy semantics — the recorder stores its
-own dash vector, as Context does)."""
+"""
+    setLineDash(rctx::RecordingContext, lineDash::Vector{Float32})
+
+Mirror of Context.setLineDash (copy semantics — the recorder stores its own
+dash vector, as Context does).
+"""
 function setLineDash(rctx::RecordingContext, lineDash::Vector{Float32})
     _recCheck(rctx)
     rctx.lineDash = copy(lineDash)
     return nothing
 end
 
-"""Mirror of Context.getLineDash (returns a copy of the stored vector)."""
+"""
+    getLineDash(rctx::RecordingContext)
+
+Mirror of Context.getLineDash (returns a copy of the stored vector).
+"""
 getLineDash(rctx::RecordingContext) = copy(rctx.lineDash)
 
 # ---------- replay (CPU) ----------
 
 """
-Replay `picture` into `image` (D030 §4): the logical canvas is scaled by
-(imgW/picW, imgH/picH) in vector space, `tform` composes in picture space,
-and the kernel list is re-executed — default size + identity tform
-re-executes exactly the calls the immediate pipeline would have made.
-Unclosed group scopes are discarded (their content was never composited,
-as in the immediate pipeline).
+    _replayPaint(paint::Paint, canvas::Mat3)
+
+Return a validated paint copy in replay coordinates. Preserve the projection of
+a linear gradient under an affine canvas transform.
 """
 function _replayPaint(paint::Paint, canvas::Mat3)
     result = _paintForDraw(paint)
@@ -871,6 +1490,12 @@ function _replayPaint(paint::Paint, canvas::Mat3)
     result
 end
 
+"""
+    _pictureMask(clips,canvas,width,height)
+
+Rasterize the intersection of the picture’s saved clips at the replay size.
+Return `nothing` for an empty clip list.
+"""
 function _pictureMask(clips,canvas,width,height)
     isempty(clips) && return nothing
     mask = newImage(width,height)
@@ -881,6 +1506,13 @@ function _pictureMask(clips,canvas,width,height)
     return mask
 end
 
+"""
+    drawPicture(image::Image, picture::Picture; tform::Mat3 = mat3())
+
+Replay a picture into the existing image. The ratio of image pixels to logical
+picture units sets the outer scale, and `tform` acts in picture space. Groups
+left open by the author remain uncomposited.
+"""
 function drawPicture(image::Image, picture::Picture; tform::Mat3 = mat3())
     sx = Float32(image.width) / Float32(picture.size.x)
     sy = Float32(image.height) / Float32(picture.size.y)
@@ -924,4 +1556,9 @@ function drawPicture(image::Image, picture::Picture; tform::Mat3 = mat3())
     return nothing
 end
 
+"""
+    _rectPath(r::Rect)
+
+Allocate a closed path with the rectangle’s coordinates.
+"""
 _rectPath(r::Rect) = (p = newPath(); rect(p, r); p)
