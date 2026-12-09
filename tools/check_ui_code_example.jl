@@ -11,7 +11,8 @@ end
 function send_ui_key(display,keysym,down)
     code = ccall((:XKeysymToKeycode,libX11),Cuchar,(Ptr{Cvoid},Culong),display,keysym)
     code != 0 || error("unknown test keysym $keysym")
-    ccall((:XTestFakeKeyEvent,"libXtst.so.6"),Cint,(Ptr{Cvoid},Cuint,Cint,Culong),display,code,down,0)
+    # Advance X server event time across consecutive presses of the same keycode.
+    ccall((:XTestFakeKeyEvent,"libXtst.so.6"),Cint,(Ptr{Cvoid},Cuint,Cint,Culong),display,code,down,down ? 2 : 0)
 end
 
 """Send a primary button edge to the private server."""

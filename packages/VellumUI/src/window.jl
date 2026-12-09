@@ -110,6 +110,7 @@ function clear_link_return!(panel::Panel)
     panel.link_awaiting = false
     return nothing
 end
+clear_link_return!(::Any) = nothing
 
 """Restore a link's focus when the native window regains focus."""
 function restore_link_focus!(panel::Panel)
@@ -123,7 +124,8 @@ end
 
 """Deliver one batch of GLFW callbacks in native order using logical window coordinates."""
 native_pointer!(panel,phase,x,y,mods) = pointer!(panel,phase,x,y)
-native_cursor(::Panel,x,y) = :arrow
+native_cursor(::Any,x,y) = :arrow
+input_panels(::Any,panel) = panel isa Panel ? Panel[panel] : Panel[]
 
 function native_inputs!(panel,window,events,position)
     copied = Ref{Union{String,Nothing}}(nothing)
@@ -203,7 +205,7 @@ function present_panel(panel,host,window,present,before_swap,input=panel;target=
     H = Vellum.GLHost
     view = panel.view
     cursors = H.CursorSet()
-    panels = input isa Panel ? [input] : [w.spec.body for w in input.windows if w.spec.body isa Panel]
+    panels = input_panels(input,panel)
     prior_clipboards = [p.clipboard for p in panels]
     for p in panels
         if isnothing(p.clipboard)
@@ -311,6 +313,7 @@ function present_panel(panel,host,window,present,before_swap,input=panel;target=
             end
             blur_window!(input)
         end
+        input === panel || clear_link_return!(panel)
         clear_link_return!(input)
     end
     return nothing

@@ -913,6 +913,8 @@ function blur_window!(d::Desktop;preserve_link=false)
     end
     return nothing
 end
+input_panels(d::Desktop,::Any) = Panel[w.spec.body for w in d.windows if w.spec.body isa Panel]
+
 """Discard pending link restoration on every child panel."""
 function clear_link_return!(d::Desktop)
     for w in d.windows

@@ -2,6 +2,9 @@
 module VellumUI
 
 import Vellum, VellumCanvasViews
+# Initialize HarfBuzz_jll (and Libmount_jll/Glib_jll) on module load so host GTK4 libraries
+# cannot lock an older system libmount.so.1 before VellumUI shapes text.
+import HarfBuzz_jll
 using Unicode: graphemes
 import Dates
 
