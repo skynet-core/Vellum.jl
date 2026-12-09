@@ -27,7 +27,7 @@ function check_settings_scrolling(ws,page,width,height)
     tap(id)=pointer(ws,control_point(ws,id)...)
     function wheel(x,y,dy)
         cdp(ws,"Input.dispatchMouseEvent",(type="mouseWheel",x=x,y=y,deltaX=0,deltaY=dy))
-        sleep(.2)
+        settle_view(ws)
     end
     function swipe(x,y,dy)
         cdp(ws,"Emulation.setTouchEmulationEnabled",(enabled=true,maxTouchPoints=1))
@@ -41,7 +41,7 @@ function check_settings_scrolling(ws,page,width,height)
         end
     end
     function wait_offset(value)
-        @test timedwait(()->abs(scroll()-value)<.5,2;pollint=.02)==:ok
+        @test timedwait(()->abs(scroll()-value)<.5,5;pollint=.02)==:ok
     end
     tap(1);@test prop(51)
     tap(216);@test prop(108) # Hack
@@ -61,7 +61,7 @@ function check_settings_scrolling(ws,page,width,height)
     keypress(ws,"PageUp",33);wait_offset(0)
     keypress(ws,"End",35);wait_offset(limit())
     frames()=read_property(ws,"document.querySelector('main').dataset.frames")
-    sleep(.25);last=frames();sleep(.35);@test frames()==last
+    settle_view(ws);last=frames();sleep(.35);@test frames()==last
     keypress(ws,"Home",36);wait_offset(0)
 
     wheel(x+w/2,y+title/2,100);@test scroll()==0

@@ -157,7 +157,8 @@ function check_studio_reruns(client,kernel,environment,root,directory)
         frame = only(join(d["text/html"]) for d in data if haskey(d,"text/html"))
         html = String(base64decode(only(match(r"src=\"data:text/html;base64,([^\"]+)\"",frame).captures)))
         model = JSON.parse(only(match(r"<script type=application/json id=view>(.*?)</script>"s,html).captures))
-        widgets = Dict(w["key"]=>w for w in model["config"]["widgets"])
+        raw_widgets = haskey(model["config"],"widgets") ? model["config"]["widgets"] : only(model["config"]["extraWindows"])["body"]["widgets"]
+        widgets = Dict(w["key"]=>w for w in raw_widgets)
         @test widgets["name"]["text"] == name
         @test widgets["style"]["text"] == "$name · Bevel · 4 px"
         png = only(join(d["image/png"]) for d in data if haskey(d,"image/png"))

@@ -861,6 +861,9 @@ const desktop_host = Vellum.@browser (host,windows,specs,initial,scene,action,bo
                         target.el.focus(d(preventScroll=true))
                     else
                         host.canvas.focus(d(preventScroll=true))
+                        if restore.body && typeof(restore.body)==="object" && restore.body.focus>=0 && Module.inputFocusWidget
+                            Module.inputFocusWidget(restore.key,restore.body.focus)
+                        end
                     end
                 else
                     host.canvas.focus(d(preventScroll=true))

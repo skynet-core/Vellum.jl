@@ -294,7 +294,7 @@ function textPlatformEvent(event::Int32)::Int32
     elseif keyeq(event,:type,Val(:compositionend))
         apply_editor!(id,el);portable_text_composition_end!(p,Int32(1));changed!(id)
     elseif keyeq(event,:type,Val(:input))
-        apply_editor!(id,el)
+        apply_editor!(id,el);commit_number!(id)
     elseif keyeq(event,:type,Val(:select)) || keyeq(event,:type,Val(:keyup))
         selection!(p,el);invalidate()
     elseif keyeq(event,:type,Val(:keydown))

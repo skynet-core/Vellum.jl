@@ -91,6 +91,14 @@ function replay_gallery_typography(ws,path)
     end
     choose_gallery_items(ws,"gallery",enlarged[1])
     date_button=gallery_bounds(ws,"gallery",13,1)
+    scrolled_for_date=false
+    if isnothing(date_button)
+        gx,gy,gw,gh=window_values(ws,"gallery",("x","y","w","h"))
+        cdp(ws,"Input.dispatchMouseEvent",(type="mouseWheel",x=gx+gw/2,y=gy+gh/2,deltaX=0,deltaY=60))
+        settle_view(ws)
+        scrolled_for_date=true
+        date_button=gallery_bounds(ws,"gallery",13,1)
+    end
     @test !isnothing(date_button)
     if !isnothing(date_button)
         pointer(ws,gallery_center(date_button)...)
@@ -103,6 +111,11 @@ function replay_gallery_typography(ws,path)
             pointer(ws,gallery_center(save)...)
             @test !gallery_property(ws,20)
         end
+    end
+    if scrolled_for_date
+        gx,gy,gw,gh=window_values(ws,"gallery",("x","y","w","h"))
+        cdp(ws,"Input.dispatchMouseEvent",(type="mouseWheel",x=gx+gw/2,y=gy+gh/2,deltaX=0,deltaY=-120))
+        settle_view(ws)
     end
     choose_gallery_items(ws,"scene",enlarged[2])
 

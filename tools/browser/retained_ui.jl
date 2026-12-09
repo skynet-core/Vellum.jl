@@ -68,13 +68,17 @@ function check_disabled_browser_button(ws,dir,target,ui;floating=false)
         set_replay_viewport(ws,1;width=900,height=700)
         control(key) = (floating ? desktop_window("buttons")*" " : "")*"[data-key='$key']"
         read_prop(key,property) = desktop_property(ws,control(key),property)
-        active_key() = evaluate(ws,"document.activeElement.dataset.key")
+        active_key() = evaluate(ws,"(() => { const el = document.activeElement; return el && el.dataset && el.dataset.key ? el.dataset.key : (window.Module?.inputFocus?.()?.key ?? null); })()")
         function open_snapshot(state)
             name = "$(floating ? "floating" : "panel")-$state-$target.html"
             path = Vellum.savehtml(joinpath(dir,name),model;target=Symbol(target))
             navigate(ws,"file://"*path)
-            selector = JSON.json("main[data-state=ready] "*control("stop"))
-            ready = "location.pathname.endsWith('/$name')&&document.querySelector($selector)!==null"
+            ready = if floating
+                "location.pathname.endsWith('/$name')&&document.querySelector('main[data-state=ready]')!==null&&Boolean(window.Module?.inputHits?.('buttons')?.some(h=>h.key==='stop'))"
+            else
+                selector = JSON.json("main[data-state=ready] "*control("stop"))
+                "location.pathname.endsWith('/$name')&&document.querySelector($selector)!==null"
+            end
             timedwait(()->evaluate(ws,ready)===true,20) === :ok || error("Could not mount $state $target button")
         end
         open_snapshot("disabled")
@@ -119,71 +123,142 @@ function check_workspace_browser(ws,page,target,panel)
                              (width=w,height=h,deviceScaleFactor=1,mobile=false))
     viewport(840,520)
     navigate(ws,"file://"*page)
-    state() = evaluate(ws,@browser document.querySelector("main").dataset.page)
-    ready = @browser document.querySelector("main[data-state=ready][data-page=gallery]")!==nothing
-    timedwait(()->evaluate(ws,ready)===true,30)===:ok ||
+    state() = evaluate(ws,"(() => { const w = window.Module?._vellumWindowManager?.get('__panel')?.body?.workspace; return w ? w.pages[w.active]?.key : document.querySelector('main')?.dataset.page; })()")
+    ready = "document.querySelector(\"main[data-state=ready][data-frames]:not([data-frames='0'])\")!==null && window.Module?._vellumWindowManager?.get('__panel')?.body?.workspace!==undefined"
+    timedwait(()->evaluate(ws,ready)===true && state()=="gallery",30)===:ok ||
         error("$target workspace did not start: "*string(evaluate(ws,@browser document.body.innerText)))
-    rect(key) = evaluate(ws,"(()=>{const r=document.querySelector('[data-key="*key*"]').getBoundingClientRect();return [r.x,r.y,r.width,r.height]})()")
-    output(key) = evaluate(ws,"document.querySelector('[data-key="*key*"]').textContent")
+    hits() = evaluate(ws,"window.Module.inputHits('__panel')")
+    stage_offset() = evaluate(ws,"(()=>{const r=document.querySelector('main').getBoundingClientRect();return [r.left,r.top]})()")
+    stage_size() = Tuple(evaluate(ws,"(()=>{const m=document.querySelector('main');return [m.clientWidth,m.clientHeight]})()"))
+    function hit_for(key)
+        all_hits = hits()
+        key == "shape" && return filter(h->startswith(h["key"],"shape-"),all_hits)
+        filter(h->h["key"]==key,all_hits)
+    end
+    function rect(key)
+        found = hit_for(key)
+        isempty(found) && return nothing
+        ox,oy = stage_offset()
+        if length(found) == 1
+            h = only(found)
+            return [h["x"]+ox,h["y"]+oy,h["w"],h["h"]]
+        end
+        x1 = minimum(h["x"] for h in found)
+        y1 = minimum(h["y"] for h in found)
+        x2 = maximum(h["x"]+h["w"] for h in found)
+        y2 = maximum(h["y"]+h["h"] for h in found)
+        return [x1+ox,y1+oy,x2-x1,y2-y1]
+    end
+    function output(key)
+        dom = evaluate(ws,"document.querySelector('[data-key=' + JSON.stringify(" * JSON.json(key) * ") + ']')?.textContent")
+        dom !== nothing && return dom
+        found = hit_for(key)
+        isempty(found) ? nothing : string(only(found)["value"])
+    end
+    checked(key) = only(hit_for(key))["checked"]
     function click(key,fraction=0.5)
         x,y,w,h = rect(key)
-        point=(x=x+w*fraction,y=y+h/2)
-        for event in ("mousePressed","mouseReleased")
-            protocol(ws,"Input.dispatchMouseEvent",(type=event,button="left",clickCount=1,point...))
-        end
+        px,py = x+w*fraction,y+h/2
+        protocol(ws,"Input.dispatchMouseEvent",(type="mouseMoved",x=px,y=py,button="none",buttons=0))
+        protocol(ws,"Input.dispatchMouseEvent",(type="mousePressed",button="left",buttons=1,clickCount=1,x=px,y=py))
+        protocol(ws,"Input.dispatchMouseEvent",(type="mouseReleased",button="left",buttons=0,clickCount=1,x=px,y=py))
+        desktop_settle(ws,"click $key")
     end
+    ui = parentmodule(typeof(panel))
+    swatch_key = Base.invokelatest(()->string(ui.viewkey(ui.ViewScope((:color,)),:swatch)))
+    red_key = Base.invokelatest(()->string(ui.viewkey(ui.ViewScope((:color,)),:red)))
+    green_key = Base.invokelatest(()->string(ui.viewkey(ui.ViewScope((:color,)),:green)))
+    blue_key = Base.invokelatest(()->string(ui.viewkey(ui.ViewScope((:color,)),:blue)))
+    widgets_raw, ws_raw = Base.invokelatest(()->ui.scoped_workspace_captions(
+        ui.browser_widgets(panel;desktop_picker=true),ui.browser_workspace(panel)))
     function matches_layout(size,page)
-        actual = evaluate(ws,@browser Array.from(document.querySelectorAll("[data-key]"),el->begin
-            @var r = el.getBoundingClientRect()
-            return [el.dataset.key,r.x,r.y,r.width,r.height]
-        end))
-        ui = parentmodule(typeof(panel))
-        return length(actual)==length(panel.widgets) && all(actual) do row
-            index = panel.rows[Symbol(row[1])]
-            native = Base.invokelatest(ui.widget_bounds,panel.pages,size,length(actual),index,page)
-            all(isapprox.(native,row[2:5];atol=0.04))  # Chromium rounds CSS layout to 1/64 px.
+        actual = hits()
+        sz = stage_size()
+        width = max(0.0,Float64(sz[1])-16.0)
+        height = max(0.0,Float64(sz[2])-16.0)
+        tabs_h = min(30.0,height*0.20)
+        page0 = page-1
+        nw = length(ws_raw.pages[page].captions)
+        pitch = nw > 0 ? min(54.0,max(0.0,(height-tabs_h)/nw)) : 0.0
+        expected = Dict{Tuple{Int,Int},NTuple{4,Float64}}()
+        for (idx,s) in enumerate(widgets_raw)
+            i0 = idx-1
+            if s.kind == "tab"
+                ww = width/length(ws_raw.pages)
+                expected[(i0,-1)] = (8.0+i0*ww,8.0,ww,tabs_h)
+            elseif ws_raw.owner[idx] == page0
+                slot = ws_raw.slot[idx]
+                yy = 8.0+tabs_h+slot*pitch
+                hh = max(0.0,pitch-min(5.0,pitch/8.0))
+                if s.kind == "choice"
+                    span = width/length(s.options)
+                    for j in 0:length(s.options)-1
+                        expected[(i0,j)] = (8.0+j*span,yy,span,hh)
+                    end
+                else
+                    expected[(i0,-1)] = (8.0,yy,width,hh)
+                end
+            end
+        end
+        length(actual) == length(expected) || return false
+        all(actual) do row
+            key = (Int(row["bodyIndex"]),Int(row["bodyChoice"]))
+            haskey(expected,key) || return false
+            native = expected[key]
+            actual_rect = (Float64(row["x"]),Float64(row["y"]),Float64(row["w"]),Float64(row["h"]))
+            all(isapprox.(native,actual_rect;atol=0.04))
         end
     end
-    evaluate(ws,@browser window.savedField=document.querySelector("[data-key=name]"))
     @test timedwait(()->matches_layout((840,520),2),5)===:ok
-    @test rect("gallery")[1] < rect("shape")[1]
-    @test rect("name")[3]==0
+    @test rect("editor")[1] < rect("gallery")[1] < rect("colors")[1]
+    @test rect("gallery")[2]+rect("gallery")[4] <= rect("shape")[2]
+    @test rect("name") === nothing
     @test output("style")=="Mira · Bevel · 4 px"
     @test output("history")=="0 · Round · 4 px · Snap true"
     click("shape",0.1)
     @test occursin("Round",output("style"))
     press_browser_key(ws,"End","End",35)
+    desktop_settle(ws,"End shape")
     @test occursin("Square",output("style"))
     click("snap")
-    @test evaluate(ws,@browser document.querySelector("[data-key=snap]").checked)===false
+    @test checked("snap")===false
     press_browser_key(ws," ","Space",32)
-    @test evaluate(ws,@browser document.querySelector("[data-key=snap]").checked)===true
+    desktop_settle(ws,"Space snap")
+    @test checked("snap")===true
     @test output("history")=="0 · Round · 4 px · Snap true"
     click("apply")
     @test output("history")=="1 · Square · 4 px · Snap true"
     # A real Enter generates a carriage-return keypress in Chromium.
     protocol(ws,"Input.dispatchKeyEvent",(type="keyDown",key="Enter",code="Enter",windowsVirtualKeyCode=13,text="\r"))
     protocol(ws,"Input.dispatchKeyEvent",(type="keyUp",key="Enter",code="Enter",windowsVirtualKeyCode=13))
+    desktop_settle(ws,"Enter apply")
     @test output("history")=="2 · Square · 4 px · Snap true"
     click("colors")
     @test timedwait(()->state()=="colors" && matches_layout((840,520),3),5)===:ok
-    @test output("swatch") == "#2080A0"
-    x,y,w,h = rect("swatch")
+    @test (only(hit_for(red_key))["numericValue"],only(hit_for(green_key))["numericValue"],only(hit_for(blue_key))["numericValue"]) == (32,128,160)
+    x,y,w,h = rect(swatch_key)
     patch=(x=x,y=y,width=w,height=h)
     before = capture_replay_pixels(ws,patch)
-    click("red",0.999)
-    @test timedwait(()->output("swatch")=="#FF80A0",5)===:ok
+    @test count(p->replay_pixel_error(p,rgbx(32,128,160,255))<=2,before) > w*h/12
+    click(red_key,0.999)
+    @test timedwait(()->only(hit_for(red_key))["numericValue"]==255,5)===:ok
     swatch_changed(img) = count(p->replay_pixel_error(p,rgbx(255,128,160,255))<=2,img) > w*h/12
     @test swatch_changed(rendered_replay_pixels(swatch_changed,ws,patch))
     @test !swatch_changed(before)
     viewport(390,700)
-    @test timedwait(()->rect("editor")[2]==rect("colors")[2] && rect("editor")[1]<rect("colors")[1],5)===:ok
+    @test timedwait(()->stage_size()[1]<400 && rect("colors")[1]+rect("colors")[3]<=390 && rect("editor")[2]==rect("colors")[2] && rect("editor")[1]<rect("colors")[1],5)===:ok
     click("gallery")
-    @test timedwait(()->state()=="gallery" && rect("shape")[3]>0,5)===:ok
+    @test timedwait(()->state()=="gallery" && !isnothing(rect("shape")) && rect("shape")[3]>0,5)===:ok
     @test timedwait(()->matches_layout((390,700),2),5)===:ok
     @test occursin("Square",output("style"))
     @test output("history")=="2 · Square · 4 px · Snap true"
     press_browser_key(ws,"Home","Home",36)
+    @test timedwait(()->state()=="editor" && matches_layout((390,700),1),5)===:ok
+    evaluate(ws,@browser window.savedField=document.querySelector("[data-key=name]"))
+    @test evaluate(ws,@browser window.savedField!==null && window.savedField.value)=="Mira"
+    click("gallery")
+    @test timedwait(()->state()=="gallery",5)===:ok
+    click("editor")
     @test timedwait(()->state()=="editor" && matches_layout((390,700),1),5)===:ok
     @test evaluate(ws,@browser window.savedField===document.querySelector("[data-key=name]"))
     @test evaluate(ws,@browser window.savedField.value)=="Mira"
@@ -193,7 +268,7 @@ function check_workspace_browser(ws,page,target,panel)
     protocol(ws,"Input.insertText",(text="!",))
     click("gallery")
     @test timedwait(()->state()=="gallery" && occursin("Mira!",output("style")),5)===:ok
-    @test evaluate(ws,@browser document.querySelector("[aria-selected=true][role=tab]").textContent)=="Widget gallery"
+    @test any(h->get(h,"tab",false)===true && get(h,"selected",false)===true && h["value"]=="Widget gallery",hits())
     counters = @browser [document.querySelector("main").dataset.frames,document.querySelector("main").dataset.pending]
     @test timedwait(()->last(evaluate(ws,counters))=="0",5)===:ok
     snapshot = evaluate(ws,counters)
@@ -304,11 +379,14 @@ function check_retained_ui_target(ws,page,target)
     touch("touchEnd")
     grey(img) = replay_pixel_error(img[1,1],inactive)<=2
     @test grey(rendered_replay_pixels(grey,ws,rail))
+    toolbar_h = evaluate(ws,"document.querySelector('.vellum-renderer-toolbar')?.getBoundingClientRect()?.height ?? 0")
     viewport(844,390)
-    @test timedwait(()->box(2).width>slider.width && box(0).height==390,5)===:ok
+    @test timedwait(()->box(2).width>slider.width && box(0).height==390-toolbar_h,5)===:ok
     @test state()==[newname,"0","$newname at 0%",true]
     @test evaluate(ws,@browser window.uiNodes.every((node,i)->document.querySelectorAll("canvas,[data-key]")[i]===node))
-    @test evaluate(ws,backing_size)==reverse(portrait_size)
+    scale_x = portrait_size[1]/390
+    scale_y = portrait_size[2]/(844-toolbar_h)
+    @test evaluate(ws,backing_size)==[round(Int,844*scale_x),round(Int,(390-toolbar_h)*scale_y)]
     check_retained_accessibility(ws,newname)
     # Reading counters schedules no animation frame in the page under observation.
     counters = @browser target->[window.uiTrace.raf,window.uiTrace[target],Number(document.querySelector("main").dataset.frames),
@@ -321,17 +399,17 @@ function check_retained_ui_target(ws,page,target)
     sleep(seconds)
     @test observations()==baseline
     @info "Settled retained browser panel" target seconds frames=baseline[3] raf=baseline[1] renderer_calls=baseline[2]
-    check_retained_lifecycle(ws,target,box(2),observations,seconds)
+    check_retained_lifecycle(ws,target,box(2),observations,seconds;toolbar_h)
     protocol(ws,"Emulation.setDeviceMetricsOverride",(width=260,height=320,deviceScaleFactor=1,mobile=false))
-    @test timedwait(()->box(0)==(;x=0,y=0,width=260,height=320),5)===:ok
+    @test timedwait(()->box(0)==(;x=0,y=toolbar_h,width=260,height=320-toolbar_h),5)===:ok
     @test all(1:3) do i
         r=box(i)
-        0<=r.x<r.x+r.width<=260 && 0<=r.y<r.y+r.height<=320
+        0<=r.x<r.x+r.width<=260 && toolbar_h<=r.y<r.y+r.height<=320
     end
 end
 
 """Suspend the actual tab during a touch and replay model updates while its drawing surface is unavailable."""
-function check_retained_lifecycle(ws,target,slider,observations,seconds)
+function check_retained_lifecycle(ws,target,slider,observations,seconds;toolbar_h=0)
     main = protocol(ws,"Target.getTargetInfo")["targetInfo"]["targetId"]
     other = protocol(ws,"Target.createTarget",(url="about:blank",background=true))["targetId"]
     field = @browser window.uiNodes[1]
@@ -365,7 +443,7 @@ function check_retained_lifecycle(ws,target,slider,observations,seconds)
         @test timedwait(()->frames()==hidden[3]+1,5)===:ok
         @test evaluate(ws,@browser !document.hidden && document.activeElement===window.uiNodes[1])
         @test evaluate(ws,@browser window.uiNodes[3].textContent)=="Latest hidden edit at $level%"
-        @test evaluate(ws,backing)==[780,1688]
+        @test evaluate(ws,backing)==[780,round(Int,2*(844-toolbar_h))]
         sleep(0.15)
         @test frames()==hidden[3]+1 && last(observations())==0
         touch("touchCancel")

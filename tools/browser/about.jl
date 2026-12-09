@@ -38,7 +38,7 @@ function check_about_workflow(ws,out,target)
         @test desktop_rect(ws,about) === nothing
         desktop_gesture(ws,desktop_launcher("about")); desktop_settle(ws,"reopen About")
         @test desktop_rect(ws,about) !== nothing
-        @test evaluate(ws,"document.activeElement.closest('[data-window]')?.dataset.window") == "about"
+        @test desktop_active(ws)[1] == "about"
         counters() = evaluate(ws,@browser (() -> d(raf=window.uiTrace.raf,frames=Number(document.querySelector("main").dataset.frames),pending=Number(document.querySelector("main").dataset.pending)))())
         initial = counters(); sleep(0.25)
         @test counters() == initial
@@ -83,7 +83,7 @@ function check_about_workflow(ws,out,target)
             @test desktop_rect(ws,desktop_launcher("about")) !== nothing
             tap(desktop_launcher("scene"))
             @test desktop_rect(ws,desktop_window("scene")) !== nothing
-            @test evaluate(ws,"document.activeElement.closest('[data-window]')?.dataset.window") == "scene"
+            @test desktop_active(ws)[1] == "scene"
             tap("[data-key='picker']")
             tap(desktop_launcher("about"))
             @test desktop_rect(ws,about) !== nothing
@@ -92,7 +92,7 @@ function check_about_workflow(ws,out,target)
             tap("[data-key='picker']")
             tap(desktop_launcher("about"))
             @test desktop_rect(ws,about) !== nothing
-            @test evaluate(ws,"document.activeElement.closest('[data-window]')?.dataset.window") == "about"
+            @test desktop_active(ws)[1] == "about"
             initial = counters(); sleep(0.25)
             @test counters() == initial
             @test initial["pending"] == 0

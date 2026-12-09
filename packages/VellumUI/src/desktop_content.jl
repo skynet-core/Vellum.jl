@@ -194,7 +194,7 @@ const desktop_scene_factory = Vellum.@browser (chrome,demoChrome,body,diagnostic
             # Demo content owns this window.
         elseif win.body && typeof(win.body)==="object"
             body(p,win)
-        elseif !state.demo
+        elseif !state.demo || (win.key==="notes" && win.body)
             if win.body
                 String(win.body).split("\n").forEach((line,i)->text(line,x+10*z,y+win.titleHeight+(22+i*19)*z,13*z,c.text,w-20*z))
             end

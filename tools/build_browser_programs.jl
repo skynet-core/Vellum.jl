@@ -18,6 +18,9 @@ for (name,fn,result,args) in ((:settingsHoverTimer,PortableInput.settingsHoverTi
                               (:pickerTextCommit,PortableInput.pickerTextCommit,:int,[:handle]),
                               (:inputEvent,PortableInput.inputEvent,:int,[:handle]),
                               (:inputBounds,PortableInput.inputBounds,:handle,[:int,:int,:int]),
+                              (:inputHits,PortableInput.inputHits,:handle,[:handle]),
+                              (:inputFocus,PortableInput.inputFocus,:handle,Symbol[]),
+                              (:inputFocusWidget,PortableInput.inputFocusWidget,:int,[:handle,:double]),
                               (:inputClose,PortableInput.inputClose,:int,[:handle]),
                               (:sceneDriver,PortableInput.sceneDriver,:handle,[:handle,:handle,:handle,:double,:double]),
                               (:bindScene,PortableInput.bindScene,:handle,[:handle]),
@@ -53,6 +56,7 @@ for (name,result,types) in (
         (:wmCollapse,:handle,(:handle,:handle)), (:wmResize,:handle,(:handle,:double,:double,:double)),
         (:wmPointer,:handle,(:handle,:handle,:double,:double,:double)),
         (:wmPointerRaw,:int,(:handle,:int,:double,:double,:double,:int)),
+        (:wmRevision,:double,(:handle,)),
         (:wmChromeKey,:int,(:handle,:int,:int)), (:wmChromeFocus,:double,()), (:wmChromePaint,:int,(:handle,)))
     push!(providers,(name,getproperty(PortableWindowManager,name),result,collect(types)))
 end
@@ -178,7 +182,7 @@ function build(output)
         define i32 @wire_picker_pixels() { ret i32 ptrtoint (ptr @picker_pixels to i32) }
         define i32 @wire_picker_textures() { ret i32 ptrtoint (ptr @picker_textures to i32) }
         @widget_registry = internal global [4 x i32] zeroinitializer, align 4
-        @table_input = internal global [2 x i32] zeroinitializer, align 4
+        @table_input = internal global [6 x i32] zeroinitializer, align 4
         define i32 @wire_table_input() { ret i32 ptrtoint (ptr @table_input to i32) }
         @widget_input = internal global [12 x i32] zeroinitializer, align 4
         define i32 @wire_widget_input() { ret i32 ptrtoint (ptr @widget_input to i32) }

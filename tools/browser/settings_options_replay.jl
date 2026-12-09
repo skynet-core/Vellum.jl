@@ -11,7 +11,7 @@ function check_options(ws,page)
         for type in ("keyDown","keyUp")
             cdp(ws,"Input.dispatchKeyEvent",(;type,key,windowsVirtualKeyCode=code,modifiers=2))
         end
-        sleep(.23)
+        settle_view(ws)
     end
     x,y,w,title=geometry.(("x","y","w","titleHeight"))
     function row(n,side=:label)

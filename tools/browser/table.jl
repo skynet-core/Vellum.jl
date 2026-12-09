@@ -3,12 +3,12 @@ function check_browser_table(ws,out,target,page,host)
     standalone = host == "panel"
     width,height = standalone ? (520,450) : (1920,936)
     set_replay_viewport(ws,1;width,height)
-    win = desktop_window(standalone ? "__panel" : "table")
+    win_key = standalone ? "__panel" : "table"
+    win = desktop_window(win_key)
     row(id) = win*" [data-row-id='$id']"
     handle(part) = win*" [data-table='$part']"
-    selector = JSON.json(win*" [data-row-id]")
-    ids() = sort!(parse.(Int,evaluate(ws,"Array.from(document.querySelectorAll($selector),e=>e.dataset.rowId)")))
-    focused_id() = evaluate(ws,"document.activeElement.dataset.rowId")
+    ids() = sort!(evaluate(ws,"window.Module.inputHits("*JSON.json(win_key)*").filter(h=>h.table==='row').map(h=>Number(h.rowId))"))
+    focused_id() = evaluate(ws,"(() => { const el = document.activeElement; if (el?.dataset?.rowId) return String(el.dataset.rowId); const f = window.Module?.inputFocus?.(); return f && f.table === 'row' ? String(f.rowId) : null; })()")
     function gesture(selector;kwargs...)
         desktop_gesture(ws,selector;kwargs...)
         desktop_settle(ws,selector)

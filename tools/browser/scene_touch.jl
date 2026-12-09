@@ -9,10 +9,11 @@ function check_scene_touch(ws,out,target; narrow=false)
     p2 = (id=12,x=x+w-4,y=y+0.50h)
     q1 = (id=11,x=p1.x-4,y=p1.y-8)
     q2 = (id=12,x=p2.x+2,y=p2.y+8)
-    @test all(p->evaluate(ws,"document.elementFromPoint($(p.x),$(p.y))?.dataset.key") == "sceneview",(p1,p2))
+    @test all(p->desktop_top_at(ws,p.x,p.y) == "scene" &&
+                 evaluate(ws,"(() => { const sr = document.querySelector('main')?.getBoundingClientRect() ?? {left:0,top:0}; const px = $(p.x)-sr.left, py = $(p.y)-sr.top; const hs = window.Module?.inputHits?.('scene') ?? []; const top = hs.filter(h => px >= h.x && px < h.x+h.w && py >= h.y && py < h.y+h.h).pop(); return top?.key ?? null; })()") == "sceneview",(p1,p2))
     snapshot = @browser ()->begin
         @var stage = document.querySelector("main")
-        return [Number(stage.dataset.sceneZoom),Number(stage.dataset.scenePanX),Number(stage.dataset.scenePanY),
+        return [Module.readProperty(64),Module.readProperty(65),Module.readProperty(66),
                 Number(stage.dataset.frames),Number(stage.dataset.pending),window.uiTrace.raf,window.uiTrace.canvas,window.uiTrace.webgl2,window.uiTrace.webgpu]
     end
     state() = evaluate(ws,snapshot*"()")
@@ -29,7 +30,9 @@ function check_scene_touch(ws,out,target; narrow=false)
     @test wheeled[1] > before[1]
     @test (wheel.x-originx-wheeled[2])/wheeled[1] ≈ wheel_anchor[1] atol=1.5
     @test (wheel.y-originy-wheeled[3])/wheeled[1] ≈ wheel_anchor[2] atol=1.5
-    evaluate(ws,"document.querySelector("*JSON.json(view)*").dispatchEvent(new MouseEvent('dblclick',{bubbles:true}))")
+    for count in (1,2), type in ("mousePressed","mouseReleased")
+        protocol(ws,"Input.dispatchMouseEvent",(;type,x=x+w-5,y=y+h/2,button="left",buttons=type=="mousePressed" ? 1 : 0,clickCount=count))
+    end
     desktop_settle(ws,"reset Scene before touch")
     before = state()
     zoom,panx,pany = before[1:3]
@@ -75,7 +78,9 @@ function check_scene_touch(ws,out,target; narrow=false)
         sleep(0.25)
         @test state() == stopped_again
         # A nested checkbox retains tap behavior and can also start a pinch.
-        evaluate(ws,"document.querySelector("*JSON.json(view)*").dispatchEvent(new MouseEvent('dblclick',{bubbles:true}))")
+        for count in (1,2), type in ("mousePressed","mouseReleased")
+        protocol(ws,"Input.dispatchMouseEvent",(;type,x=x+w-5,y=y+h/2,button="left",buttons=type=="mousePressed" ? 1 : 0,clickCount=count))
+    end
         desktop_settle(ws,"reset Scene before nested touch")
         checkbox = desktop_control("scene","check")
         cx,cy,cw,ch = desktop_rect(ws,checkbox)

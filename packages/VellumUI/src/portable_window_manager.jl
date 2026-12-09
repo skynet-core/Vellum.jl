@@ -143,7 +143,7 @@ function wmCreate(specs::Int32,onchange::Int32)::Int32
     setprop(m,Val(:windows),wins); setprop(m,Val(:pickerOrder),order); setprop(m,Val(:_declared),declared); setprop(m,Val(:_onChange),onchange)
     method!(m,Val(:get),Val(:wmGet)); method!(m,Val(:top),Val(:wmTop)); method!(m,Val(:parts),Val(:wmParts)); method!(m,Val(:hit),Val(:wmHit))
     method!(m,Val(:visibleHeight),Val(:wmVisibleHeight)); method!(m,Val(:open),Val(:wmOpen)); method!(m,Val(:close),Val(:wmClose))
-    method!(m,Val(:raise),Val(:wmRaise)); method!(m,Val(:collapse),Val(:wmCollapse)); method!(m,Val(:resize),Val(:wmResize)); method!(m,Val(:pointer),Val(:wmPointer))
+    method!(m,Val(:raise),Val(:wmRaise)); method!(m,Val(:collapse),Val(:wmCollapse)); method!(m,Val(:resize),Val(:wmResize)); method!(m,Val(:pointer),Val(:wmPointer)); method!(m,Val(:revision),Val(:wmRevision))
     moduleobj=global_handle(Val(:Module)); setprop(moduleobj,Val(:_vellumWindowManager),m); release(moduleobj)
     setprop(m,Val(:_keyIds),keyids); release(keyids)
     release(wins); release(order); release(declared); return m
@@ -160,12 +160,15 @@ end
 function wmGet(m::Int32,key::Int32)::Int32
     window(m,findid(m,key))
 end
-function wmTop(m::Int32)::Int32
-    p=wmstate(); n=pw_int(pw_load(p,4)); i=Int32(1); best=Int32(0); z=-Inf
+@inline function top_id(p)::Int32
+    n=pw_int(pw_load(p,4)); i=Int32(1); best=Int32(0); z=-Inf
     while i<=n
         b=pw_base(i); if (pw_flags(p,b)&1)!=0 && pw_load(p,b+6)>=z; z=pw_load(p,b+6); best=i; end; i+=Int32(1)
     end
-    window(m,best)
+    return best
+end
+function wmTop(m::Int32)::Int32
+    window(m,top_id(wmstate()))
 end
 function wmCompare(a::Int32,b::Int32)::Float64
     p=wmstate(); i=pw_int(num(a,:interactionId)); j=pw_int(num(b,:interactionId)); pw_load(p,pw_base(i)+6)-pw_load(p,pw_base(j)+6)
@@ -180,6 +183,7 @@ end
 function wmVisibleHeight(m::Int32,w::Int32)::Float64
     p=wmstate(); b=pw_base(pw_int(num(w,:interactionId))); pw_visible_h(p,b,pw_flags(p,b))
 end
+wmRevision(m::Int32)::Float64=pw_load(wmstate(),16)
 @inline function rect!(result::Int32,key::Val,x::Float64,y::Float64,w::Float64,h::Float64)
     r=object(); setnum(r,Val(:x),x); setnum(r,Val(:y),y); setnum(r,Val(:w),w); setnum(r,Val(:h),h); setprop(result,key,r); release(r); nothing
 end

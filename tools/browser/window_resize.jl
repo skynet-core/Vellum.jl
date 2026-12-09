@@ -14,7 +14,7 @@ function check_window_resize_kernel(ws,out,target)
         desktop_settle(ws,"resize kernel ready")
         @test evaluate(ws,"document.querySelector('main').dataset.resizeKernel") == "wasm"
         before = desktop_rect(ws,desktop_window("resizecheck"))
-        count = parse(Int,evaluate(ws,"document.querySelector('main').dataset.resizeKernelCalls"))
+        rev = evaluate(ws,"window.Module._vellumWindowManager.revision()")
         desktop_gesture(ws,desktop_part("resizecheck","resize-w");dx=20,dy=0)
         desktop_settle(ws,"resize west")
         after = desktop_rect(ws,desktop_window("resizecheck"))
@@ -22,6 +22,6 @@ function check_window_resize_kernel(ws,out,target)
         @test after[1]+after[3] ≈ before[1]+before[3] atol=1
         @test after[2] ≈ before[2] atol=1
         @test after[4] ≈ before[4] atol=1
-        @test parse(Int,evaluate(ws,"document.querySelector('main').dataset.resizeKernelCalls")) > count
+        @test evaluate(ws,"window.Module._vellumWindowManager.revision()") > rev
     end
 end

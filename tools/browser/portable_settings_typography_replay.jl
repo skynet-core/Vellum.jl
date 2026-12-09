@@ -46,12 +46,12 @@ mktempdir() do dir
    gx=read_property(ws,"$gallery.x");gy=read_property(ws,"$gallery.y")
    gw=read_property(ws,"$gallery.w");gh=read_property(ws,"$gallery.h")
    pointer(ws,gx+gw-3,gy+gh-3;dx=-120)
-   for i in 1:4;pointer(ws,control_point(ws,233)...);end
+   pointer(ws,control_point(ws,233)...)
    narrow=shot(ws,gx+145,gy+31,95,25)
-   pointer(ws,control_point(ws,233)...);pointer(ws,control_point(ws,233)...)
+   pointer(ws,control_point(ws,233)...)
    wrapped=shot(ws,gx+145,gy+31,95,25)
    @test wrapped.data != narrow.data
-   pointer(ws,control_point(ws,233)...);pointer(ws,control_point(ws,233)...)
+   for i in 1:3;pointer(ws,control_point(ws,233)...);end
    @test shot(ws,gx+145,gy+31,95,25).data == narrow.data
 
   end

@@ -21,7 +21,7 @@ end
     disabled=num(hit,:disabled)
     allowed=(!isfinite(disabled) || disabled==0.0)
     checkbox=keyeq(spec,:kind,Val(:checkbox)) && R.slot(row,Int32(11))!=0
-    button=keyeq(spec,:kind,Val(:button)) && R.slot(row,Int32(12))!=0
+    button=(keyeq(spec,:kind,Val(:button)) || keyeq(spec,:kind,Val(:link))) && R.slot(row,Int32(12))!=0
     tab=keyeq(spec,:kind,Val(:tab)) && R.slot(row,Int32(18))!=0
     choice=keyeq(spec,:kind,Val(:choice)) && keyeq(hit,:kind,Val(:radio)) && R.slot(row,Int32(1))!=0
     option=num(hit,:bodyChoice)
@@ -144,11 +144,18 @@ end
     win=R.window(row);window=call_handle(manager,Val(:get),win);body=handle(window,Val(:body));widgets=handle(body,Val(:widgets))
     refresh(row,widgets,win);release(widgets);release(body);release(window);release(win);return Int32(1)
 end
-@inline function choose(data::Int32,manager::Int32,delta::Int32)::Int32
+@inline function choose(data::Int32,manager::Int32,delta::Int32,edge::Int32=Int32(0))::Int32
     payload=((data>>>24)<<16)|(data & Int32(65535));row=payload>>4;option=payload & Int32(15)
     win=R.window(row);window=call_handle(manager,Val(:get),win);body=handle(window,Val(:body));widgets=handle(body,Val(:widgets));spec=arrayget(widgets,R.index(row));choices=handle(spec,Val(:options));n=Base.unsafe_trunc(Int32,num(choices,:length))
-    n=max(n,Int32(1));option+=delta
-    if option<0;option=n-Int32(1);elseif option>=n;option=Int32(0);end
+    n=max(n,Int32(1))
+    if edge<0
+        option=Int32(0)
+    elseif edge>0
+        option=n-Int32(1)
+    else
+        option+=delta
+        if option<0;option=n-Int32(1);elseif option>=n;option=Int32(0);end
+    end
     value=arrayget(choices,option);@inline P.writeProperty(R.slot(row,Int32(1)),value);release(value)
     refresh(row,widgets,win);release(choices);release(spec);release(widgets);release(body);release(window);release(win)
     payload=(row<<4)|option
@@ -195,6 +202,12 @@ end
     end
     win=R.window(row);window=call_handle(manager,Val(:get),win);body=handle(window,Val(:body));widgets=handle(body,Val(:widgets))
     spec=arrayget(widgets,R.index(row));increment=num(spec,:increment)
+    if keyeq(spec,:kind,Val(:link))
+        url=handle(spec,Val(:url))
+        win_global=global_handle(Val(:window));tgt=str(Val(:_blank));flags=str(Val(Symbol("noopener,noreferrer")))
+        release(call_handle(win_global,Val(:open),url,tgt,flags))
+        release(flags);release(tgt);release(win_global);release(url)
+    end
     if isfinite(increment) && increment>=0
         target=R.find(win,Base.unsafe_trunc(Int32,increment))
         if target>=0

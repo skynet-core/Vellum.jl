@@ -37,11 +37,15 @@ end
 @inline function theme(p,k::Val,label::Val,icon::Float64,variation::Bool,active::Bool,x,y,z,ink,selection)
     active && call_method(p,:round,x,y+z,79z,20z,4z,selection)
     glyph(p,icon,variation,x+4z,y+15z,13z,ink,16z);call_method(p,:text,label,x+22z,y+14z,12z,ink,56z)
-    h=hit(p,k,Val(:radio),label,x,y,82z,21z);release(h);nothing
+    h=hit(p,k,Val(:radio),label,x,y,82z,21z)
+    flag=number(active ? 1.0 : 0.0);setprop(h,Val(:checked),flag);release(flag)
+    release(h);nothing
 end
 @inline function alignment(p,k::Val,label::Val,active::Bool,x,y,z,ink,control)
     call_method(p,:round,x,y+3z,13z,13z,7z,control);active && call_method(p,:round,x+4z,y+7z,5z,5z,3z,ink)
-    call_method(p,:text,label,x+17z,y+14z,12z,ink,55z);h=hit(p,k,Val(:radio),label,x,y,72z,21z);release(h);nothing
+    call_method(p,:text,label,x+17z,y+14z,12z,ink,55z);h=hit(p,k,Val(:radio),label,x,y,72z,21z)
+    flag=number(active ? 1.0 : 0.0);setprop(h,Val(:checked),flag);release(flag)
+    release(h);nothing
 end
 @inline function renderer(p,k::Val,label::Val,active::Bool,x,y,w,z,ink,control,selection)
     call_method(p,:round,x,y+z,w-3z,20z,4z,active ? selection : control)
@@ -80,7 +84,8 @@ include("settings_scroll_animation.jl")
         gap=P.number_at(Int32(240));isfinite(gap) || (gap=6.0)
         sync=handle(state,Val(:syncCaption));a=number(x+(42+gap)*z);b=number(sy+14z);c=number(12z);d=number(ink);e=number(max(0.0,w-(52+gap)*z))
         release(call_handle(p,Val(:text),sync,a,b,c,d,e));release(e);release(d);release(c);release(b);release(a);release(sync)
-        item=hit(p,Val(Symbol("sync-theme")),Val(:checkbox),Val(Symbol("Sync with system theme")),x+25z,sy,w-40z,22z);release(item);sy+=24z
+        item=hit(p,Val(Symbol("sync-theme")),Val(:checkbox),Val(Symbol("Sync with system theme")),x+25z,sy,w-40z,22z)
+        sync_flag=number(P.bool_at(P.ROOT_SYNC) ? 1.0 : 0.0);setprop(item,Val(:checked),sync_flag);release(sync_flag);release(item);sy+=24z
         sy=SS.row(p,Val(:style_design),Val(:Design),P.bool_at(P.DESIGN_SELECTED) ? (P.bool_at(P.DESIGN_CUSTOM) ? Val(:Custom) : Val(Symbol("Liquid Glass"))) : Val(:Classic),x+29z,sy,max(0.0,w-44z),z,ink,control)
         sy=TY.overrides(p,x+29z,sy,max(0.0,w-44z),z,ink,control)
         sy=H.draw(p,x+29z,sy,max(0.0,w-44z),z,ink,control)
@@ -112,7 +117,8 @@ include("settings_scroll_animation.jl")
         call_method(p,:round,x+29z,sy+2z,14z,14z,3z,control);flag(13) && call_method(p,:check,x+29z,sy+2z,14z,ink)
         gap=P.number_at(Int32(240));isfinite(gap) || (gap=6.0)
         call_method(p,:text,Val(Symbol("Scroll to zoom")),x+(43+gap)*z,sy+14z,12z,ink,180z)
-        item=hit(p,Val(:scrollZoom),Val(:checkbox),Val(Symbol("Scroll to zoom")),x+25z,sy,180z,20z);release(item);sy+=24z
+        item=hit(p,Val(:scrollZoom),Val(:checkbox),Val(Symbol("Scroll to zoom")),x+25z,sy,180z,20z)
+        zoom_flag=number(flag(13) ? 1.0 : 0.0);setprop(item,Val(:checked),zoom_flag);release(zoom_flag);release(item);sy+=24z
         call_method(p,:text,Val(Symbol("Drag or scroll to pan the scene.")),x+29z,sy+12z,12z,muted,w-40z);sy+=22z
         button(p,Val(Symbol("reset-view")),Val(Symbol("Reset view")),x+29z,sy,90z,z,control,ink);sy+=28z
     end

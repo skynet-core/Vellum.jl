@@ -38,7 +38,7 @@ function control_point(ws,id;kind=14)
         cy=read_property(ws,"$win.y")+read_property(ws,"$win.h")/2
         function scroll(dy)
             cdp(ws,"Input.dispatchMouseEvent",(type="mouseWheel",x=cx,y=cy,deltaX=0,deltaY=dy))
-            sleep(.15)
+            settle_view(ws)
         end
         scroll(-100000)
         step=max(40,read_property(ws,"$win.h")-read_property(ws,"$win.titleHeight")-64)
@@ -52,17 +52,29 @@ function control_point(ws,id;kind=14)
     return rect["x"]+rect["w"]/2,rect["y"]+rect["h"]/2
 end
 
+function settle_view(ws;timeout=5.0)
+    cdp(ws,"Runtime.evaluate",(expression="new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))",awaitPromise=true,returnByValue=true))
+    timedwait(timeout;pollint=0.01) do
+        try
+            read_property(ws,"document.querySelector(\"main\")?.dataset.pending")=="0"
+        catch
+            false
+        end
+    end
+end
+
 function pointer(ws,x,y;dx=0,dy=0,mods=0)
     for (event,px,py,buttons) in (("mousePressed",x,y,1),("mouseMoved",x+dx,y+dy,1),("mouseReleased",x+dx,y+dy,0))
         cdp(ws,"Input.dispatchMouseEvent",(type=event,x=px,y=py,button="left",buttons=buttons,modifiers=mods,clickCount=1))
     end
-    sleep(0.15)
+    settle_view(ws)
 end
 
 function keypress(ws,key,code)
     for event in ("keyDown","keyUp")
         cdp(ws,"Input.dispatchKeyEvent",(type=event,key=key,code=key,windowsVirtualKeyCode=code))
     end
+    settle_view(ws)
 end
 
 function shot(ws,x,y,w,h)
@@ -76,7 +88,7 @@ function replay_scene(ws)
     view()=cdp(ws,"Page.captureScreenshot",(format="png",clip))["data"]
     function wheel(x,y,deltaX,deltaY;modifiers=0)
         cdp(ws,"Input.dispatchMouseEvent",(type="mouseWheel",x,y,deltaX,deltaY,modifiers))
-        sleep(.35)
+        settle_view(ws)
     end
     start=view()
     wheel(1345,450,10,35)
@@ -122,11 +134,19 @@ function replay_scene(ws)
     end
 
     pointer(ws,1500,169;dx=-132,dy=246)
-    covered=view()
+    exposed_clip=(x=1090,y=256,width=155,height=415,scale=1)
+    exposed()=cdp(ws,"Page.captureScreenshot",(format="png",clip=exposed_clip))["data"]
+    covered=exposed()
+    scene_pan()=(wasm_property(ws,65),wasm_property(ws,66))
+    covered_pan=scene_pan()
+    covered_scroll=wasm_property(ws,67)
     wheel(1345,450,10,35)
-    @test view()==covered
+    @test exposed()==covered
+    @test scene_pan()==covered_pan
+    @test wasm_property(ws,67)>covered_scroll
     wheel(1214,450,10,40)
-    @test view()!=covered
+    @test exposed()!=covered
+    @test scene_pan()!=covered_pan
 end
 
 function replay(ws,path)

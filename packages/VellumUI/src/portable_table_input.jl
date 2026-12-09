@@ -8,6 +8,12 @@ const R=PortableWidgetRegistry
 const KIND=Int32(31)
 const STRIDE=Int32(64)
 @inline header()=Ptr{Int32}(UInt(reinterpret(UInt32,BrowserWire.foreign(Val(:wire_table_input),Int32))))
+@inline geth(i::Int32)=unsafe_load(header(),i)
+@inline puth!(i::Int32,v::Int32)=unsafe_store!(header(),v,i)
+@inline function matches(data::Int32,mode::Int32,row::Int32,id::Int32)::Bool
+ p=entry(hitindex(data))
+ return geti(p,Int32(1))==row && geti(p,Int32(2))==mode && (mode!=3 || geti(p,Int32(3))==id)
+end
 @inline function prepare!(n::Int32)::Bool
  h=header();cap=unsafe_load(h,2)
  if n>cap
@@ -55,6 +61,12 @@ end
 @inline function restore(data::Int32,value::Float64)::Int32
  p=entry(hitindex(data));row=geti(p,Int32(1));P.set_number!(R.slot(row,geti(p,Int32(2))==4 ? Int32(18) : Int32(15)),value)
 end
+@inline function touch_scroll(data::Int32,start_row::Float64,dy::Float64)::Int32
+ p=entry(hitindex(data));row=geti(p,Int32(1));row_h=max(1.0,getf(p,Int32(4)))
+ count=P.number_at(R.slot(row,Int32(14)));visible=max(1.0,Float64(geti(p,Int32(4))))
+ last_start=max(1.0,count-visible+1.0)
+ return P.set_number!(R.slot(row,Int32(15)),clamp(start_row+round(dy/row_h),1.0,last_start))
+end
 @inline function activate(data::Int32)::Int32
  p=entry(hitindex(data));row=geti(p,Int32(1));m=geti(p,Int32(2));value=geti(p,Int32(3))
  if m==1
@@ -78,10 +90,20 @@ end
   id=P.number_at(R.slot(row,Int32(16)));isfinite(id) || (id=Float64(geti(p,Int32(3))))
   pos=reverse ? count-id+1.0 : id
   pos=code==36 ? 1.0 : code==35 ? count : clamp(pos+(code==38 ? -1.0 : 1.0),1.0,count)
-  P.set_number!(R.slot(row,Int32(16)),reverse ? count-pos+1.0 : pos)
+  target=reverse ? count-pos+1.0 : pos
+  P.set_number!(R.slot(row,Int32(16)),target)
   first=P.number_at(R.slot(row,Int32(15)));visible=max(1.0,Float64(geti(p,Int32(4))))
   pos<first && P.set_number!(R.slot(row,Int32(15)),pos)
   pos>=first+visible && P.set_number!(R.slot(row,Int32(15)),pos-visible+1.0)
+  puth!(Int32(3),Int32(3));puth!(Int32(4),row);puth!(Int32(5),Base.unsafe_trunc(Int32,round(target)))
+  return Int32(1)
+ elseif m==5 && (code==33 || code==34 || 35<=code<=40)
+  count=P.number_at(R.slot(row,Int32(14)));visible=max(1.0,Float64(geti(p,Int32(4))))
+  last_start=max(1.0,count-visible+1.0);first=P.number_at(R.slot(row,Int32(15)))
+  step=code==33 ? -visible : code==34 ? visible : (code==37 || code==38) ? -1.0 : 1.0
+  next=code==36 ? 1.0 : code==35 ? last_start : clamp(first+step,1.0,last_start)
+  P.set_number!(R.slot(row,Int32(15)),next)
+  puth!(Int32(3),Int32(5));puth!(Int32(4),row);puth!(Int32(5),Int32(0))
   return Int32(1)
  end
  return Int32(0)

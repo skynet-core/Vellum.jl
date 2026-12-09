@@ -6,10 +6,92 @@ const desktop_reference_bounds = (
     settings= (1381,154,371,420),
 )
 
+"""Parse a CSS-style desktop selector into a structured Wasm/DOM lookup descriptor."""
+function desktop_query_spec(selector::AbstractString)
+    val = "(?:'([^']+)'|\"([^\"]+)\"|([^'\"\\]]+))"
+    cap(m,i) = something(m.captures[i],m.captures[i+1],m.captures[i+2])
+    m = match(Regex("^\\[data-window=$val\\]\$"),selector)
+    m !== nothing && return (;kind="window",win=cap(m,1))
+    m = match(Regex("^\\[data-window=$val\\] \\[data-part=$val\\]\$"),selector)
+    m !== nothing && return (;kind="part",win=cap(m,1),part=cap(m,4))
+    m = match(Regex("^\\[data-kind=window\\]\\[data-value=$val\\](?::not\\(\\[hidden\\]\\))?\$"),selector)
+    m !== nothing && return (;kind="launcher",target=cap(m,1))
+    selector == "[data-kind=studio]" && return (;kind="studio")
+    m = match(Regex("^\\[data-window=$val\\] \\[data-key=$val\\](?::not\\(\\[hidden\\]\\))?\$"),selector)
+    m !== nothing && return (;kind="control",win=cap(m,1),key=cap(m,4))
+    m = match(Regex("^\\[data-window=$val\\] input\\[type=radio\\]\\[aria-label=$val\\]\$"),selector)
+    m !== nothing && return (;kind="radio",win=cap(m,1),label=cap(m,4))
+    m = match(Regex("^\\[data-window=$val\\] \\[aria-label=$val\\]\$"),selector)
+    m !== nothing && return (;kind="label",win=cap(m,1),label=cap(m,4))
+    m = match(Regex("^\\[data-window=$val\\] \\[data-row-id=$val\\]\$"),selector)
+    m !== nothing && return (;kind="row",win=cap(m,1),rowId=cap(m,4))
+    m = match(Regex("^\\[data-window=$val\\] \\[data-table=$val\\]\$"),selector)
+    m !== nothing && return (;kind="table",win=cap(m,1),table=cap(m,4))
+    m = match(Regex("^\\[data-key=$val\\](?::not\\(\\[hidden\\]\\))?\$"),selector)
+    m !== nothing && return (;kind="key",key=cap(m,1))
+    m = match(Regex("^\\[aria-label=$val\\]\$"),selector)
+    m !== nothing && return (;kind="aria",label=cap(m,1))
+    return (;kind="dom")
+end
+
+"""JS expression resolving a parsed selector's Wasm hit and/or DOM element."""
+function desktop_lookup_js(selector)
+    spec = JSON.json(merge(desktop_query_spec(selector),(;selector)))
+    """((q) => {
+        const mgr = window.Module?._vellumWindowManager;
+        const hits = (w) => window.Module?.inputHits?.(w ?? null) ?? [];
+        const sr = document.querySelector('main')?.getBoundingClientRect() ?? {left:0, top:0};
+        const matchHit = (list) => {
+            if (q.kind === 'studio') return list.find(h => h.kind === 'studio') || null;
+            if (q.kind === 'launcher') return list.find(h => h.kind === 'window' && h.value === q.target) || null;
+            if (q.kind === 'control' || q.kind === 'key') return list.find(h => h.key === q.key) || null;
+            if (q.kind === 'radio') return list.find(h => h.kind === 'radio' && h.label === q.label) || null;
+            if (q.kind === 'label' || q.kind === 'aria') return list.find(h => h.label === q.label) || null;
+            if (q.kind === 'row') return list.find(h => String(h.rowId) === String(q.rowId)) || null;
+            if (q.kind === 'table') return list.find(h => h.table === q.table) || null;
+            return null;
+        };
+        const dom = () => {
+            let el = document.querySelector(q.selector);
+            if (!el && q.kind === 'control') {
+                const h = matchHit(hits(q.win));
+                if (h) {
+                    const w = mgr?.get?.(q.win);
+                    const list = Array.from(document.querySelectorAll('[data-key=' + JSON.stringify(q.key) + ']')).filter(e => !e.hidden);
+                    const cx = h.x + sr.left + h.w / 2, cy = h.y + sr.top + h.h / 2;
+                    el = list.find(e => {
+                        if (w && e.style.zIndex !== '' && Number(e.style.zIndex) !== w.z) return false;
+                        const r = e.getBoundingClientRect();
+                        return r.width > 0 && Math.abs((r.left + r.width / 2) - cx) <= 2 && Math.abs((r.top + r.height / 2) - cy) <= 2;
+                    }) || null;
+                }
+            }
+            return el && !el.hidden ? el : null;
+        };
+        return { mgr, hits, dom, matchHit, q };
+    })($spec)"""
+end
+
 """Measure a rendered semantic hit target in browser viewport coordinates."""
 function desktop_rect(ws,selector)
     evaluate(ws,"""(() => {
-        const el = document.querySelector($(JSON.json(selector)));
+        const ctx = $(desktop_lookup_js(selector));
+        const { mgr, hits, dom, matchHit, q } = ctx;
+        const sr = document.querySelector('main')?.getBoundingClientRect() ?? {left:0, top:0};
+        if (q.kind === 'window') {
+            const w = mgr?.get?.(q.win);
+            if (w && w.open) return [w.x + sr.left, w.y + sr.top, w.w, mgr.visibleHeight(w)];
+            if (mgr) return null;
+        } else if (q.kind === 'part') {
+            const w = mgr?.get?.(q.win);
+            if (!w || !w.open) return null;
+            const p = mgr.parts(w)?.[q.part];
+            return p && p.w > 0 && p.h > 0 ? [p.x + sr.left, p.y + sr.top, p.w, p.h] : null;
+        } else if (q.kind !== 'dom') {
+            const h = matchHit(hits(q.win));
+            if (h) return [h.x + sr.left, h.y + sr.top, h.w, h.h];
+        }
+        const el = dom();
         if (!el || !el.getClientRects().length) return null;
         const r = el.getBoundingClientRect();
         return [r.x, r.y, r.width, r.height];
@@ -33,6 +115,24 @@ function desktop_gesture(ws,selector;dx=0,dy=0,fx=0.5,fy=0.5)
         event("mouseMoved",x+dx,y+dy,true)
     end
     event("mouseReleased",x+dx,y+dy,false)
+end
+
+"""Scroll a scrollable window until `selector` enters its visible hit targets."""
+function desktop_scroll_into_view(ws,win,selector;max_steps=16)
+    rect = desktop_rect(ws,selector)
+    rect !== nothing && return rect
+    bounds = desktop_rect(ws,desktop_window(win))
+    isnothing(bounds) && return nothing
+    x,y,w,h = bounds
+    cx = x+w/2
+    cy = y+h/2
+    for delta in (120,-120), _ in 1:max_steps
+        protocol(ws,"Input.dispatchMouseEvent",(type="mouseWheel",x=cx,y=cy,deltaX=0,deltaY=delta))
+        desktop_settle(ws,"scroll $win")
+        rect = desktop_rect(ws,selector)
+        rect !== nothing && return rect
+    end
+    return nothing
 end
 
 """Wait for the desktop to apply pending updates before inspecting its rendered state."""
@@ -76,8 +176,57 @@ desktop_window(key) = "[data-window='$key']"
 desktop_part(key,role) = desktop_window(key)*" [data-part='$role']"
 desktop_control(window,key) = desktop_window(window)*" [data-key='$key']"
 desktop_launcher(key) = "[data-kind=window][data-value='$key']:not([hidden])"
-desktop_property(ws,selector,property) =
-    evaluate(ws,"document.querySelector("*JSON.json(selector)*")?."*property)
+function desktop_property(ws,selector,property)
+    evaluate(ws,"""(() => {
+        const ctx = $(desktop_lookup_js(selector));
+        const { mgr, hits, dom, matchHit, q } = ctx;
+        const prop = $(JSON.json(property));
+        const el = dom();
+        if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && (prop === 'value' || prop === 'checked' || prop === 'disabled')) return el[prop];
+        const h = q.kind !== 'dom' && q.kind !== 'window' && q.kind !== 'part' ? matchHit(hits(q.win)) : null;
+        if (h) {
+            if (prop === 'textContent') return h.value === undefined || h.value === null ? '' : String(h.value);
+            if (prop === 'value') return h.kind === 'slider' ? String(h.current ?? '') : (h.value === undefined || h.value === null ? '' : String(h.value));
+            if (prop === 'checked') return Boolean(h.checked);
+            if (prop === 'disabled') return Boolean(h.disabled);
+            if (prop === 'tagName') return h.kind === 'openurl' ? 'A' : h.kind === 'output' ? 'OUTPUT' : (h.kind === 'text' || h.kind === 'textarea' || h.kind === 'checkbox' || h.kind === 'radio' || h.kind === 'slider') ? 'INPUT' : 'BUTTON';
+            if (prop === 'href') return h.kind === 'openurl' ? String(h.value ?? '') : null;
+            if (prop === 'ariaLabel') return String(h.label ?? h.key ?? '');
+            if (prop === 'ariaValueText') return h.valueText !== undefined ? String(h.valueText) : (h.current !== undefined ? String(h.current) : null);
+            if (prop === 'ariaLive') return h.kind === 'output' ? (h.quiet ? 'off' : 'polite') : null;
+            if (prop === 'ariaPressed') {
+                if (h.kind === 'window') return String(Boolean(mgr?.get?.(h.value)?.open));
+                if (h.table === 'row') return String(Boolean(h.selected));
+                return h.pressed === undefined ? null : String(Boolean(h.pressed));
+            }
+        }
+        return el ? el[prop] : null;
+    })()""")
+end
+desktop_top_at(ws,x,y) = evaluate(ws,"(()=>{const sr=document.querySelector('main')?.getBoundingClientRect()??{left:0,top:0};return window.Module?._vellumWindowManager?.hit?.($x-sr.left,$y-sr.top)?.window?.key ?? document.elementFromPoint($x,$y)?.closest('[data-window]')?.dataset.window ?? null})()")
+function desktop_active(ws)
+    evaluate(ws,"""(() => {
+        const el = document.activeElement;
+        const domKey = el?.dataset?.key;
+        if (domKey) {
+            const domWin = el.closest?.('[data-window]')?.dataset?.window ?? null;
+            if (domWin) return [domWin, domKey];
+            const r = el.getBoundingClientRect();
+            const sr = document.querySelector('main')?.getBoundingClientRect() ?? {left:0,top:0};
+            const cx = r.left + r.width / 2 - sr.left;
+            const cy = r.top + r.height / 2 - sr.top;
+            const wh = window.Module?._vellumWindowManager?.hit?.(cx, cy)?.window?.key ?? null;
+            return [wh, domKey];
+        }
+        if (el?.tagName === 'CANVAS' || el?.tagName === 'MAIN') {
+            const wf = window.Module?.inputFocus?.();
+            if (wf) return [wf.win || null, wf.key || null];
+            const top = window.Module?._vellumWindowManager?.top?.();
+            return [top?.key ?? null, null];
+        }
+        return [null, null];
+    })()""")
+end
 
 """Test color and surface boundaries measured in the supplied desktop layout."""
 function check_desktop_palette(image)
@@ -103,6 +252,7 @@ function check_desktop_gallery(ws,out,target,before)
     end
     name = "Vellum Orbit"
     protocol(ws,"Input.insertText",(text=name,))
+    desktop_settle(ws,"type Gallery name")
     @test desktop_property(ws,text,"value") == name
     desktop_gesture(ws,check)
     @test timedwait(()->desktop_property(ws,check,"checked")===true,5)===:ok
@@ -131,7 +281,10 @@ function check_desktop_widget_states(ws,out,target,before)
     @test desktop_rect(ws,control("option2")) === nothing
     desktop_gesture(ws,control("colorOpen"))
     desktop_settle(ws,"open Gallery color picker")
-    desktop_gesture(ws,control("color-2"))
+    desktop_gesture(ws,control("picker-hue"))
+    desktop_settle(ws,"choose Gallery color")
+    desktop_gesture(ws,control("colorOpen"))
+    desktop_settle(ws,"close Gallery color picker")
     desktop_gesture(ws,control("expanded"))
     altered = desktop_shot(ws,out,target,"widget-states")
     @test desktop_changed(before,altered,desktop_rect(ws,control("colorOpen"));threshold=30) > 50
@@ -173,9 +326,13 @@ function check_desktop_scene(ws,out,target,before)
     desktop_gesture(ws,wheel)
     desktop_settle(ws,"zoom with the wheel")
     @test desktop_property(ws,wheel,"checked") === true
-    desktop_gesture(ws,desktop_control("settings","settingsScene"))
+    scene_section = desktop_control("settings","settingsScene")
+    desktop_scroll_into_view(ws,"settings",scene_section)
+    desktop_gesture(ws,scene_section)
     desktop_settle(ws,"open Scene settings")
-    @test desktop_property(ws,desktop_control("settings","scrollZoom"),"checked") === true
+    scene_zoom = desktop_control("settings","scrollZoom")
+    desktop_scroll_into_view(ws,"settings",scene_zoom)
+    @test desktop_property(ws,scene_zoom,"checked") === true
     x,y,w,h = viewport
     protocol(ws,"Input.dispatchMouseEvent",(type="mouseWheel",x=x+0.985*w,y=y+0.96*h,
                                           deltaX=0,deltaY=-100))
@@ -235,12 +392,18 @@ function desktop_drag_profile(ws)
     workload = 30
     try
         event("mousePressed",x,y,1)
+        desktop_settle(ws,"profile press")
+        evaluate(ws,@browser begin
+            window.desktopFrameTimes = []
+            return true
+        end)
         for i in 1:workload
             event("mouseMoved",x+2i,y+i,1)
             desktop_settle(ws,"profile sample $i")
         end
-        event("mouseReleased",x+2workload,y+workload,0)
         times = sort(evaluate(ws,@browser window.desktopFrameTimes))
+        event("mouseReleased",x+2workload,y+workload,0)
+        desktop_settle(ws,"profile release")
         @test length(times) == workload
         return (;samples=length(times),median_ms=times[cld(length(times),2)],
                  p95_ms=times[ceil(Int,0.95*length(times))],max_ms=last(times))
@@ -251,6 +414,13 @@ end
 
 """Confirm that system theme follows the browser and explicit Light stays light."""
 function check_desktop_theme(ws,out,target)
+    bounds = desktop_rect(ws,desktop_window("settings"))
+    if bounds !== nothing
+        x,y,w,h = bounds
+        protocol(ws,"Input.dispatchMouseEvent",(type="mouseWheel",x=x+w/2,y=y+h/2,deltaX=0,deltaY=-1000))
+        desktop_settle(ws,"scroll Settings to top")
+    end
+    desktop_scroll_into_view(ws,"settings",desktop_control("settings","theme-system"))
     dark = (features=[(name="prefers-color-scheme",value="dark")],)
     try
         protocol(ws,"Emulation.setEmulatedMedia",dark)
@@ -314,8 +484,10 @@ function check_desktop_studio(ws)
     desktop_gesture(ws,launcher)
     ready = @browser begin
         @var frame = document.querySelector("dialog[open] iframe")
-        return frame && frame.contentDocument &&
-               frame.contentDocument.querySelector("main[data-state=ready][data-page=gallery]") !== nothing
+        @var doc = frame && frame.contentDocument
+        @var win = frame && frame.contentWindow
+        @var ws = win && win.Module && win.Module._vellumWindowManager && win.Module._vellumWindowManager.get("__panel") && win.Module._vellumWindowManager.get("__panel").body && win.Module._vellumWindowManager.get("__panel").body.workspace
+        return Boolean(doc && doc.querySelector("main[data-state=ready][data-frames]:not([data-frames='0'])") && ws && ws.pages[ws.active] && ws.pages[ws.active].key==="gallery")
     end
     @test timedwait(()->evaluate(ws,ready)===true,20)===:ok
     desktop_gesture(ws,"dialog[open] button")
@@ -361,7 +533,7 @@ function check_desktop_custom(ws,out)
         page = VellumUI.save_desktop(joinpath(dir,"custom.html");target=:webgl2,windows=(notes,))
         set_replay_viewport(ws,1;width=1920,height=936)
         navigate(ws,"file://"*page)
-        ready = @browser document.querySelector("main[data-state=ready] [data-window=notes]")!==nothing
+        ready = "document.querySelector('main[data-state=ready]')!==null && window.Module?._vellumWindowManager?.get('notes')?.open===true"
         timedwait(()->evaluate(ws,ready)===true,30)===:ok || error("custom desktop did not open")
         win = desktop_window("notes")
         initial = desktop_rect(ws,win)
@@ -412,14 +584,13 @@ function check_desktop_retained_target(ws,out,target,page)
     navigate(ws,"file://"*page)
     code, gallery = "code", "widget_gallery"
     control = desktop_control
-    ready = @browser document.querySelector("main[data-state=ready] [data-window=widget_gallery] [data-key=name]")!==nothing
+    ready = "document.querySelector('main[data-state=ready]')!==null && Boolean(window.Module?.inputHits?.('widget_gallery')?.some(h=>h.key==='name'))"
     timedwait(()->evaluate(ws,ready)===true,30)===:ok || error("$target did not open the retained windows")
     rect(key,widget) = desktop_rect(ws,control(key,widget))
     prop(key,widget,property) = desktop_property(ws,control(key,widget),property)
     output(key,widget) = prop(key,widget,"textContent")
-    top_at(x,y) = evaluate(ws,"document.elementFromPoint($x,$y)?.closest('[data-window]')?.dataset.window")
-    focus_at() = evaluate(ws,"[document.activeElement.closest('[data-window]')?.dataset.window,"*
-                             "document.activeElement.dataset.key]")
+    top_at(x,y) = desktop_top_at(ws,x,y)
+    focus_at() = desktop_active(ws)
     function click(key,widget;fraction=0.5)
         desktop_gesture(ws,control(key,widget);fx=fraction)
         desktop_settle(ws,"click $key/$widget")
@@ -449,9 +620,13 @@ function check_desktop_retained_target(ws,out,target,page)
         return Int.((pixel.r,pixel.g,pixel.b))
     end
 
-    @test desktop_rect(ws,desktop_window(code)) == [120,155,420,560]
-    @test desktop_rect(ws,desktop_window(gallery)) == [260,155,420,560]
-    @test evaluate(ws,@browser Array.from(document.querySelectorAll("[data-kind=window]"),e->e.ariaLabel)) ==
+    toolbar_h = evaluate(ws,"document.querySelector('.vellum-renderer-toolbar')?.getBoundingClientRect()?.height ?? 0")
+    @test desktop_rect(ws,desktop_window(code)) == [120,155+toolbar_h,420,560]
+    @test desktop_rect(ws,desktop_window(gallery)) == [260,155+toolbar_h,420,560]
+    @test evaluate(ws,"""(() => {
+        const els = Array.from(document.querySelectorAll('[data-kind=window]'));
+        return els.length ? els.map(e => e.ariaLabel) : (window.Module?.inputHits?.(null) ?? []).filter(h => h.kind === 'window').map(h => h.label);
+    })()""") ==
         ["Toggle Code Example","Toggle Widget Gallery"]
     @test focus_at() == [gallery,"name"]
     @test output(code,"summary") == "First · Quiet · false · 208"
@@ -527,7 +702,8 @@ function check_desktop_retained_target(ws,out,target,page)
     desktop_settle(ws,"raise Code Example before rotation")
     desktop_gesture(ws,control(code,"name"))
     @test focus_at() == [code,"name"]
-    evaluate(ws,"window.savedRetainedField=document.querySelector("*JSON.json(control(code,"name"))*")")
+    evaluate(ws,"window.savedRetainedField=document.activeElement")
+    @test evaluate(ws,"window.savedRetainedField?.tagName==='INPUT' && window.savedRetainedField?.dataset?.key==='name'")
     set_replay_viewport(ws,1;width=844,height=390)
     landscape = desktop_shot(ws,out,target,"retained-landscape")
     @test size(landscape) == (390,844)
@@ -686,6 +862,7 @@ function check_backend_repaint(ws,target)
     desktop_gesture(ws,continuous)
     @test timedwait(()->evaluate(ws,stage*".dataset.mode")=="continuous",5) === :ok
     set_replay_viewport(ws,1;width=390,height=844)
+    @test timedwait(()->desktop_rect(ws,reactive) === nothing,10;pollint=0.02) === :ok
     desktop_settle(ws,"resize from continuous to narrow")
     @test evaluate(ws,stage*".dataset.mode") == "reactive"
     narrow = observed()
@@ -693,6 +870,7 @@ function check_backend_repaint(ws,target)
     @test observed() == narrow
     @info "Backend narrow after continuous" target seconds counters=join(narrow,",")
     set_replay_viewport(ws,1;width=1920,height=936)
+    @test timedwait(()->desktop_rect(ws,reactive) !== nothing,10;pollint=0.02) === :ok
     desktop_settle(ws,"restore wide Backend")
     @test desktop_property(ws,reactive,"checked") === true
 end
@@ -704,7 +882,7 @@ function desktop_reference_target(ws,out,target)
     navigate(ws,"file://"*page)
     win = desktop_window
     part = desktop_part
-    ready = @browser document.querySelector("main[data-state=ready] [data-window=gallery]") !== nothing
+    ready = "document.querySelector('main[data-state=ready]')!==null && window.Module?._vellumWindowManager?.get('gallery')?.open===true"
     timedwait(()->evaluate(ws,ready)===true,30)===:ok || error("$target did not open the floating desktop")
     windows = Dict(String(k)=>desktop_rect(ws,win(k)) for k in keys(desktop_reference_bounds))
     for (k,wanted) in pairs(desktop_reference_bounds)
@@ -764,7 +942,7 @@ function desktop_reference_target(ws,out,target)
     desktop_settle(ws,"drag")
     moved = desktop_rect(ws,win("gallery"))
     @test maximum(abs.(moved .- (gallery .+ [140,84,0,0]))) <= 2
-    top_at(x,y) = evaluate(ws,"document.elementFromPoint($x,$y)?.closest('[data-window]')?.dataset.window")
+    top_at(x,y) = desktop_top_at(ws,x,y)
     ox,oy = round.(Int,(scene[1]+18,moved[2]+48))
     @test top_at(ox,oy) == "gallery"
     shifted = desktop_shot(ws,out,target,"drag")

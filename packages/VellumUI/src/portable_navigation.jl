@@ -148,9 +148,11 @@ function activate(family::Int32,id::Int32,state::Int32,manager::Int32,host::Int3
     elseif family==WINDOW && id>0
         declared=handle(manager,Val(:_declared));index=number(Float64(id-Int32(1)));win=call_handle(declared,Val(:at),index)
         key=handle(win,Val(:key));open=num(win,:open)
-        release(call_handle(manager,open!=0.0 && isfinite(open) ? Val(:close) : Val(:open),key))
+        closing=open!=0.0 && isfinite(open)
+        release(call_handle(manager,closing ? Val(:close) : Val(:open),key))
         release(key);release(win);release(index);release(declared)
         width<840.0 && P.set_bool!(P.root_nav_id(Int32(3)),false)
+        return closing ? Int32(1) : Int32(2)
     else
         return Int32(0)
     end

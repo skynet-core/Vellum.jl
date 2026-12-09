@@ -8,8 +8,13 @@ function check_code_example(ws,out,target)
         desktop_settle(ws,"demo load")
         @test all(key -> desktop_rect(ws,desktop_window(key)) !== nothing,("about","gallery","scene","settings"))
         @test desktop_rect(ws,desktop_window("code-example")) === nothing
-        protocol(ws,"Input.dispatchMouseEvent",(type="mouseWheel",x=1260,y=200,deltaX=0,deltaY=-1000))
-        desktop_settle(ws,"picker scroll")
+        desktop_gesture(ws,desktop_part("settings","collapse"))
+        desktop_settle(ws,"collapse settings")
+        for _ in 1:6
+            desktop_rect(ws,desktop_launcher("code-example")) !== nothing && break
+            protocol(ws,"Input.dispatchMouseEvent",(type="mouseWheel",x=1260,y=650,deltaX=0,deltaY=-400))
+            desktop_settle(ws,"picker scroll")
+        end
         @test desktop_rect(ws,desktop_launcher("code-example")) !== nothing
         desktop_gesture(ws,desktop_launcher("code-example")); desktop_settle(ws,"open code example")
         @test desktop_rect(ws,desktop_window("code-example")) !== nothing
@@ -29,6 +34,13 @@ function check_code_example(ws,out,target)
                 desktop_settle(ws,selector)
             end
             touch("[data-key=welcome-continue]")
+            for _ in 1:4
+                desktop_rect(ws,desktop_launcher("code-example")) !== nothing && break
+                protocol(ws,"Input.dispatchTouchEvent",(type="touchStart",touchPoints=[(x=195,y=120)]))
+                protocol(ws,"Input.dispatchTouchEvent",(type="touchMove",touchPoints=[(x=195,y=30)]))
+                protocol(ws,"Input.dispatchTouchEvent",(type="touchEnd",touchPoints=[]))
+                desktop_settle(ws,"scroll compact picker")
+            end
             touch(desktop_launcher("code-example"))
             @test desktop_property(ws,desktop_control("code-example","message"),"textContent") == "Arthur is 42"
         finally
@@ -97,7 +109,7 @@ function check_code_example(ws,out,target)
         desktop_gesture(ws,desktop_launcher("code")); desktop_settle(ws,"reopen")
         @test output("message") == "Mira is 120"
         @test desktop_property(ws,ctl("code_theme-1"),"checked") === true
-        @test evaluate(ws,"document.activeElement.closest('[data-window]')?.dataset.window") == "code"
+        @test desktop_active(ws)[1] == "code"
         set_replay_viewport(ws,1;width=390,height=600)
         desktop_settle(ws,"narrow")
         protocol(ws,"Emulation.setTouchEmulationEnabled",(enabled=true,maxTouchPoints=1))

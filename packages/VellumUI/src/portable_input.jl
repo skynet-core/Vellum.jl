@@ -58,6 +58,7 @@ const HOVER_DATA=BASE+Int32(148);const HOVER_TIMER=BASE+Int32(152);const HOVER_S
 const PICKER_Y=BASE+Int32(168);const PICKER_H=BASE+Int32(176)
 const PICKER_ROW=BASE+Int32(184)
 const PICKER_EDIT_OWNER=BASE+Int32(188);const PICKER_EDIT_PART=BASE+Int32(192)
+const LAST_HITS=BASE+Int32(196)
 const SLIDER_RECORDS=Int32(13_728_192);const SLIDER_LIMIT=Int32(175)
 @inline memory()=Ptr{UInt8}(UInt(reinterpret(UInt32,workspace())))
 @inline picker_owner(p::Ptr{UInt8},owner::Int32)=owner==3 ? K.i32(p,PICKER_ROW)+Int32(2) : owner
@@ -262,7 +263,12 @@ end
         o=WINDOWS+i*WINSTRIDE
         a=K.f64(p,o);b=K.f64(p,o+Int32(8));w=K.f64(p,o+Int32(16));h=K.f64(p,o+Int32(24))
         if x>=a && y>=b && x<a+w && y<b+h
-            return K.i32(p,o+Int32(32))==which
+            K.i32(p,o+Int32(32))==which || return false
+            if K.i32(p,WINDOW_ENABLED)!=0 && !modal_open(p) && !nav_compact(p,y)
+                q=WM.wmstate();wi=WM.portable_window_hit(q,x,y)
+                wi>0 && WM.portable_window_part(q,wi,x,y)!=Int32(0) && return false
+            end
+            return true
         end
         i-=Int32(1)
     end
@@ -281,6 +287,80 @@ function inputBounds(window::Int32,kind::Int32,id::Int32)::Int32
         return box
     end
     return Int32(4)
+end
+@inline function clone_hit(hit::Int32,x::Float64,y::Float64,w::Float64,h::Float64)::Int32
+    obj=global_handle(Val(:Object))
+    item=call_handle(obj,Val(:assign),WM.object(),hit);release(obj)
+    WM.setnum(item,Val(:x),x);WM.setnum(item,Val(:y),y)
+    WM.setnum(item,Val(:w),w);WM.setnum(item,Val(:h),h)
+    return item
+end
+@inline function window_top_hit(p::Ptr{UInt8},which::Int32,x::Float64,y::Float64)::Int32
+    i=K.i32(p,COUNT)-Int32(1)
+    while i>=0
+        o=RECORDS+i*STRIDE
+        if K.i32(p,o+Int32(36))==which
+            a=K.f64(p,o);b=K.f64(p,o+Int32(8));wd=K.f64(p,o+Int32(16));ht=K.f64(p,o+Int32(24))
+            x>=a && y>=b && x<a+wd && y<b+ht && ((K.i32(p,o+Int32(32))>>16)&Int32(255))!=PASSIVE_OUTPUT && return i
+        end
+        i-=Int32(1)
+    end
+    return Int32(-1)
+end
+"""List visible retained hits for `win` (or all windows when null) with clipped bounds."""
+function inputHits(win::Int32)::Int32
+    p=memory();array=global_handle(Val(:Array));out=BrowserWire.invoke(array);release(array)
+    hits=K.i32(p,LAST_HITS);hits<=4 && return out
+    for i in Int32(0):K.i32(p,COUNT)-Int32(1)
+        o=RECORDS+i*STRIDE;packed=K.i32(p,o+Int32(32));kind=(packed>>16)&Int32(255);wid=K.i32(p,o+Int32(36))
+        x=K.f64(p,o);y=K.f64(p,o+Int32(8));w=K.f64(p,o+Int32(16));h=K.f64(p,o+Int32(24))
+        (w>0 && h>0) || continue
+        hit=arrayget(hits,i)
+        if win>4
+            hwin=child(hit,:win)
+            same=(BrowserWire.foreign(Val(:_emval_strictly_equals),Int32,hwin,win)&1)!=0
+            release(hwin)
+            if !same || (kind!=PASSIVE_OUTPUT && kind!=SCENE_VIEW && (wid>=0 ? window_top_hit(p,wid,x+w/2,y+h/2) : top_hit(p,x+w/2,y+h/2))!=i)
+                release(hit);continue
+            end
+        elseif !(allowed_window(p,i,x+w/2,y+h/2) && (kind==PASSIVE_OUTPUT || kind==SCENE_VIEW || top_hit(p,x+w/2,y+h/2)==i))
+            release(hit);continue
+        end
+        item=clone_hit(hit,x,y,w,h);release(hit)
+        release(call_handle(out,Val(:push),item));release(item)
+    end
+    return out
+end
+"""Return the currently focused Wasm control hit with clipped bounds, or null when unfocused."""
+function inputFocus()::Int32
+    p=memory();focus=K.i32(p,FOCUS);hits=K.i32(p,LAST_HITS)
+    (focus!=0 && hits>4 && focus_valid(p,focus)) || return Int32(4)
+    idx=K.i32(p,FOCUS_INDEX)-Int32(1)
+    o=RECORDS+idx*STRIDE
+    x=K.f64(p,o);y=K.f64(p,o+Int32(8));w=K.f64(p,o+Int32(16));h=K.f64(p,o+Int32(24))
+    (w>0 && h>0 && allowed_window(p,idx,x+w/2,y+h/2)) || return Int32(4)
+    hit=arrayget(hits,idx);item=clone_hit(hit,x,y,w,h);release(hit)
+    return item
+end
+"""Move Wasm focus to one retained consumer control by window key and widget index."""
+function inputFocusWidget(win::Int32,bodyIndex::Float64)::Int32
+    p=memory();hits=K.i32(p,LAST_HITS);stage=K.i32(p,STAGE)
+    (hits<=4 || !isfinite(bodyIndex) || bodyIndex<0) && return Int32(0)
+    target_idx=Base.unsafe_trunc(Int32,bodyIndex);n=K.i32(p,COUNT)
+    for i in Int32(0):n-Int32(1)
+        o=RECORDS+i*STRIDE;data=K.i32(p,o+Int32(32));kind=(data>>16)&Int32(255)
+        (kind==0 || kind==PASSIVE_OUTPUT) && continue
+        hit=arrayget(hits,i);hwin=child(hit,:win)
+        same=(BrowserWire.foreign(Val(:_emval_strictly_equals),Int32,hwin,win)&1)!=0
+        idx=num(hit,:bodyIndex);disabled=num(hit,:disabled)
+        release(hwin);release(hit)
+        if same && isfinite(idx) && Base.unsafe_trunc(Int32,idx)==target_idx && (!isfinite(disabled) || disabled==0.0)
+            stage!=0 && focus_canvas(stage)
+            K.i32!(p,FOCUS,data);K.i32!(p,FOCUS_INDEX,i+Int32(1))
+            invalidate(p);return Int32(1)
+        end
+    end
+    return Int32(0)
 end
 @inline function invalidate(p::Ptr{UInt8})
     fn=K.i32(p,INVALIDATE);fn==0 && return nothing
@@ -323,22 +403,111 @@ end
     rect=call_handle(stage,Val(:getBoundingClientRect));x=num(event,:clientX)-num(rect,:left);y=num(event,:clientY)-num(rect,:top);release(rect)
     return (x,y)
 end
+@inline function focus_el(el::Int32)
+    options=WM.object();WM.setnum(options,Val(:preventScroll),1.0)
+    release(call_handle(el,Val(:focus),options));release(options);nothing
+end
+@inline function focus_canvas(stage::Int32)
+    selector=str(Val(:canvas));canvas=call_handle(stage,Val(:querySelector),selector);release(selector)
+    canvas>4 && focus_el(canvas);release(canvas);nothing
+end
+@inline function dom_control(stage::Int32,key::Int32,x::Float64,y::Float64,w::Float64,h::Float64)::Int32
+    rect=call_handle(stage,Val(:getBoundingClientRect));sx=num(rect,:left);sy=num(rect,:top);release(rect)
+    sel=str(Val(Symbol(".vd-hit:not([hidden]):not([disabled])")));list=call_handle(stage,Val(:querySelectorAll),sel);release(sel)
+    len=Base.unsafe_trunc(Int32,num(list,:length));found=Int32(0);cx=sx+x+w*0.5;cy=sy+y+h*0.5
+    for j in Int32(0):len-Int32(1)
+        el=arrayget(list,j)
+        if num(el,:tabIndex)>=0
+            ds=handle(el,Val(:dataset));ek=handle(ds,Val(:key));release(ds)
+            same=(BrowserWire.foreign(Val(:_emval_strictly_equals),Int32,ek,key)&1)!=0;release(ek)
+            if same
+                r=call_handle(el,Val(:getBoundingClientRect));l=num(r,:left);t=num(r,:top);right=num(r,:right);bot=num(r,:bottom);release(r)
+                if l<=cx<=right && t<=cy<=bot
+                    found=el;break
+                end
+            end
+        end
+        release(el)
+    end
+    release(list);return found
+end
+@inline function dom_tabbable(hits::Int32,stage::Int32,i::Int32,x::Float64,y::Float64,w::Float64,h::Float64)::Int32
+    hit=arrayget(hits,i);disabled=num(hit,:disabled)
+    if (isfinite(disabled) && disabled!=0.0) || keyeq(hit,:kind,Val(:output))
+        release(hit);return Int32(0)
+    end
+    tab=num(hit,:tab);sel=num(hit,:selected)
+    if isfinite(tab) && tab!=0.0 && (!isfinite(sel) || sel==0.0)
+        release(hit);return Int32(0)
+    end
+    chk=num(hit,:checked)
+    if keyeq(hit,:kind,Val(:radio)) && (!isfinite(chk) || chk==0.0)
+        release(hit);return Int32(0)
+    end
+    key=handle(hit,Val(:key));release(hit)
+    el=dom_control(stage,key,x,y,w,h);release(key);return el
+end
+@inline function find_dom_index(p::Ptr{UInt8},stage::Int32,target::Int32)::Int32
+    hits=K.i32(p,LAST_HITS);hits>4 && stage!=0 || return Int32(-1)
+    rect=call_handle(stage,Val(:getBoundingClientRect));sx=num(rect,:left);sy=num(rect,:top);release(rect)
+    r=call_handle(target,Val(:getBoundingClientRect))
+    cx=num(r,:left)+num(r,:width)*0.5-sx;cy=num(r,:top)+num(r,:height)*0.5-sy;release(r)
+    ds=handle(target,Val(:dataset));tkey=handle(ds,Val(:key));release(ds)
+    tkey<=4 && (release(tkey);return Int32(-1))
+    topwin=K.i32(p,WINDOW_ENABLED)!=0 ? WM.top_id(WM.wmstate()) : Int32(-1)
+    n=K.i32(p,COUNT)
+    for i in Int32(0):n-Int32(1)
+        win=K.i32(p,RECORDS+i*STRIDE+Int32(36))
+        if !(topwin>0 && win>=0 && win!=topwin)
+            o=RECORDS+i*STRIDE;x=K.f64(p,o);y=K.f64(p,o+Int32(8));w=K.f64(p,o+Int32(16));h=K.f64(p,o+Int32(24))
+            if x<=cx<x+w && y<=cy<y+h
+                hit=arrayget(hits,i);hk=handle(hit,Val(:key))
+                same=(BrowserWire.foreign(Val(:_emval_strictly_equals),Int32,hk,tkey)&1)!=0
+                release(hk);release(hit)
+                if same
+                    release(tkey);return i
+                end
+            end
+        end
+    end
+    release(tkey);return Int32(-1)
+end
+@inline function radio_selected(hits::Int32,i::Int32)::Bool
+    hits>4 || return true
+    hit=arrayget(hits,i);chk=num(hit,:checked);release(hit)
+    return isfinite(chk) && chk!=0.0
+end
 @inline function tab_focus(p::Ptr{UInt8},backward::Bool)::Bool
     n=K.i32(p,COUNT);i=K.i32(p,FOCUS_INDEX)-Int32(1)
     if i<0
         i=backward ? n : Int32(-1)
     end
     i+=backward ? Int32(-1) : Int32(1)
+    topwin=K.i32(p,WINDOW_ENABLED)!=0 ? WM.top_id(WM.wmstate()) : Int32(-1)
+    hits=K.i32(p,LAST_HITS);stage=K.i32(p,STAGE)
     while i>=0 && i<n
-        o=RECORDS+i*STRIDE;data=K.i32(p,o+Int32(32));kind=(data>>16)&Int32(255)
-        x=K.f64(p,o)+K.f64(p,o+Int32(16))*0.5;y=K.f64(p,o+Int32(8))+K.f64(p,o+Int32(24))*0.5
-        if (kind==GalleryViewport.THUMB || kind==37 || kind==34 || kind==33 || kind==27 || kind==DESKTOP_LINK || kind==SCENE_COMMAND || kind==1 || kind==3 || kind==8 || kind==9 || kind==10 || kind==11 || kind==13 || kind==14 || kind==15 || kind==16 || kind==17 || kind==18 || kind==19 || (kind==WI.PAGE_TAB && (@inline WI.tab_selected(data))) || kind==TI.KIND || kind==24 || kind==25 || kind==26 || kind==HTTP_BUTTON || (kind==12 && ((data>>24)&Int32(255))!=N.SCROLL)) && top_hit(p,x,y)==i && allowed_window(p,i,x,y)
-            K.i32!(p,FOCUS,data);K.i32!(p,FOCUS_INDEX,i+Int32(1))
-            kind==3 && (@inline G.paint_ui_key(p,data & Int32(255),Int32(0)))
-            if kind==11
-                stage=K.i32(p,STAGE);stage!=0 && T.start!(data & Int32(255),stage,x,y)
+        o=RECORDS+i*STRIDE;data=K.i32(p,o+Int32(32));kind=(data>>16)&Int32(255);win=K.i32(p,o+Int32(36))
+        if !(topwin>0 && win>=0 && win!=topwin)
+            rx=K.f64(p,o);ry=K.f64(p,o+Int32(8));rw=K.f64(p,o+Int32(16));rh=K.f64(p,o+Int32(24))
+            x=rx+rw*0.5;y=ry+rh*0.5
+            if top_hit(p,x,y)==i && allowed_window(p,i,x,y)
+                if (kind==GalleryViewport.THUMB || kind==37 || kind==34 || kind==33 || kind==27 || kind==DESKTOP_LINK || kind==SCENE_COMMAND || kind==1 || kind==3 || kind==8 || kind==9 || kind==10 || kind==11 || kind==13 || kind==14 || kind==15 || kind==16 || kind==17 || kind==18 || (kind==19 && radio_selected(hits,i)) || (kind==WI.PAGE_TAB && (@inline WI.tab_selected(data))) || kind==TI.KIND || kind==24 || kind==25 || kind==26 || kind==HTTP_BUTTON || (kind==12 && ((data>>24)&Int32(255))!=N.SCROLL))
+                    stage!=0 && K.i32(p,FOCUS)==0 && focus_canvas(stage)
+                    K.i32!(p,FOCUS,data);K.i32!(p,FOCUS_INDEX,i+Int32(1))
+                    kind==3 && (@inline G.paint_ui_key(p,data & Int32(255),Int32(0)))
+                    if kind==11
+                        stage!=0 && T.start!(data & Int32(255),stage,x,y)
+                    end
+                    return true
+                elseif kind==0 && stage!=0 && hits>4
+                    el=dom_tabbable(hits,stage,i,rx,ry,rw,rh)
+                    if el>4
+                        focus_el(el);release(el)
+                        K.i32!(p,FOCUS,Int32(0));K.i32!(p,FOCUS_INDEX,i+Int32(1))
+                        return true
+                    end
+                end
             end
-            return true
         end
         i+=backward ? Int32(-1) : Int32(1)
     end
@@ -398,6 +567,9 @@ end
     family==N.RENDERER && K.i32!(p,NAV_RENDER_PENDING,Int32(1))
     result=@inline N.activate(family,id,K.i32(p,NAV_STATE),K.i32(p,NAV_MANAGER),K.i32(p,NAV_HOST),K.f64(p,NAV_WIDTH),K.f64(p,NAV_HEIGHT),K.i32(p,INVALIDATE))
     family==N.RENDERER && result==0 && K.i32!(p,NAV_RENDER_PENDING,Int32(0))
+    if result==2
+        K.i32!(p,FOCUS,Int32(0));K.i32!(p,FOCUS_INDEX,Int32(0))
+    end
     return result
 end
 @inline function settings_activate(p::Ptr{UInt8},id::Int32)::Int32
@@ -434,6 +606,10 @@ end
     return false
 end
 @inline modal_open(p::Ptr{UInt8})::Bool = Modal.active()
+@inline function nav_welcome(p::Ptr{UInt8})::Bool
+    state=K.i32(p,NAV_STATE)
+    return state>4 && K.f64(p,NAV_WIDTH)<840.0 && num(state,:demo)!=0 && num(state,:welcome)!=0
+end
 @inline function window_cursor!(p::Ptr{UInt8},stage::Int32,code::Int32)
     current=K.i32(p,WINDOW_CURSOR);current==code && return nothing
     name=str(Val(:canvas));canvas=call_handle(stage,Val(:querySelector),name);release(name)
@@ -725,21 +901,42 @@ function inputEvent(event::Int32)::Int32
         return Int32(0)
     end
     if keyeq(event,:type,Val(:keydown))
-        target=child(event,:target);canvas=keyeq(target,:tagName,Val(:CANVAS));release(target)
+        target=child(event,:target);canvas=keyeq(target,:tagName,Val(:CANVAS))
         if !canvas
             # The transient URL editor bubbles Tab to the stage. Keep the
             # canvas focus identity while moving to the adjacent Wasm control.
             raw=num(event,:keyCode)
             if T.get(T.FOCUSED)==5 && isfinite(raw) && raw==9
+                release(target)
                 shift=num(event,:shiftKey);back=isfinite(shift) && shift!=0
                 T.close!();T.focus_canvas!()
                 handled=tab_focus(p,back);invalidate(p)
                 if handled
                     halt(event);return Int32(1)
                 end
+            elseif isfinite(raw) && raw==9
+                stage=K.i32(p,STAGE)
+                idx=stage!=0 ? find_dom_index(p,stage,target) : Int32(-1)
+                release(target)
+                if idx>=0
+                    shift=num(event,:shiftKey);back=isfinite(shift) && shift!=0
+                    K.i32!(p,FOCUS,Int32(0));K.i32!(p,FOCUS_INDEX,idx+Int32(1))
+                    handled=tab_focus(p,back)
+                    if !handled && K.i32(p,WINDOW_ENABLED)!=0
+                        handled=raw_chrome(Int32(9),back ? Int32(1) : Int32(0))!=0
+                        handled && stage!=0 && focus_canvas(stage)
+                    end
+                    invalidate(p)
+                    if handled
+                        halt(event);return Int32(1)
+                    end
+                end
+            else
+                release(target)
             end
             return Int32(0)
         end
+        release(target)
         if Options.zoom_shortcut(event)
             halt(event);invalidate(p);return Int32(1)
         end
@@ -878,6 +1075,9 @@ function inputEvent(event::Int32)::Int32
         elseif kind==19
             if code==13 || code==32
                 WI.choose(focus,K.i32(p,NAV_MANAGER),Int32(0));handled=true
+            elseif code==35 || code==36
+                next=WI.choose(focus,K.i32(p,NAV_MANAGER),Int32(0),code==35 ? Int32(1) : Int32(-1))
+                K.i32!(p,FOCUS,next);handled=true
             elseif 37<=code<=40
                 next=WI.choose(focus,K.i32(p,NAV_MANAGER),code==37 || code==38 ? Int32(-1) : Int32(1))
                 K.i32!(p,FOCUS,next);handled=true
@@ -1011,6 +1211,7 @@ function inputEvent(event::Int32)::Int32
         K.i32(p,WINDOW_ENABLED)!=0 && raw_chrome(Int32(27),Int32(0))
         K.i32!(p,CAPTURE,capture);K.i32!(p,POINTER,id);K.i32!(p,PRESSED,data)
         if capture!=30
+            TI.puth!(Int32(3),Int32(0))
             K.i32!(p,FOCUS,data);K.i32!(p,FOCUS_INDEX,index+Int32(1))
         end
         if capture==SCENE_VIEW
@@ -1045,6 +1246,13 @@ function inputEvent(event::Int32)::Int32
                 K.f64!(p,SLIDER_X,K.f64(p,rec));K.f64!(p,SLIDER_W,K.f64(p,rec+Int32(8)))
                 K.f64!(p,SLIDER_SAVED,(data&Int32(255))==11 ? P.number_at(P.settings_id(Int32(6))) : S.SS.saved_color())
             end
+        elseif capture==DESKTOP_LINK
+            istouch=keyeq(event,:pointerType,Val(:touch)) && nav_welcome(p)
+            K.i32!(p,NAV_TOUCH,istouch ? Int32(1) : Int32(0));K.i32!(p,NAV_MOVED,Int32(0))
+            if istouch
+                start=num(K.i32(p,NAV_STATE),:welcomeScroll)
+                K.f64!(p,NAV_Y,y);K.f64!(p,NAV_START,isfinite(start) ? start : 0.0)
+            end
         elseif capture==12
             family=(data>>24)&Int32(255)
             istouch=keyeq(event,:pointerType,Val(:touch))
@@ -1064,8 +1272,13 @@ function inputEvent(event::Int32)::Int32
             source=(data>>24)&Int32(255);rec=SLIDER_RECORDS+(source-Int32(1))*Int32(16)
             K.f64!(p,SLIDER_X,K.f64(p,rec));K.f64!(p,SLIDER_W,K.f64(p,rec+Int32(8)));K.f64!(p,SLIDER_SAVED,(data&Int32(255))==11 ? P.number_at(P.settings_id(Int32(6))) : S.SS.saved_color())
             (data&Int32(255))==11 ? S.slider!(x,K.f64(p,SLIDER_X),K.f64(p,SLIDER_W)) : S.SS.channel_pointer!(data&Int32(255),x,K.f64(p,SLIDER_X),K.f64(p,SLIDER_W))
-        elseif capture==TI.KIND && (TI.mode(data)==4 || TI.mode(data)==5)
-            K.f64!(p,SLIDER_SAVED,TI.current(data));TI.pointer(data,x,y)
+        elseif capture==TI.KIND
+            m=TI.mode(data)
+            if m==4 || m==5
+                K.f64!(p,SLIDER_SAVED,TI.current(data));TI.pointer(data,x,y)
+            elseif m==3 && keyeq(event,:pointerType,Val(:touch))
+                K.i32!(p,NAV_MOVED,Int32(0));K.f64!(p,NAV_Y,y);K.f64!(p,NAV_START,TI.current(data))
+            end
         elseif capture==18
             WI.start_slider!(index);left,width,lo,hi,isindex=WI.dragbounds()
             K.f64!(p,SLIDER_X,left);K.f64!(p,SLIDER_W,width);K.f64!(p,SLIDER_SAVED,WI.current(data))
@@ -1089,9 +1302,7 @@ function inputEvent(event::Int32)::Int32
         end
         ident=number(Float64(id));r=call_handle(stage,Val(:setPointerCapture),ident);release(r);release(ident)
         if capture!=11
-            selector=str(Val(:canvas));canvas=call_handle(stage,Val(:querySelector),selector);release(selector)
-            options=WM.object();WM.setnum(options,Val(:preventScroll),1.0)
-            r=call_handle(canvas,Val(:focus),options);release(r);release(options);release(canvas)
+            focus_canvas(stage)
         end
     else
         phase=cancel ? Int32(3) : up ? Int32(2) : Int32(1)
@@ -1162,10 +1373,35 @@ function inputEvent(event::Int32)::Int32
                 scene_pan(x-K.f64(q,POINT1),y-K.f64(q,POINT1+Int32(8)))
                 scene_point!(q,POINT1,x,y)
             end
-        elseif (capture==27 || capture==DESKTOP_LINK || capture==SCENE_COMMAND) && up
+        elseif (capture==27 || capture==SCENE_COMMAND) && up
             index=top_hit(p,x,y); data=K.i32(p,PRESSED)
             if index>=0 && allowed_window(p,index,x,y) && K.i32(p,RECORDS+index*STRIDE+Int32(32))==data
-                capture==27 ? PP.toggle!(K.i32(p,NAV_STATE),data&Int32(255)) : capture==DESKTOP_LINK ? open_link!(data&Int32(255)) : scene_command!(data&Int32(255))
+                capture==27 ? PP.toggle!(K.i32(p,NAV_STATE),data&Int32(255)) : scene_command!(data&Int32(255))
+            end
+        elseif capture==DESKTOP_LINK
+            if K.i32(p,NAV_TOUCH)!=0 && !cancel
+                delta=K.f64(p,NAV_Y)-y
+                abs(delta)>4.0 && K.i32!(p,NAV_MOVED,Int32(1))
+                if K.i32(p,NAV_MOVED)!=0
+                    state=K.i32(p,NAV_STATE);start=K.f64(p,NAV_START);limit=num(state,:welcomeMax)
+                    if state>4 && isfinite(start) && isfinite(limit)
+                        v=number(clamp(start+delta,0.0,max(0.0,limit)));setprop(state,Val(:welcomeScroll),v);release(v)
+                    end
+                end
+            end
+            if up && (K.i32(p,NAV_TOUCH)==0 || K.i32(p,NAV_MOVED)==0)
+                index=top_hit(p,x,y); data=K.i32(p,PRESSED)
+                if index>=0 && allowed_window(p,index,x,y) && K.i32(p,RECORDS+index*STRIDE+Int32(32))==data
+                    open_link!(data&Int32(255))
+                end
+            end
+            (up || cancel) && K.i32!(p,NAV_MOVED,Int32(0))
+        elseif capture==DESKTOP_LINK
+            istouch=keyeq(event,:pointerType,Val(:touch)) && nav_welcome(p)
+            K.i32!(p,NAV_TOUCH,istouch ? Int32(1) : Int32(0));K.i32!(p,NAV_MOVED,Int32(0))
+            if istouch
+                start=num(K.i32(p,NAV_STATE),:welcomeScroll)
+                K.f64!(p,NAV_Y,y);K.f64!(p,NAV_START,isfinite(start) ? start : 0.0)
             end
         elseif capture==12
             if K.i32(p,NAV_TOUCH)!=0 && !cancel
@@ -1229,6 +1465,19 @@ function inputEvent(event::Int32)::Int32
             data=K.i32(p,PRESSED);m=TI.mode(data)
             if m==4 || m==5
                 cancel ? TI.restore(data,K.f64(p,SLIDER_SAVED)) : TI.pointer(data,x,y)
+            elseif m==3 && keyeq(event,:pointerType,Val(:touch))
+                if cancel
+                    TI.restore(data,K.f64(p,NAV_START));K.i32!(p,NAV_MOVED,Int32(0))
+                else
+                    delta=K.f64(p,NAV_Y)-y
+                    abs(delta)>4.0 && K.i32!(p,NAV_MOVED,Int32(1))
+                    K.i32(p,NAV_MOVED)!=0 && TI.touch_scroll(data,K.f64(p,NAV_START),delta)
+                    if up && K.i32(p,NAV_MOVED)==0
+                        index=top_hit(p,x,y)
+                        index>=0 && allowed_window(p,index,x,y) && K.i32(p,RECORDS+index*STRIDE+Int32(32))==data && TI.activate(data)
+                    end
+                    up && K.i32!(p,NAV_MOVED,Int32(0))
+                end
             elseif up
                 index=top_hit(p,x,y)
                 if index>=0 && allowed_window(p,index,x,y) && K.i32(p,RECORDS+index*STRIDE+Int32(32))==data
@@ -1587,6 +1836,17 @@ function sceneDriver(scene::Int32,manager::Int32,state::Int32,width::Float64,hei
         end
         if slidercount<=SLIDER_LIMIT
             K.i32!(p,COUNT,n)
+            tm=TI.geth(Int32(3))
+            if tm!=0
+                trow=TI.geth(Int32(4));tid=TI.geth(Int32(5))
+                for j in Int32(0):n-Int32(1)
+                    packed=K.i32(p,RECORDS+j*STRIDE+Int32(32))
+                    if ((packed>>16)&Int32(255))==TI.KIND && TI.matches(packed,tm,trow,tid)
+                        K.i32!(p,FOCUS,packed);K.i32!(p,FOCUS_INDEX,j+Int32(1))
+                        TI.puth!(Int32(3),Int32(0));break
+                    end
+                end
+            end
             if !Modal.active()
                 append_input_focus(p,result)
                 append_hover!(p,result,hits)
@@ -1596,6 +1856,7 @@ function sceneDriver(scene::Int32,manager::Int32,state::Int32,width::Float64,hei
             else
                 T.paint!(result)
             end
+            snapshot=call_handle(hits,Val(:slice));retain!(p,LAST_HITS,snapshot);release(snapshot)
             i=n-Int32(1)
             while i>=0
                 data=K.i32(p,RECORDS+i*STRIDE+Int32(32))
@@ -1603,6 +1864,8 @@ function sceneDriver(scene::Int32,manager::Int32,state::Int32,width::Float64,hei
                 i-=Int32(1)
             end
         end
+    else
+        oldhits=K.i32(p,LAST_HITS);oldhits!=0 && release(oldhits);K.i32!(p,LAST_HITS,Int32(0))
     end
     release(hits)
     if is_demo
@@ -1679,6 +1942,7 @@ function inputClose(event::Int32)::Int32
     release(callback);release(window)
     value=K.i32(p,INVALIDATE);value!=0 && release(value);K.i32!(p,INVALIDATE,Int32(0))
     K.i32!(p,COUNT,Int32(0))
+    oldhits=K.i32(p,LAST_HITS);oldhits!=0 && release(oldhits);K.i32!(p,LAST_HITS,Int32(0))
     K.i32!(p,PRESSED,Int32(0));K.i32!(p,FOCUS,Int32(0))
     value=K.i32(p,STAGE);value!=0 && release(value);K.i32!(p,STAGE,Int32(0))
     value=K.i32(p,NAV_STATE);value!=0 && release(value);K.i32!(p,NAV_STATE,Int32(0))
