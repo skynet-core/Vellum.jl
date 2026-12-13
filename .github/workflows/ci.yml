@@ -142,20 +142,40 @@ jobs:
         run: |
           julia --startup-file=no --project=public/playground -e 'using Pkg; Pkg.instantiate()'
           julia --startup-file=no --project=public/playground public/playground/build_lessons.jl --check
+      - name: Restore cached FreeBSD aarch64 Julia toolchain
+        if: matrix.os == 'FreeBSD' && matrix.arch == 'aarch64' && vars.FREEBSD_AARCH64_JULIA_URL == ''
+        id: freebsd_arm_julia_cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/.vellum-freebsd-cache/julia
+          key: freebsd-14.4-aarch64-julia-1.13.4-llvm20-v1
+      - name: Restore cached FreeBSD aarch64 Wasmtime toolchain
+        if: matrix.os == 'FreeBSD' && matrix.arch == 'aarch64'
+        id: freebsd_arm_wasmtime_cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/.vellum-freebsd-cache/wasmtime
+          key: freebsd-14.4-aarch64-wasmtime-823d1b8f-v1
+      - name: Restore FreeBSD aarch64 ccache
+        if: matrix.os == 'FreeBSD' && matrix.arch == 'aarch64' && vars.FREEBSD_AARCH64_JULIA_URL == '' && steps.freebsd_arm_julia_cache.outputs.cache-hit != 'true'
+        id: freebsd_arm_ccache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/.vellum-freebsd-cache/ccache
+          key: freebsd-14.4-aarch64-ccache-julia-1.13.4-${{ github.run_id }}
+          restore-keys: freebsd-14.4-aarch64-ccache-julia-1.13.4-
       - name: Build and test inside FreeBSD
         if: matrix.os == 'FreeBSD'
         uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1
         env:
           EXPECTED_ARCH: ${{ matrix.arch }}
-          ARM_JULIA_URL: ${{ vars.FREEBSD_AARCH64_JULIA_URL }}
-          ARM_JULIA_SHA256: ${{ vars.FREEBSD_AARCH64_JULIA_SHA256 }}
         with:
           release: '14.4'
           arch: ${{ matrix.arch }}
           cpu: '4'
           mem: '10240'
           cache-after-prepare: 'true'
-          envs: EXPECTED_ARCH ARM_JULIA_URL ARM_JULIA_SHA256
+          envs: EXPECTED_ARCH
           copyback: 'false'
           prepare: |
             set -eu
@@ -167,224 +187,327 @@ jobs:
               tar -xf /tmp/julia.tgz -C /opt/julia --strip-components 1
               rm -f /tmp/julia.tgz
             elif [ "$EXPECTED_ARCH" = aarch64 ]; then
-              pkg install -y git rust cmake pkgconf opencv \
+              pkg install -y git rust cmake pkgconf opencv ccache \
                 gcc gmake python3 perl5 m4 gawk gsed patchelf elfutils \
                 llvm20 openblas openssl gmp mpfr pcre2 curl libgit2 libssh2 \
                 mbedtls3 libnghttp2 openlibm utf8proc libunwind zstd 7-zip \
                 suitesparse-amd suitesparse-btf suitesparse-camd suitesparse-ccolamd \
                 suitesparse-cholmod suitesparse-colamd suitesparse-config suitesparse-klu \
                 suitesparse-ldl suitesparse-rbio suitesparse-spqr suitesparse-umfpack
-              if [ -n "${ARM_JULIA_URL:-}" ]; then
-                test -n "${ARM_JULIA_SHA256:-}"
-                fetch -o /tmp/julia.tgz "$ARM_JULIA_URL"
-                test "$(sha256 -q /tmp/julia.tgz)" = "$ARM_JULIA_SHA256"
-                mkdir -p /opt/julia
-                tar -xf /tmp/julia.tgz -C /opt/julia --strip-components 1
-                rm -f /tmp/julia.tgz
-              else
-                df -h
-                fetch -o /tmp/julia-src.tgz https://github.com/JuliaLang/julia/releases/download/v1.13.4/julia-1.13.4-full.tar.gz
-                test "$(sha256 -q /tmp/julia-src.tgz)" = 55bb4442c887a3e99f287b53c467fdd5e78e376344ea2a84865742d13a27d71c
-                tar -xf /tmp/julia-src.tgz -C /tmp
-                rm -f /tmp/julia-src.tgz
-                fortran_runtime=$(gfortran -print-file-name=libgfortran.so)
-                test -f "$fortran_runtime"
-                gcc_dir=$(dirname "$fortran_runtime")
-                mkdir -p /tmp/julia-tools
-                ln -sf /usr/local/bin/gawk /tmp/julia-tools/awk
-                ln -sf /usr/local/bin/gsed /tmp/julia-tools/sed
-                ln -sf /usr/local/bin/llvm-config20 /tmp/julia-tools/llvm-config
-                ln -sf /usr/local/llvm20/bin/lld /tmp/julia-tools/lld
-                ln -sf /usr/local/llvm20/bin/dsymutil /tmp/julia-tools/dsymutil
-                ln -sf /usr/local/bin/7zz /tmp/julia-tools/7z
-                ln -sf /usr/local/bin/python3 /tmp/julia-tools/python
-                echo "llvm-config20 --libfiles --link-shared: $(/usr/local/bin/llvm-config20 --libfiles --link-shared)"
-                python3 - /tmp/julia-1.13.4 <<'PY'
-            from pathlib import Path
-            import sys
-
-            root = Path(sys.argv[1])
-
-            def patch(rel, replacements):
-                p = root / rel
-                text = p.read_text()
-                for old, new in replacements:
-                    assert old in text, f"missing pattern in {rel}: {old!r}"
-                    text = text.replace(old, new, 1)
-                p.write_text(text)
-
-            patch("src/Makefile", [
-                (
-                    "$(shell $(LLVM_CONFIG_HOST) --libs $(RT_LLVM_LIBS) --system-libs --link-static)",
-                    "$(shell $(LLVM_CONFIG_HOST) --libs --system-libs)",
-                ),
-            ])
-            patch("Makefile", [
-                (
-                    "install: $(build_depsbindir)/stringreplace $(BUILDROOT)/doc/_build/html/en/index.html",
-                    "install: $(build_depsbindir)/stringreplace",
-                ),
-                (
-                    "\tcp -R -L $(BUILDROOT)/doc/_build/html $(DESTDIR)$(docdir)/\n",
-                    "",
-                ),
-                (
-                    "\tfor lib in $(DESTDIR)$(private_libdir)/libgfortran*$(SHLIB_EXT)*; do \\\n"
-                    "\t\t$(PATCHELF) $(PATCHELF_SET_RPATH_ARG) '$$ORIGIN' $$lib || exit 1; \\\n"
-                    "\tdone",
-                    "\tfor lib in $(DESTDIR)$(private_libdir)/libgfortran*$(SHLIB_EXT)*; do \\\n"
-                    "\t\tif [ -e \"$$lib\" ] && [ ! -L \"$$lib\" ]; then $(PATCHELF) $(PATCHELF_SET_RPATH_ARG) '$$ORIGIN' $$lib || true; fi; \\\n"
-                    "\tdone",
-                ),
-            ])
-            patch("Make.inc", [
-                ("JLDFLAGS += -Wl,-Bdynamic", "JLDFLAGS += -Wl,-Bdynamic -Wl,-L$(GCCPATH)"),
-            ])
-            patch("base/Makefile", [
-                (
-                    "$(eval $(call symlink_system_library,OPENLIBM,$(LIBMNAME)))",
-                    "$(eval $(call symlink_system_library,OPENLIBM,libopenlibm))",
-                ),
-                (
-                    "LLVM_CONFIG_HOST_LIBS := $(shell $(LLVM_CONFIG_HOST) --libfiles)",
-                    "LLVM_CONFIG_HOST_LIBS := $(shell $(LLVM_CONFIG_HOST) --libfiles --link-shared | awk '{print $$1; exit}')",
-                ),
-            ])
-            patch("stdlib/CompilerSupportLibraries_jll/src/CompilerSupportLibraries_jll.jl", [
-                (
-                    'const libatomic = Sys.isfreebsd() ? "libatomic.so.3" : "libatomic.so.1"',
-                    'const libatomic = "libatomic.so.1"',
-                ),
-                (
-                    "global libatomic_handle = dlopen(libatomic; throw_error = false)",
-                    "global libatomic_handle = something(dlopen(libatomic; throw_error = false), C_NULL)",
-                ),
-                (
-                    "global libquadmath_handle = dlopen(libquadmath; throw_error = false)",
-                    "global libquadmath_handle = something(dlopen(libquadmath; throw_error = false), C_NULL)",
-                ),
-            ])
-            patch("stdlib/LibGit2_jll/src/LibGit2_jll.jl", [
-                ('const libgit2 = "libgit2.so.1.9"', 'const libgit2 = "libgit2.so"'),
-            ])
-            patch("stdlib/OpenLibm_jll/src/OpenLibm_jll.jl", [
-                ('const libopenlibm = "libopenlibm.so.4"', 'const libopenlibm = "libopenlibm.so"'),
-            ])
-            patch("stdlib/OpenSSL_jll/src/OpenSSL_jll.jl", [
-                ('const libcrypto = "libcrypto.so.3"\n    const libssl = "libssl.so.3"',
-                 'const libcrypto = "libcrypto.so"\n    const libssl = "libssl.so"'),
-            ])
-            PY
-                cat > /tmp/julia-1.13.4/Make.user <<EOF
-            USE_BINARYBUILDER=0
-            prefix=/opt/julia
-            JULIA_CPU_TARGET=generic
-            JULIA_PRECOMPILE=0
-            USE_SYSTEM_LLVM=1
-            USE_LLVM_SHLIB=1
-            USE_SYSTEM_LLD=1
-            LLVM_CONFIG=/usr/local/bin/llvm-config20
-            LLVM_SHLIB_SYMBOL_VERSION=LLVM_20
-            USE_SYSTEM_CSL=1
-            GCCPATH=${gcc_dir}
-            USE_SYSTEM_BLAS=1
-            USE_SYSTEM_LAPACK=1
-            USE_BLAS64=0
-            LIBBLAS=-L/usr/local/lib -lopenblas
-            LIBBLASNAME=libopenblas
-            LIBLAPACK=\$(LIBBLAS)
-            LIBLAPACKNAME=\$(LIBBLASNAME)
-            USE_SYSTEM_LIBSUITESPARSE=1
-            USE_SYSTEM_GMP=1
-            USE_SYSTEM_MPFR=1
-            USE_SYSTEM_PCRE=1
-            USE_SYSTEM_CURL=1
-            USE_SYSTEM_LIBGIT2=1
-            USE_SYSTEM_LIBSSH2=1
-            USE_SYSTEM_NGHTTP2=1
-            USE_SYSTEM_OPENSSL=1
-            USE_SYSTEM_OPENLIBM=1
-            USE_SYSTEM_UTF8PROC=1
-            USE_SYSTEM_LIBUNWIND=1
-            USE_SYSTEM_ZSTD=1
-            USE_SYSTEM_P7ZIP=1
-            USE_SYSTEM_PATCHELF=1
-            USE_SYSTEM_LIBUV=0
-            USE_SYSTEM_ZLIB=0
-            USE_SYSTEM_DSFMT=0
-            USE_SYSTEM_LIBBLASTRAMPOLINE=0
-            USE_SYSTEM_LIBM=0
-            CPPFLAGS+=-I/usr/local/include
-            LDFLAGS+=-L/usr/local/lib
-            EOF
-                PATH="/tmp/julia-tools:/usr/local/llvm20/bin:$PATH" \
-                LIBRARY_PATH="/usr/local/lib:${gcc_dir}${LIBRARY_PATH:+:$LIBRARY_PATH}" \
-                LD_LIBRARY_PATH="/usr/local/lib:${gcc_dir}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-                  gmake -C /tmp/julia-1.13.4 -j4 LLVM_SHLIB_SYMBOL_VERSION=LLVM_20 julia-deps
-                mkdir -p /tmp/julia-1.13.4/usr/lib
-                for obj in libgcc.a crti.o crtn.o crtbeginS.o crtendS.o; do
-                  if [ ! -f "/tmp/julia-1.13.4/usr/lib/${obj}" ]; then
-                    src=$(gfortran -print-file-name="${obj}")
-                    if [ ! -f "$src" ] && [ -f "/usr/lib/${obj}" ]; then
-                      src="/usr/lib/${obj}"
-                    fi
-                    test -f "$src"
-                    cp -a "$src" "/tmp/julia-1.13.4/usr/lib/${obj}"
-                  fi
-                done
-                ls -la /tmp/julia-1.13.4/usr/lib/crt*.o /tmp/julia-1.13.4/usr/lib/libgcc.a
-                PATH="/tmp/julia-tools:/usr/local/llvm20/bin:$PATH" \
-                LIBRARY_PATH="/usr/local/lib:${gcc_dir}${LIBRARY_PATH:+:$LIBRARY_PATH}" \
-                LD_LIBRARY_PATH="/usr/local/lib:${gcc_dir}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-                JULIA_NUM_PRECOMPILE_TASKS=4 \
-                JULIA_VERBOSE_LINKING=1 \
-                  gmake -C /tmp/julia-1.13.4 -j4 LLVM_SHLIB_SYMBOL_VERSION=LLVM_20 install
-                if [ ! -e /opt/julia/lib/julia/libLLVM-20jl.so ] && [ -e /opt/julia/lib/julia/libLLVM.so ]; then
-                  ln -sf libLLVM.so /opt/julia/lib/julia/libLLVM-20jl.so
-                fi
-                mkdir -p /opt/julia/libexec/julia
-                ln -sf /usr/local/llvm20/bin/lld /opt/julia/libexec/julia/lld
-                ln -sf /usr/local/llvm20/bin/dsymutil /opt/julia/libexec/julia/dsymutil
-                ln -sf /usr/local/bin/7zz /opt/julia/libexec/julia/7z
-                for lib in libcrypto libssl; do
-                  if [ -e "/usr/local/lib/${lib}.so" ]; then
-                    ln -sf "/usr/local/lib/${lib}.so" "/opt/julia/lib/julia/${lib}.so"
-                  fi
-                  if [ -e "/usr/local/lib/${lib}.so.3" ]; then
-                    ln -sf "/usr/local/lib/${lib}.so.3" "/opt/julia/lib/julia/${lib}.so.3"
-                  fi
-                done
-                rm -rf /tmp/julia-1.13.4 /tmp/julia-tools
-                /opt/julia/bin/julia --startup-file=no -e 'using Downloads, Pkg, LinearAlgebra, LibGit2, SuiteSparse; println(VERSION, " ", Sys.KERNEL, " ", Sys.ARCH)'
-                mkdir -p /tmp/pkgtest/src /tmp/pkgtest-depot
-                printf 'name = "PkgTest"\nuuid = "12345678-1234-5678-1234-567812345678"\n' > /tmp/pkgtest/Project.toml
-                printf 'module PkgTest\nf() = 42\nend\n' > /tmp/pkgtest/src/PkgTest.jl
-                JULIA_DEPOT_PATH=/tmp/pkgtest-depot /opt/julia/bin/julia --startup-file=no --project=/tmp/pkgtest -e 'using Pkg; Pkg.precompile(;strict=true); using PkgTest; @assert PkgTest.f() == 42'
-                rm -rf /tmp/pkgtest /tmp/pkgtest-depot
-                df -h
-              fi
-              mkdir -p /opt/wasmtime
-              git init -q /tmp/wasmtime-build
-              git -C /tmp/wasmtime-build fetch --depth=1 https://github.com/bytecodealliance/wasmtime.git 823d1b8f251494a06288194d0df746191f535ff7
-              git -C /tmp/wasmtime-build checkout -q --detach FETCH_HEAD
-              git -C /tmp/wasmtime-build submodule update --init --recursive --depth=1
-              CARGO_TARGET_DIR=/tmp/wasmtime-build/target cargo build --manifest-path /tmp/wasmtime-build/Cargo.toml --release --locked --no-default-features -p wasmtime-c-api --features wat,cranelift
-              CARGO_TARGET_DIR=/tmp/wasmtime-build/target cargo build --manifest-path /tmp/wasmtime-build/Cargo.toml --release --locked --no-default-features -p wasmtime-cli --features wast,cranelift
-              cp /tmp/wasmtime-build/target/release/libwasmtime.so /opt/wasmtime/libwasmtime.so
-              cp /tmp/wasmtime-build/target/release/wasmtime /opt/wasmtime/wasmtime
-              /opt/wasmtime/wasmtime --version
-              rm -rf /tmp/wasmtime-build /root/.cargo/registry /root/.cargo/git
-              pkg clean -ay
-              df -h
             fi
+            pkg clean -ay
           run: |
             set -eu
-            if [ "$EXPECTED_ARCH" = aarch64 ]; then
-              export LIBWASMTIME_LOCATION=/opt/wasmtime/libwasmtime.so
-              export VELLUM_WASMTIME_CLI=/opt/wasmtime/wasmtime
-            fi
-            /opt/julia/bin/julia --startup-file=no --project=. tools/ci.jl FreeBSD "$EXPECTED_ARCH"
-            /opt/julia/bin/julia --startup-file=no --project=. tools/ci.jl --mesh-io
             if [ "$EXPECTED_ARCH" = x86_64 ]; then
+              /opt/julia/bin/julia --startup-file=no --project=. tools/ci.jl FreeBSD "$EXPECTED_ARCH"
+              /opt/julia/bin/julia --startup-file=no --project=. tools/ci.jl --mesh-io
               /opt/julia/bin/julia --startup-file=no --project=. tools/text/check_freetype_layout.jl
+            else
+              echo "FreeBSD $EXPECTED_ARCH VM ready: $(uname -m) workspace=$(pwd)"
             fi
+      - name: Provision or build FreeBSD aarch64 Julia with ccache
+        id: freebsd_arm_julia_build
+        if: matrix.os == 'FreeBSD' && matrix.arch == 'aarch64'
+        env:
+          ARM_JULIA_URL: ${{ vars.FREEBSD_AARCH64_JULIA_URL }}
+          ARM_JULIA_SHA256: ${{ vars.FREEBSD_AARCH64_JULIA_SHA256 }}
+        run: |
+          set -eu
+          command -v zstd >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y zstd)
+          SSH="ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null freebsd"
+          ARCHIVE="$HOME/.vellum-freebsd-cache/julia/julia-1.13.4-freebsd-aarch64.tar.zst"
+          if [ -n "${ARM_JULIA_URL:-}" ]; then
+            test -n "${ARM_JULIA_SHA256:-}"
+            $SSH sh -s -- "$ARM_JULIA_URL" "$ARM_JULIA_SHA256" <<'REMOTE'
+          set -eu
+          fetch -o /tmp/julia.tgz "$1"
+          test "$(sha256 -q /tmp/julia.tgz)" = "$2"
+          rm -rf /opt/julia && mkdir -p /opt/julia
+          tar -xf /tmp/julia.tgz -C /opt/julia --strip-components 1
+          rm -f /tmp/julia.tgz
+          /opt/julia/bin/julia --startup-file=no -e 'using Downloads, Pkg, LinearAlgebra, LibGit2, SuiteSparse; println(VERSION, " ", Sys.KERNEL, " ", Sys.ARCH)'
+          REMOTE
+          elif [ -f "$ARCHIVE" ]; then
+            echo "Restoring cached FreeBSD aarch64 Julia toolchain from $ARCHIVE"
+            zstd -dc "$ARCHIVE" | $SSH 'rm -rf /opt/julia && mkdir -p /opt/julia && tar -xf - -C /opt/julia'
+            $SSH "/opt/julia/bin/julia --startup-file=no -e 'using Downloads, Pkg, LinearAlgebra, LibGit2, SuiteSparse; println(VERSION, \" \", Sys.KERNEL, \" \", Sys.ARCH)'"
+          else
+            if [ -d "$HOME/.vellum-freebsd-cache/ccache" ] && [ -n "$(ls -A "$HOME/.vellum-freebsd-cache/ccache" 2>/dev/null || true)" ]; then
+              echo "Pushing restored ccache into FreeBSD VM..."
+              tar -C "$HOME/.vellum-freebsd-cache/ccache" -cf - . | $SSH 'mkdir -p /var/cache/ccache && tar -xf - -C /var/cache/ccache'
+            fi
+            $SSH sh <<'REMOTE'
+          set -eu
+          df -h
+          export CCACHE_DIR=/var/cache/ccache
+          export CCACHE_MAXSIZE=2G
+          export CCACHE_COMPRESS=1
+          export CCACHE_BASEDIR=/tmp/julia-1.13.4
+          export CCACHE_NOHASHDIR=1
+          mkdir -p "$CCACHE_DIR" /tmp/julia-ccache /tmp/julia-tools
+          for tool in cc c++ clang clang++ gcc g++; do
+            ln -sf /usr/local/bin/ccache "/tmp/julia-ccache/${tool}"
+          done
+          ln -sf /usr/local/bin/gawk /tmp/julia-tools/awk
+          ln -sf /usr/local/bin/gsed /tmp/julia-tools/sed
+          ln -sf /usr/local/bin/llvm-config20 /tmp/julia-tools/llvm-config
+          ln -sf /usr/local/llvm20/bin/lld /tmp/julia-tools/lld
+          ln -sf /usr/local/llvm20/bin/dsymutil /tmp/julia-tools/dsymutil
+          ln -sf /usr/local/bin/7zz /tmp/julia-tools/7z
+          ln -sf /usr/local/bin/python3 /tmp/julia-tools/python
+          fetch -o /tmp/julia-src.tgz https://github.com/JuliaLang/julia/releases/download/v1.13.4/julia-1.13.4-full.tar.gz
+          test "$(sha256 -q /tmp/julia-src.tgz)" = 55bb4442c887a3e99f287b53c467fdd5e78e376344ea2a84865742d13a27d71c
+          tar -xf /tmp/julia-src.tgz -C /tmp
+          rm -f /tmp/julia-src.tgz
+          fortran_runtime=$(gfortran -print-file-name=libgfortran.so)
+          test -f "$fortran_runtime"
+          gcc_dir=$(dirname "$fortran_runtime")
+          echo "llvm-config20 --libfiles --link-shared: $(/usr/local/bin/llvm-config20 --libfiles --link-shared)"
+          python3 - /tmp/julia-1.13.4 <<'PY'
+          from pathlib import Path
+          import sys
+
+          root = Path(sys.argv[1])
+
+          def patch(rel, replacements):
+              p = root / rel
+              text = p.read_text()
+              for old, new in replacements:
+                  assert old in text, f"missing pattern in {rel}: {old!r}"
+                  text = text.replace(old, new, 1)
+              p.write_text(text)
+
+          patch("src/Makefile", [
+              (
+                  "$(shell $(LLVM_CONFIG_HOST) --libs $(RT_LLVM_LIBS) --system-libs --link-static)",
+                  "$(shell $(LLVM_CONFIG_HOST) --libs --system-libs)",
+              ),
+          ])
+          patch("Makefile", [
+              (
+                  "install: $(build_depsbindir)/stringreplace $(BUILDROOT)/doc/_build/html/en/index.html",
+                  "install: $(build_depsbindir)/stringreplace",
+              ),
+              (
+                  "\tcp -R -L $(BUILDROOT)/doc/_build/html $(DESTDIR)$(docdir)/\n",
+                  "",
+              ),
+              (
+                  "\tfor lib in $(DESTDIR)$(private_libdir)/libgfortran*$(SHLIB_EXT)*; do \\\n"
+                  "\t\t$(PATCHELF) $(PATCHELF_SET_RPATH_ARG) '$$ORIGIN' $$lib || exit 1; \\\n"
+                  "\tdone",
+                  "\tfor lib in $(DESTDIR)$(private_libdir)/libgfortran*$(SHLIB_EXT)*; do \\\n"
+                  "\t\tif [ -e \"$$lib\" ] && [ ! -L \"$$lib\" ]; then $(PATCHELF) $(PATCHELF_SET_RPATH_ARG) '$$ORIGIN' $$lib || true; fi; \\\n"
+                  "\tdone",
+              ),
+          ])
+          patch("Make.inc", [
+              ("JLDFLAGS += -Wl,-Bdynamic", "JLDFLAGS += -Wl,-Bdynamic -Wl,-L$(GCCPATH)"),
+          ])
+          patch("base/Makefile", [
+              (
+                  "$(eval $(call symlink_system_library,OPENLIBM,$(LIBMNAME)))",
+                  "$(eval $(call symlink_system_library,OPENLIBM,libopenlibm))",
+              ),
+              (
+                  "LLVM_CONFIG_HOST_LIBS := $(shell $(LLVM_CONFIG_HOST) --libfiles)",
+                  "LLVM_CONFIG_HOST_LIBS := $(shell $(LLVM_CONFIG_HOST) --libfiles --link-shared | awk '{print $$1; exit}')",
+              ),
+          ])
+          patch("stdlib/CompilerSupportLibraries_jll/src/CompilerSupportLibraries_jll.jl", [
+              (
+                  'const libatomic = Sys.isfreebsd() ? "libatomic.so.3" : "libatomic.so.1"',
+                  'const libatomic = "libatomic.so.1"',
+              ),
+              (
+                  "global libatomic_handle = dlopen(libatomic; throw_error = false)",
+                  "global libatomic_handle = something(dlopen(libatomic; throw_error = false), C_NULL)",
+              ),
+              (
+                  "global libquadmath_handle = dlopen(libquadmath; throw_error = false)",
+                  "global libquadmath_handle = something(dlopen(libquadmath; throw_error = false), C_NULL)",
+              ),
+          ])
+          patch("stdlib/LibGit2_jll/src/LibGit2_jll.jl", [
+              ('const libgit2 = "libgit2.so.1.9"', 'const libgit2 = "libgit2.so"'),
+          ])
+          patch("stdlib/OpenLibm_jll/src/OpenLibm_jll.jl", [
+              ('const libopenlibm = "libopenlibm.so.4"', 'const libopenlibm = "libopenlibm.so"'),
+          ])
+          patch("stdlib/OpenSSL_jll/src/OpenSSL_jll.jl", [
+              ('const libcrypto = "libcrypto.so.3"\n    const libssl = "libssl.so.3"',
+               'const libcrypto = "libcrypto.so"\n    const libssl = "libssl.so"'),
+          ])
+          PY
+          cat > /tmp/julia-1.13.4/Make.user <<EOF
+          USE_BINARYBUILDER=0
+          prefix=/opt/julia
+          JULIA_CPU_TARGET=generic
+          JULIA_PRECOMPILE=0
+          USE_SYSTEM_LLVM=1
+          USE_LLVM_SHLIB=1
+          USE_SYSTEM_LLD=1
+          LLVM_CONFIG=/usr/local/bin/llvm-config20
+          LLVM_SHLIB_SYMBOL_VERSION=LLVM_20
+          USE_SYSTEM_CSL=1
+          GCCPATH=${gcc_dir}
+          USE_SYSTEM_BLAS=1
+          USE_SYSTEM_LAPACK=1
+          USE_BLAS64=0
+          LIBBLAS=-L/usr/local/lib -lopenblas
+          LIBBLASNAME=libopenblas
+          LIBLAPACK=\$(LIBBLAS)
+          LIBLAPACKNAME=\$(LIBBLASNAME)
+          USE_SYSTEM_LIBSUITESPARSE=1
+          USE_SYSTEM_GMP=1
+          USE_SYSTEM_MPFR=1
+          USE_SYSTEM_PCRE=1
+          USE_SYSTEM_CURL=1
+          USE_SYSTEM_LIBGIT2=1
+          USE_SYSTEM_LIBSSH2=1
+          USE_SYSTEM_NGHTTP2=1
+          USE_SYSTEM_OPENSSL=1
+          USE_SYSTEM_OPENLIBM=1
+          USE_SYSTEM_UTF8PROC=1
+          USE_SYSTEM_LIBUNWIND=1
+          USE_SYSTEM_ZSTD=1
+          USE_SYSTEM_P7ZIP=1
+          USE_SYSTEM_PATCHELF=1
+          USE_SYSTEM_LIBUV=0
+          USE_SYSTEM_ZLIB=0
+          USE_SYSTEM_DSFMT=0
+          USE_SYSTEM_LIBBLASTRAMPOLINE=0
+          USE_SYSTEM_LIBM=0
+          CPPFLAGS+=-I/usr/local/include
+          LDFLAGS+=-L/usr/local/lib
+          EOF
+          ccache -z
+          ccache -s
+          PATH="/tmp/julia-ccache:/tmp/julia-tools:/usr/local/llvm20/bin:$PATH" \
+          LIBRARY_PATH="/usr/local/lib:${gcc_dir}${LIBRARY_PATH:+:$LIBRARY_PATH}" \
+          LD_LIBRARY_PATH="/usr/local/lib:${gcc_dir}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            gmake -C /tmp/julia-1.13.4 -j4 LLVM_SHLIB_SYMBOL_VERSION=LLVM_20 julia-deps
+          mkdir -p /tmp/julia-1.13.4/usr/lib
+          for obj in libgcc.a crti.o crtn.o crtbeginS.o crtendS.o; do
+            if [ ! -f "/tmp/julia-1.13.4/usr/lib/${obj}" ]; then
+              src=$(gfortran -print-file-name="${obj}")
+              if [ ! -f "$src" ] && [ -f "/usr/lib/${obj}" ]; then
+                src="/usr/lib/${obj}"
+              fi
+              test -f "$src"
+              cp -a "$src" "/tmp/julia-1.13.4/usr/lib/${obj}"
+            fi
+          done
+          ls -la /tmp/julia-1.13.4/usr/lib/crt*.o /tmp/julia-1.13.4/usr/lib/libgcc.a
+          PATH="/tmp/julia-ccache:/tmp/julia-tools:/usr/local/llvm20/bin:$PATH" \
+          LIBRARY_PATH="/usr/local/lib:${gcc_dir}${LIBRARY_PATH:+:$LIBRARY_PATH}" \
+          LD_LIBRARY_PATH="/usr/local/lib:${gcc_dir}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+          JULIA_NUM_PRECOMPILE_TASKS=4 \
+          JULIA_VERBOSE_LINKING=1 \
+            gmake -C /tmp/julia-1.13.4 -j4 LLVM_SHLIB_SYMBOL_VERSION=LLVM_20 install
+          ccache -s
+          if [ ! -e /opt/julia/lib/julia/libLLVM-20jl.so ] && [ -e /opt/julia/lib/julia/libLLVM.so ]; then
+            ln -sf libLLVM.so /opt/julia/lib/julia/libLLVM-20jl.so
+          fi
+          mkdir -p /opt/julia/libexec/julia
+          ln -sf /usr/local/llvm20/bin/lld /opt/julia/libexec/julia/lld
+          ln -sf /usr/local/llvm20/bin/dsymutil /opt/julia/libexec/julia/dsymutil
+          ln -sf /usr/local/bin/7zz /opt/julia/libexec/julia/7z
+          for lib in libcrypto libssl; do
+            if [ -e "/usr/local/lib/${lib}.so" ]; then
+              ln -sf "/usr/local/lib/${lib}.so" "/opt/julia/lib/julia/${lib}.so"
+            fi
+            if [ -e "/usr/local/lib/${lib}.so.3" ]; then
+              ln -sf "/usr/local/lib/${lib}.so.3" "/opt/julia/lib/julia/${lib}.so.3"
+            fi
+          done
+          rm -rf /tmp/julia-1.13.4 /tmp/julia-tools /tmp/julia-ccache
+          /opt/julia/bin/julia --startup-file=no -e 'using Downloads, Pkg, LinearAlgebra, LibGit2, SuiteSparse; println(VERSION, " ", Sys.KERNEL, " ", Sys.ARCH)'
+          mkdir -p /tmp/pkgtest/src /tmp/pkgtest-depot
+          printf 'name = "PkgTest"\nuuid = "12345678-1234-5678-1234-567812345678"\n' > /tmp/pkgtest/Project.toml
+          printf 'module PkgTest\nf() = 42\nend\n' > /tmp/pkgtest/src/PkgTest.jl
+          JULIA_DEPOT_PATH=/tmp/pkgtest-depot /opt/julia/bin/julia --startup-file=no --project=/tmp/pkgtest -e 'using Pkg; Pkg.precompile(;strict=true); using PkgTest; @assert PkgTest.f() == 42'
+          rm -rf /tmp/pkgtest /tmp/pkgtest-depot
+          df -h
+          REMOTE
+            mkdir -p "$(dirname "$ARCHIVE")"
+            $SSH 'tar -C /opt/julia -cf - .' | zstd -T0 -3 -o "$ARCHIVE"
+            ls -lh "$ARCHIVE"
+          fi
+      - name: Pull FreeBSD aarch64 ccache from VM
+        if: always() && !cancelled() && matrix.os == 'FreeBSD' && matrix.arch == 'aarch64' && vars.FREEBSD_AARCH64_JULIA_URL == '' && steps.freebsd_arm_julia_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: |
+          set -eu
+          SSH="ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null freebsd"
+          if $SSH 'test -d /var/cache/ccache'; then
+            rm -rf "$HOME/.vellum-freebsd-cache/ccache"
+            mkdir -p "$HOME/.vellum-freebsd-cache/ccache"
+            $SSH 'tar -C /var/cache/ccache -cf - .' | tar -xf - -C "$HOME/.vellum-freebsd-cache/ccache"
+            du -sh "$HOME/.vellum-freebsd-cache/ccache"
+          fi
+      - name: Save FreeBSD aarch64 ccache
+        if: always() && !cancelled() && matrix.os == 'FreeBSD' && matrix.arch == 'aarch64' && vars.FREEBSD_AARCH64_JULIA_URL == '' && steps.freebsd_arm_julia_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/.vellum-freebsd-cache/ccache
+          key: freebsd-14.4-aarch64-ccache-julia-1.13.4-${{ github.run_id }}
+      - name: Save built FreeBSD aarch64 Julia toolchain cache
+        if: matrix.os == 'FreeBSD' && matrix.arch == 'aarch64' && vars.FREEBSD_AARCH64_JULIA_URL == '' && steps.freebsd_arm_julia_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/.vellum-freebsd-cache/julia
+          key: freebsd-14.4-aarch64-julia-1.13.4-llvm20-v1
+      - name: Provision or build FreeBSD aarch64 Wasmtime
+        id: freebsd_arm_wasmtime_build
+        if: matrix.os == 'FreeBSD' && matrix.arch == 'aarch64'
+        run: |
+          set -eu
+          command -v zstd >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y zstd)
+          SSH="ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null freebsd"
+          ARCHIVE="$HOME/.vellum-freebsd-cache/wasmtime/wasmtime-46.0.1-freebsd-aarch64.tar.zst"
+          if [ -f "$ARCHIVE" ]; then
+            echo "Restoring cached FreeBSD aarch64 Wasmtime from $ARCHIVE"
+            zstd -dc "$ARCHIVE" | $SSH 'rm -rf /opt/wasmtime && mkdir -p /opt/wasmtime && tar -xf - -C /opt/wasmtime && /opt/wasmtime/wasmtime --version'
+          else
+            $SSH sh <<'REMOTE'
+          set -eu
+          rm -rf /opt/wasmtime /tmp/wasmtime-build
+          mkdir -p /opt/wasmtime
+          git init -q /tmp/wasmtime-build
+          git -C /tmp/wasmtime-build fetch --depth=1 https://github.com/bytecodealliance/wasmtime.git 823d1b8f251494a06288194d0df746191f535ff7
+          git -C /tmp/wasmtime-build checkout -q --detach FETCH_HEAD
+          git -C /tmp/wasmtime-build submodule update --init --recursive --depth=1
+          CARGO_TARGET_DIR=/tmp/wasmtime-build/target cargo build --manifest-path /tmp/wasmtime-build/Cargo.toml --release --locked --no-default-features -p wasmtime-c-api --features wat,cranelift
+          CARGO_TARGET_DIR=/tmp/wasmtime-build/target cargo build --manifest-path /tmp/wasmtime-build/Cargo.toml --release --locked --no-default-features -p wasmtime-cli --features wast,cranelift
+          cp /tmp/wasmtime-build/target/release/libwasmtime.so /opt/wasmtime/libwasmtime.so
+          cp /tmp/wasmtime-build/target/release/wasmtime /opt/wasmtime/wasmtime
+          /opt/wasmtime/wasmtime --version
+          rm -rf /tmp/wasmtime-build /root/.cargo/registry /root/.cargo/git
+          REMOTE
+            mkdir -p "$(dirname "$ARCHIVE")"
+            $SSH 'tar -C /opt/wasmtime -cf - .' | zstd -T0 -3 -o "$ARCHIVE"
+            ls -lh "$ARCHIVE"
+          fi
+      - name: Save built FreeBSD aarch64 Wasmtime cache
+        if: matrix.os == 'FreeBSD' && matrix.arch == 'aarch64' && steps.freebsd_arm_wasmtime_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/.vellum-freebsd-cache/wasmtime
+          key: freebsd-14.4-aarch64-wasmtime-823d1b8f-v1
+      - name: Run Vellum tests inside FreeBSD aarch64
+        if: matrix.os == 'FreeBSD' && matrix.arch == 'aarch64'
+        run: |
+          set -eu
+          SSH="ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null freebsd"
+          $SSH sh -s -- "$GITHUB_WORKSPACE" <<'REMOTE'
+          set -eu
+          cd "$1"
+          export LIBWASMTIME_LOCATION=/opt/wasmtime/libwasmtime.so
+          export VELLUM_WASMTIME_CLI=/opt/wasmtime/wasmtime
+          /opt/julia/bin/julia --startup-file=no --project=. tools/ci.jl FreeBSD aarch64
+          /opt/julia/bin/julia --startup-file=no --project=. tools/ci.jl --mesh-io
+          REMOTE
