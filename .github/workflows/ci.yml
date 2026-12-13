@@ -279,6 +279,7 @@ jobs:
             USE_BINARYBUILDER=0
             prefix=/opt/julia
             JULIA_CPU_TARGET=generic
+            JULIA_PRECOMPILE=0
             USE_SYSTEM_LLVM=1
             USE_LLVM_SHLIB=1
             USE_SYSTEM_LLD=1
@@ -319,6 +320,24 @@ jobs:
                 PATH="/tmp/julia-tools:/usr/local/llvm20/bin:$PATH" \
                 LIBRARY_PATH="/usr/local/lib:${gcc_dir}${LIBRARY_PATH:+:$LIBRARY_PATH}" \
                 LD_LIBRARY_PATH="/usr/local/lib:${gcc_dir}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+                  gmake -C /tmp/julia-1.13.4 -j4 LLVM_SHLIB_SYMBOL_VERSION=LLVM_20 julia-deps
+                mkdir -p /tmp/julia-1.13.4/usr/lib
+                for obj in libgcc.a crti.o crtn.o crtbeginS.o crtendS.o; do
+                  if [ ! -f "/tmp/julia-1.13.4/usr/lib/${obj}" ]; then
+                    src=$(gfortran -print-file-name="${obj}")
+                    if [ ! -f "$src" ] && [ -f "/usr/lib/${obj}" ]; then
+                      src="/usr/lib/${obj}"
+                    fi
+                    test -f "$src"
+                    cp -a "$src" "/tmp/julia-1.13.4/usr/lib/${obj}"
+                  fi
+                done
+                ls -la /tmp/julia-1.13.4/usr/lib/crt*.o /tmp/julia-1.13.4/usr/lib/libgcc.a
+                PATH="/tmp/julia-tools:/usr/local/llvm20/bin:$PATH" \
+                LIBRARY_PATH="/usr/local/lib:${gcc_dir}${LIBRARY_PATH:+:$LIBRARY_PATH}" \
+                LD_LIBRARY_PATH="/usr/local/lib:${gcc_dir}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+                JULIA_NUM_PRECOMPILE_TASKS=4 \
+                JULIA_VERBOSE_LINKING=1 \
                   gmake -C /tmp/julia-1.13.4 -j4 LLVM_SHLIB_SYMBOL_VERSION=LLVM_20 install
                 if [ ! -e /opt/julia/lib/julia/libLLVM-20jl.so ] && [ -e /opt/julia/lib/julia/libLLVM.so ]; then
                   ln -sf libLLVM.so /opt/julia/lib/julia/libLLVM-20jl.so
@@ -335,8 +354,13 @@ jobs:
                     ln -sf "/usr/local/lib/${lib}.so.3" "/opt/julia/lib/julia/${lib}.so.3"
                   fi
                 done
-                /opt/julia/bin/julia --startup-file=no -e 'using Downloads, Pkg, LinearAlgebra, LibGit2, SuiteSparse; println(VERSION, " ", Sys.KERNEL, " ", Sys.ARCH)'
                 rm -rf /tmp/julia-1.13.4 /tmp/julia-tools
+                /opt/julia/bin/julia --startup-file=no -e 'using Downloads, Pkg, LinearAlgebra, LibGit2, SuiteSparse; println(VERSION, " ", Sys.KERNEL, " ", Sys.ARCH)'
+                mkdir -p /tmp/pkgtest/src /tmp/pkgtest-depot
+                printf 'name = "PkgTest"\nuuid = "12345678-1234-5678-1234-567812345678"\n' > /tmp/pkgtest/Project.toml
+                printf 'module PkgTest\nf() = 42\nend\n' > /tmp/pkgtest/src/PkgTest.jl
+                JULIA_DEPOT_PATH=/tmp/pkgtest-depot /opt/julia/bin/julia --startup-file=no --project=/tmp/pkgtest -e 'using Pkg; Pkg.precompile(;strict=true); using PkgTest; @assert PkgTest.f() == 42'
+                rm -rf /tmp/pkgtest /tmp/pkgtest-depot
                 df -h
               fi
               mkdir -p /opt/wasmtime
