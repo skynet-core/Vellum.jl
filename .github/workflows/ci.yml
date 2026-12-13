@@ -207,6 +207,7 @@ jobs:
             fi
       - name: Provision or build FreeBSD aarch64 Julia with ccache
         id: freebsd_arm_julia_build
+        timeout-minutes: 270
         if: matrix.os == 'FreeBSD' && matrix.arch == 'aarch64'
         env:
           ARM_JULIA_URL: ${{ vars.FREEBSD_AARCH64_JULIA_URL }}
@@ -225,12 +226,12 @@ jobs:
           rm -rf /opt/julia && mkdir -p /opt/julia
           tar -xf /tmp/julia.tgz -C /opt/julia --strip-components 1
           rm -f /tmp/julia.tgz
-          /opt/julia/bin/julia --startup-file=no -e 'using Downloads, Pkg, LinearAlgebra, LibGit2, SuiteSparse; println(VERSION, " ", Sys.KERNEL, " ", Sys.ARCH)'
+          JULIA_CPU_TARGET=generic /opt/julia/bin/julia -C generic --startup-file=no -e 'using Downloads, Pkg, LinearAlgebra, LibGit2, SuiteSparse; println(VERSION, " ", Sys.KERNEL, " ", Sys.ARCH)'
           REMOTE
           elif [ -f "$ARCHIVE" ]; then
             echo "Restoring cached FreeBSD aarch64 Julia toolchain from $ARCHIVE"
             zstd -dc "$ARCHIVE" | $SSH 'rm -rf /opt/julia && mkdir -p /opt/julia && tar -xf - -C /opt/julia'
-            $SSH "/opt/julia/bin/julia --startup-file=no -e 'using Downloads, Pkg, LinearAlgebra, LibGit2, SuiteSparse; println(VERSION, \" \", Sys.KERNEL, \" \", Sys.ARCH)'"
+            $SSH "JULIA_CPU_TARGET=generic /opt/julia/bin/julia -C generic --startup-file=no -e 'using Downloads, Pkg, LinearAlgebra, LibGit2, SuiteSparse; println(VERSION, \" \", Sys.KERNEL, \" \", Sys.ARCH)'"
           else
             if [ -d "$HOME/.vellum-freebsd-cache/ccache" ] && [ -n "$(ls -A "$HOME/.vellum-freebsd-cache/ccache" 2>/dev/null || true)" ]; then
               echo "Pushing restored ccache into FreeBSD VM..."
@@ -284,6 +285,10 @@ jobs:
               ),
           ])
           patch("Makefile", [
+              (
+                  "$$(strings -t x - '$1' | grep '$2' | awk '{print $$1;}')",
+                  "$$(strings -t x -a '$1' | grep '$2' | awk '{print $$1;}')",
+              ),
               (
                   "install: $(build_depsbindir)/stringreplace $(BUILDROOT)/doc/_build/html/en/index.html",
                   "install: $(build_depsbindir)/stringreplace",
@@ -421,13 +426,21 @@ jobs:
               ln -sf "/usr/local/lib/${lib}.so.3" "/opt/julia/lib/julia/${lib}.so.3"
             fi
           done
-          rm -rf /tmp/julia-1.13.4 /tmp/julia-tools /tmp/julia-ccache
-          /opt/julia/bin/julia --startup-file=no -e 'using Downloads, Pkg, LinearAlgebra, LibGit2, SuiteSparse; println(VERSION, " ", Sys.KERNEL, " ", Sys.ARCH)'
+          /opt/julia/bin/julia -C generic --startup-file=no -e 'println("Sys.CPU_NAME=", Sys.CPU_NAME, " JLOptions.cpu_target=", unsafe_string(Base.JLOptions().cpu_target))'
           mkdir -p /tmp/pkgtest/src /tmp/pkgtest-depot
           printf 'name = "PkgTest"\nuuid = "12345678-1234-5678-1234-567812345678"\n' > /tmp/pkgtest/Project.toml
           printf 'module PkgTest\nf() = 42\nend\n' > /tmp/pkgtest/src/PkgTest.jl
-          JULIA_DEPOT_PATH=/tmp/pkgtest-depot /opt/julia/bin/julia --startup-file=no --project=/tmp/pkgtest -e 'using Pkg; Pkg.precompile(;strict=true); using PkgTest; @assert PkgTest.f() == 42'
-          rm -rf /tmp/pkgtest /tmp/pkgtest-depot
+          if ! (
+            JULIA_CPU_TARGET=generic /opt/julia/bin/julia -C generic --startup-file=no -e 'using Downloads, Pkg, LinearAlgebra, LibGit2, SuiteSparse; println(VERSION, " ", Sys.KERNEL, " ", Sys.ARCH)' &&
+            JULIA_CPU_TARGET=generic JULIA_DEPOT_PATH=/tmp/pkgtest-depot /opt/julia/bin/julia -C generic --startup-file=no --project=/tmp/pkgtest -e 'using Pkg; Pkg.precompile(;strict=true); using PkgTest; @assert PkgTest.f() == 42; println("PkgTest generic ok")'
+          ); then
+            echo "=== /opt/julia -C generic smoke test failed; running diagnostics before exit ==="
+            JULIA_CPU_TARGET=generic JULIA_DEPOT_PATH=/tmp/pkgtest-o3 /opt/julia/bin/julia -C generic -O3 --startup-file=no --project=/tmp/pkgtest -e 'using Pkg; Pkg.precompile(;strict=true); using PkgTest; @assert PkgTest.f() == 42; println("PkgTest /opt/julia -O3 ok")' || true
+            JULIA_CPU_TARGET=generic JULIA_DEPOT_PATH=/tmp/pkgtest-usr LIBRARY_PATH="/usr/local/lib:${gcc_dir}${LIBRARY_PATH:+:$LIBRARY_PATH}" LD_LIBRARY_PATH="/usr/local/lib:${gcc_dir}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" /tmp/julia-1.13.4/usr/bin/julia -C generic --startup-file=no --project=/tmp/pkgtest -e 'using Pkg; Pkg.precompile(;strict=true); using PkgTest; @assert PkgTest.f() == 42; println("PkgTest pre-patchelf usr/bin/julia ok")' || true
+            rm -rf /tmp/pkgtest /tmp/pkgtest-depot /tmp/pkgtest-o3 /tmp/pkgtest-usr /tmp/julia-1.13.4 /tmp/julia-tools /tmp/julia-ccache
+            exit 1
+          fi
+          rm -rf /tmp/pkgtest /tmp/pkgtest-depot /tmp/julia-1.13.4 /tmp/julia-tools /tmp/julia-ccache
           df -h
           REMOTE
             mkdir -p "$(dirname "$ARCHIVE")"
@@ -506,8 +519,9 @@ jobs:
           $SSH sh -s -- "$GITHUB_WORKSPACE" <<'REMOTE'
           set -eu
           cd "$1"
+          export JULIA_CPU_TARGET=generic
           export LIBWASMTIME_LOCATION=/opt/wasmtime/libwasmtime.so
           export VELLUM_WASMTIME_CLI=/opt/wasmtime/wasmtime
-          /opt/julia/bin/julia --startup-file=no --project=. tools/ci.jl FreeBSD aarch64
-          /opt/julia/bin/julia --startup-file=no --project=. tools/ci.jl --mesh-io
+          /opt/julia/bin/julia -C generic --startup-file=no --project=. tools/ci.jl FreeBSD aarch64
+          /opt/julia/bin/julia -C generic --startup-file=no --project=. tools/ci.jl --mesh-io
           REMOTE

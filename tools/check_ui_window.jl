@@ -98,9 +98,17 @@ function check_ui_window(platform,target;resize_only=false)
                             send_ui_key(display,0xffe3,false)
                             ccall((:XSync,libX11),Cint,(Ptr{Cvoid},Cint),display,0)
                         end
+                        function clipboard_ready()
+                            ptr = ccall(H.symbol(w.library,:glfwGetClipboardString),Ptr{UInt8},(Ptr{Cvoid},),w.handle)
+                            return ptr != C_NULL && unsafe_string(ptr)=="ac"
+                        end
                         shortcut('a')
+                        await_ui(()->selection(panel,:name) == (anchor=0,caret=2),"select all before copy")
                         shortcut('c')
+                        await_ui(clipboard_ready,"native selection offer after copy")
                         press(0xff57) # End
+                        ccall((:XSync,libX11),Cint,(Ptr{Cvoid},Cint),display,0)
+                        await_ui(()->selection(panel,:name) == (anchor=2,caret=2),"caret at end before paste")
                         shortcut('v')
                         await_ui(()->value(panel,:name)=="acac","native clipboard paste")
                         shortcut('z')
@@ -116,10 +124,6 @@ function check_ui_window(platform,target;resize_only=false)
                         shortcut('x')
                         await_ui(()->value(panel,:name)=="ac","cut selection")
                         @test selection(panel,:name) == (anchor=2,caret=2)
-                        function clipboard_ready()
-                            ptr = ccall(H.symbol(w.library,:glfwGetClipboardString),Ptr{UInt8},(Ptr{Cvoid},),w.handle)
-                            return ptr != C_NULL && unsafe_string(ptr)=="ac"
-                        end
                         await_ui(clipboard_ready,"native selection offer after cut")
                         left,top,span,h = bounds(panel,:level)
                         move(left+span/3,top+h/2)
