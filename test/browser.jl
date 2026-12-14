@@ -3,30 +3,29 @@ import JSON
 
 """Validate a module with Wasmtime and read its named exports through the standard Wasm C API."""
 function wasm_export_names(bytes)
-    Libdl.dlopen(Vellum._wasmtime_library()) do lib
-        engine = ccall(Libdl.dlsym(lib,:wasm_engine_new),Ptr{Cvoid},())
-        mod = Ref{Ptr{Cvoid}}(C_NULL)
-        exports = Ref(Vellum._WasmBytes(0,C_NULL))
-        try
-            # Read Wasmtime's export-type vector before releasing the compiled module.
-            err = ccall(Libdl.dlsym(lib,:wasmtime_module_new),Ptr{Cvoid},
-                        (Ptr{Cvoid},Ptr{UInt8},Csize_t,Ref{Ptr{Cvoid}}),engine,bytes,length(bytes),mod)
-            if err != C_NULL
-                ccall(Libdl.dlsym(lib,:wasmtime_error_delete),Cvoid,(Ptr{Cvoid},),err)
-                error("Wasmtime rejected the emitted module")
-            end
-            ccall(Libdl.dlsym(lib,:wasmtime_module_exports),Cvoid,(Ptr{Cvoid},Ref{Vellum._WasmBytes}),mod[],exports)
-            types = unsafe_wrap(Vector{Ptr{Cvoid}},Ptr{Ptr{Cvoid}}(exports[].data),exports[].size)
-            return Set(map(types) do type
-                ptr = ccall(Libdl.dlsym(lib,:wasm_exporttype_name),Ptr{Vellum._WasmBytes},(Ptr{Cvoid},),type)
-                name = unsafe_load(ptr)
-                unsafe_string(name.data,name.size)
-            end)
-        finally
-            ccall(Libdl.dlsym(lib,:wasm_exporttype_vec_delete),Cvoid,(Ref{Vellum._WasmBytes},),exports)
-            mod[] == C_NULL || ccall(Libdl.dlsym(lib,:wasmtime_module_delete),Cvoid,(Ptr{Cvoid},),mod[])
-            ccall(Libdl.dlsym(lib,:wasm_engine_delete),Cvoid,(Ptr{Cvoid},),engine)
+    lib = Vellum._wasmtime_handle()
+    engine = ccall(Libdl.dlsym(lib,:wasm_engine_new),Ptr{Cvoid},())
+    mod = Ref{Ptr{Cvoid}}(C_NULL)
+    exports = Ref(Vellum._WasmBytes(0,C_NULL))
+    try
+        # Read Wasmtime's export-type vector before releasing the compiled module.
+        err = ccall(Libdl.dlsym(lib,:wasmtime_module_new),Ptr{Cvoid},
+                    (Ptr{Cvoid},Ptr{UInt8},Csize_t,Ref{Ptr{Cvoid}}),engine,bytes,length(bytes),mod)
+        if err != C_NULL
+            ccall(Libdl.dlsym(lib,:wasmtime_error_delete),Cvoid,(Ptr{Cvoid},),err)
+            error("Wasmtime rejected the emitted module")
         end
+        ccall(Libdl.dlsym(lib,:wasmtime_module_exports),Cvoid,(Ptr{Cvoid},Ref{Vellum._WasmBytes}),mod[],exports)
+        types = unsafe_wrap(Vector{Ptr{Cvoid}},Ptr{Ptr{Cvoid}}(exports[].data),exports[].size)
+        return Set(map(types) do type
+            ptr = ccall(Libdl.dlsym(lib,:wasm_exporttype_name),Ptr{Vellum._WasmBytes},(Ptr{Cvoid},),type)
+            name = unsafe_load(ptr)
+            unsafe_string(name.data,name.size)
+        end)
+    finally
+        ccall(Libdl.dlsym(lib,:wasm_exporttype_vec_delete),Cvoid,(Ref{Vellum._WasmBytes},),exports)
+        mod[] == C_NULL || ccall(Libdl.dlsym(lib,:wasmtime_module_delete),Cvoid,(Ptr{Cvoid},),mod[])
+        ccall(Libdl.dlsym(lib,:wasm_engine_delete),Cvoid,(Ptr{Cvoid},),engine)
     end
 end
 
@@ -89,6 +88,7 @@ function test_browser_geometry()
 end
 
 function test_browser()
+    @test Vellum._wasmtime_handle() === Vellum._wasmtime_handle()
     test_browser_geometry()
     @test Vellum.@browser(-distance) == "(-distance)"
     @testset "Standalone interactive WebAssembly" begin

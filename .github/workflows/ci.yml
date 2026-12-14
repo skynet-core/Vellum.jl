@@ -525,6 +525,7 @@ jobs:
           set -eu
           cd "$1"
           export JULIA_CPU_TARGET=generic
+          export VELLUM_TEST_TRACE=1
           export LIBWASMTIME_LOCATION=/opt/wasmtime/libwasmtime.so
           export VELLUM_WASMTIME_CLI=/opt/wasmtime/wasmtime
           /opt/julia/bin/julia -C generic --startup-file=no --project=. tools/ci.jl FreeBSD aarch64

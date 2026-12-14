@@ -271,19 +271,18 @@ end
         sx,sy=P.project(K.f32(p,at),K.f32(p,at+Int32(4)),K.f32(p,at+Int32(8)),0f0,0f0,0f0,0f0,0.5f0,0.25f0)
         @test isapprox(sx,0.1f0;atol=1f-5) && isapprox(sy,0.2f0;atol=1f-5)
     end
-    Libdl.dlopen(Vellum._wasmtime_library()) do lib
-        engine=ccall(Libdl.dlsym(lib,:wasm_engine_new),Ptr{Cvoid},());mod=Ref{Ptr{Cvoid}}(C_NULL);imports=Ref(Vellum._WasmBytes(0,C_NULL))
-        try
-            err=ccall(Libdl.dlsym(lib,:wasmtime_module_new),Ptr{Cvoid},(Ptr{Cvoid},Ptr{UInt8},Csize_t,Ref{Ptr{Cvoid}}),engine,bytes,length(bytes),mod)
-            @test err==C_NULL
-            err==C_NULL || error("Wasmtime rejected drawing module")
-            ccall(Libdl.dlsym(lib,:wasmtime_module_imports),Cvoid,(Ptr{Cvoid},Ref{Vellum._WasmBytes}),mod[],imports)
-            @test imports[].size==0
-        finally
-            ccall(Libdl.dlsym(lib,:wasm_importtype_vec_delete),Cvoid,(Ref{Vellum._WasmBytes},),imports)
-            mod[]==C_NULL || ccall(Libdl.dlsym(lib,:wasmtime_module_delete),Cvoid,(Ptr{Cvoid},),mod[])
-            ccall(Libdl.dlsym(lib,:wasm_engine_delete),Cvoid,(Ptr{Cvoid},),engine)
-        end
+    lib = Vellum._wasmtime_handle()
+    engine=ccall(Libdl.dlsym(lib,:wasm_engine_new),Ptr{Cvoid},());mod=Ref{Ptr{Cvoid}}(C_NULL);imports=Ref(Vellum._WasmBytes(0,C_NULL))
+    try
+        err=ccall(Libdl.dlsym(lib,:wasmtime_module_new),Ptr{Cvoid},(Ptr{Cvoid},Ptr{UInt8},Csize_t,Ref{Ptr{Cvoid}}),engine,bytes,length(bytes),mod)
+        @test err==C_NULL
+        err==C_NULL || error("Wasmtime rejected drawing module")
+        ccall(Libdl.dlsym(lib,:wasmtime_module_imports),Cvoid,(Ptr{Cvoid},Ref{Vellum._WasmBytes}),mod[],imports)
+        @test imports[].size==0
+    finally
+        ccall(Libdl.dlsym(lib,:wasm_importtype_vec_delete),Cvoid,(Ref{Vellum._WasmBytes},),imports)
+        mod[]==C_NULL || ccall(Libdl.dlsym(lib,:wasmtime_module_delete),Cvoid,(Ptr{Cvoid},),mod[])
+        ccall(Libdl.dlsym(lib,:wasm_engine_delete),Cvoid,(Ptr{Cvoid},),engine)
     end
     binary=join(string(Char(0x5c),string(b;base=16,pad=2)) for b in bytes)
     spec="(module \$paint binary \""*binary*"\")\n"*raw"""

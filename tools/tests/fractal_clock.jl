@@ -29,20 +29,19 @@ bytes=read(wasm)
         @test K.clock_get(p,Int32(8)) ≈ 0.4
         K.clock_drag(p,Int32(3),60.0);@test K.clock_get(p,Int32(8))==0
     end
-    Libdl.dlopen(Vellum._wasmtime_library()) do lib
-        engine=ccall(Libdl.dlsym(lib,:wasm_engine_new),Ptr{Cvoid},())
-        mod=Ref{Ptr{Cvoid}}(C_NULL); imports=Ref(Vellum._WasmBytes(0,C_NULL))
-        try
-            err=ccall(Libdl.dlsym(lib,:wasmtime_module_new),Ptr{Cvoid},(Ptr{Cvoid},Ptr{UInt8},Csize_t,Ref{Ptr{Cvoid}}),engine,bytes,length(bytes),mod)
-            @test err==C_NULL
-            err==C_NULL || error("Wasmtime rejected Julia clock module")
-            ccall(Libdl.dlsym(lib,:wasmtime_module_imports),Cvoid,(Ptr{Cvoid},Ref{Vellum._WasmBytes}),mod[],imports)
-            @test imports[].size==0
-        finally
-            ccall(Libdl.dlsym(lib,:wasm_importtype_vec_delete),Cvoid,(Ref{Vellum._WasmBytes},),imports)
-            mod[]==C_NULL || ccall(Libdl.dlsym(lib,:wasmtime_module_delete),Cvoid,(Ptr{Cvoid},),mod[])
-            ccall(Libdl.dlsym(lib,:wasm_engine_delete),Cvoid,(Ptr{Cvoid},),engine)
-        end
+    lib = Vellum._wasmtime_handle()
+    engine=ccall(Libdl.dlsym(lib,:wasm_engine_new),Ptr{Cvoid},())
+    mod=Ref{Ptr{Cvoid}}(C_NULL); imports=Ref(Vellum._WasmBytes(0,C_NULL))
+    try
+        err=ccall(Libdl.dlsym(lib,:wasmtime_module_new),Ptr{Cvoid},(Ptr{Cvoid},Ptr{UInt8},Csize_t,Ref{Ptr{Cvoid}}),engine,bytes,length(bytes),mod)
+        @test err==C_NULL
+        err==C_NULL || error("Wasmtime rejected Julia clock module")
+        ccall(Libdl.dlsym(lib,:wasmtime_module_imports),Cvoid,(Ptr{Cvoid},Ref{Vellum._WasmBytes}),mod[],imports)
+        @test imports[].size==0
+    finally
+        ccall(Libdl.dlsym(lib,:wasm_importtype_vec_delete),Cvoid,(Ref{Vellum._WasmBytes},),imports)
+        mod[]==C_NULL || ccall(Libdl.dlsym(lib,:wasmtime_module_delete),Cvoid,(Ptr{Cvoid},),mod[])
+        ccall(Libdl.dlsym(lib,:wasm_engine_delete),Cvoid,(Ptr{Cvoid},),engine)
     end
     binary=join(string(Char(0x5c),string(b;base=16,pad=2)) for b in bytes)
     spec="(module \$clock binary \""*binary*"\")\n"*raw"""

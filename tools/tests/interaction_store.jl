@@ -4,7 +4,7 @@ using Test, Libdl, Random, Vellum
 include(joinpath(@__DIR__,"..","..","packages","VellumUI","src","interaction_store_kernel.jl"))
 const K=InteractionStoreKernel
 const wasm=joinpath(@__DIR__,"..","..","packages","VellumUI","assets","wasm","interaction-store.wasm")
-const library=Libdl.dlopen(Vellum._wasmtime_library())
+const library=Vellum._wasmtime_handle()
 const sym(n)=Libdl.dlsym(library,n)
 mutable struct Instance
     engine::Ptr{Cvoid}; store::Ptr{Cvoid}; context::Ptr{Cvoid}; mod::Ptr{Cvoid}; instance::Vector{UInt64}

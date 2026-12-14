@@ -10,24 +10,40 @@ end
 """Locate the bundled Wasmtime library, or the configured system build on FreeBSD ARM."""
 _wasmtime_library() = get(() -> Wasmtime_jll.libwasmtime, ENV, "LIBWASMTIME_LOCATION")
 
+const _WASMTIME_LOCK = ReentrantLock()
+const _WASMTIME_HANDLES = Dict{String,Ptr{Cvoid}}()
+
+"""Open and retain the Wasmtime shared library for the process lifetime so its installed Unix signal handlers cannot be unmapped by dlclose."""
+function _wasmtime_handle()
+    path = _wasmtime_library()
+    lock(_WASMTIME_LOCK) do
+        get!(_WASMTIME_HANDLES, path) do
+            flags = Libdl.RTLD_LAZY | Libdl.RTLD_LOCAL
+            if isdefined(Libdl, :RTLD_NODELETE)
+                flags |= Libdl.RTLD_NODELETE
+            end
+            Libdl.dlopen(path, flags)
+        end
+    end
+end
+
 """Assemble WebAssembly text in process and copy the resulting module into Julia-owned memory."""
 function _wat2wasm(source::String)
-    Libdl.dlopen(_wasmtime_library()) do lib
-        bytes = Ref(_WasmBytes(0,C_NULL))
-        failure = ccall(Libdl.dlsym(lib,:wasmtime_wat2wasm),Ptr{Cvoid},
-                        (Ptr{UInt8},Csize_t,Ref{_WasmBytes}),source,ncodeunits(source),bytes)
-        try
-            if failure != C_NULL
-                ccall(Libdl.dlsym(lib,:wasmtime_error_message),Cvoid,
-                      (Ptr{Cvoid},Ref{_WasmBytes}),failure,bytes)
-                throw(ArgumentError(unsafe_string(bytes[].data,bytes[].size)))
-            end
-            return copy(unsafe_wrap(Vector{UInt8},bytes[].data,bytes[].size))
-        finally
-            ccall(Libdl.dlsym(lib,:wasm_byte_vec_delete),Cvoid,(Ref{_WasmBytes},),bytes)
-            if failure != C_NULL
-                ccall(Libdl.dlsym(lib,:wasmtime_error_delete),Cvoid,(Ptr{Cvoid},),failure)
-            end
+    lib = _wasmtime_handle()
+    bytes = Ref(_WasmBytes(0,C_NULL))
+    failure = ccall(Libdl.dlsym(lib,:wasmtime_wat2wasm),Ptr{Cvoid},
+                    (Ptr{UInt8},Csize_t,Ref{_WasmBytes}),source,ncodeunits(source),bytes)
+    try
+        if failure != C_NULL
+            ccall(Libdl.dlsym(lib,:wasmtime_error_message),Cvoid,
+                  (Ptr{Cvoid},Ref{_WasmBytes}),failure,bytes)
+            throw(ArgumentError(unsafe_string(bytes[].data,bytes[].size)))
+        end
+        return copy(unsafe_wrap(Vector{UInt8},bytes[].data,bytes[].size))
+    finally
+        ccall(Libdl.dlsym(lib,:wasm_byte_vec_delete),Cvoid,(Ref{_WasmBytes},),bytes)
+        if failure != C_NULL
+            ccall(Libdl.dlsym(lib,:wasmtime_error_delete),Cvoid,(Ptr{Cvoid},),failure)
         end
     end
 end
@@ -100,7 +116,9 @@ function _browser_scene(path::AbstractString, julia::AbstractString)
                 write(ARGS[2], Wire.encode_snapshot(frame))
                 """
             project = something(Base.active_project(), Base.pkgdir(@__MODULE__))
-            run(`$julia --startup-file=no --project=$project -e $author -- $path $wire`)
+            cpu_target = unsafe_string(Base.JLOptions().cpu_target)
+            target_args = cpu_target == "native" ? String[] : ["-C", cpu_target]
+            run(`$julia $target_args --startup-file=no --project=$project -e $author -- $path $wire`)
             _browser_scene(wire, julia)
         end
     end
