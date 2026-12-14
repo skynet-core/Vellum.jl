@@ -47,6 +47,8 @@ end
 const PANEL_KEYS = Dict(32=>:space,256=>:escape,257=>:enter,258=>:tab,259=>:backspace,261=>:delete,
                         262=>:right,263=>:left,264=>:down,265=>:up,266=>:page_up,267=>:page_down,268=>:home,269=>:end,335=>:enter)
 
+const WINDOW_COPIED_TEXT = :vellum_window_copied_text
+
 """Copy, cut or paste UTF-8 using the owning GLFW window's system clipboard."""
 function clipboard_edit!(panel,window,command,copied)
     key = focused(panel)
@@ -56,7 +58,12 @@ function clipboard_edit!(panel,window,command,copied)
         ptr = ccall(H.symbol(window.library,:glfwGetClipboardString),Ptr{UInt8},(Ptr{Cvoid},),window.handle)
         # A Wayland selection offer is asynchronous. A paste in this same
         # native batch can precede its acknowledgement from the compositor.
-        value = ptr == C_NULL ? copied[] : unsafe_string(ptr)
+        if ptr == C_NULL
+            value = copied[]
+        else
+            value = unsafe_string(ptr)
+            copied[] = nothing
+        end
         isnothing(value) && return false
         isvalid(value) || return false
         return input_text!(panel,filter(c -> !iscntrl(c) && c ∉ ('\u2028','\u2029'),value))
@@ -128,8 +135,9 @@ native_cursor(::Any,x,y) = :arrow
 input_panels(::Any,panel) = panel isa Panel ? Panel[panel] : Panel[]
 
 function native_inputs!(panel,window,events,position)
-    copied = Ref{Union{String,Nothing}}(nothing)
     tls = task_local_storage()
+    existing_copied = get(tls,WINDOW_COPIED_TEXT,nothing)
+    copied = existing_copied isa Base.RefValue{Union{Nothing,String}} ? existing_copied : Ref{Union{String,Nothing}}(nothing)
     n = length(events)
     for (i,(kind,args)) in enumerate(events)
         if kind === :glfwSetCursorPosCallback
@@ -172,7 +180,12 @@ function native_inputs!(panel,window,events,position)
                 input_text!(panel,string(character))
             end
         elseif kind === :glfwSetWindowFocusCallback
-            iszero(only(args)) ? blur_window!(panel;preserve_link=true) : restore_link_focus!(panel)
+            if iszero(only(args))
+                copied[] = nothing
+                blur_window!(panel;preserve_link=true)
+            else
+                restore_link_focus!(panel)
+            end
         elseif kind === :glfwSetWindowSizeCallback && minimum(args) > 0
             resize!(panel,args)
         end
@@ -207,15 +220,17 @@ function present_panel(panel,host,window,present,before_swap,input=panel;target=
     cursors = H.CursorSet()
     panels = input_panels(input,panel)
     prior_clipboards = [p.clipboard for p in panels]
+    copied = Ref{Union{String,Nothing}}(nothing)
+    position = Ref(H.cursor_position(window))
     for p in panels
         if isnothing(p.clipboard)
             p.clipboard = text -> begin
                 ccall(H.symbol(window.library,:glfwSetClipboardString),Cvoid,(Ptr{Cvoid},Cstring),window.handle,text)
+                copied[] = text
                 H.wake!(window)
             end
         end
     end
-    position = Ref(H.cursor_position(window))
     pixels_shown = (0,0)
     initially_suspended = view.suspended
     suspended = initially_suspended
@@ -235,6 +250,7 @@ function present_panel(panel,host,window,present,before_swap,input=panel;target=
         if hidden
             if !suspended
                 VellumCanvasViews.suspend!(view)
+                copied[] = nothing
                 blur_window!(input)
                 suspended = true
             end
@@ -254,6 +270,8 @@ function present_panel(panel,host,window,present,before_swap,input=panel;target=
                 hud.image = nothing
                 hud.group = nothing
                 toggled_hud = true
+            elseif kind === :glfwSetWindowFocusCallback && iszero(only(args))
+                copied[] = nothing
             end
         end
         work = nothing
@@ -297,9 +315,14 @@ function present_panel(panel,host,window,present,before_swap,input=panel;target=
         delay = max(0.0,due-now)
         return queue_pending ? min(delay,0.012) : delay
     end
+    tls = task_local_storage()
+    had_copied = haskey(tls,WINDOW_COPIED_TEXT)
+    prev_copied = had_copied ? tls[WINDOW_COPIED_TEXT] : nothing
+    tls[WINDOW_COPIED_TEXT] = copied
     try
         H.host_call(host,:drive_native_events,step,window)
     finally
+        had_copied ? (tls[WINDOW_COPIED_TEXT] = prev_copied) : delete!(tls,WINDOW_COPIED_TEXT)
         for (p,prior) in zip(panels,prior_clipboards)
             p.clipboard = prior
         end

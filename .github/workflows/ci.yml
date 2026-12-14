@@ -155,7 +155,7 @@ jobs:
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ~/.vellum-freebsd-cache/wasmtime
-          key: freebsd-14.4-aarch64-wasmtime-823d1b8f-v1
+          key: freebsd-14.4-aarch64-wasmtime-823d1b8f-gc-v2
       - name: Restore FreeBSD aarch64 ccache
         if: matrix.os == 'FreeBSD' && matrix.arch == 'aarch64' && vars.FREEBSD_AARCH64_JULIA_URL == '' && steps.freebsd_arm_julia_cache.outputs.cache-hit != 'true'
         id: freebsd_arm_ccache
@@ -493,11 +493,16 @@ jobs:
           git -C /tmp/wasmtime-build fetch --depth=1 https://github.com/bytecodealliance/wasmtime.git 823d1b8f251494a06288194d0df746191f535ff7
           git -C /tmp/wasmtime-build checkout -q --detach FETCH_HEAD
           git -C /tmp/wasmtime-build submodule update --init --recursive --depth=1
-          CARGO_TARGET_DIR=/tmp/wasmtime-build/target cargo build --manifest-path /tmp/wasmtime-build/Cargo.toml --release --locked --no-default-features -p wasmtime-c-api --features wat,cranelift
-          CARGO_TARGET_DIR=/tmp/wasmtime-build/target cargo build --manifest-path /tmp/wasmtime-build/Cargo.toml --release --locked --no-default-features -p wasmtime-cli --features wast,cranelift
+          CARGO_TARGET_DIR=/tmp/wasmtime-build/target cargo build --manifest-path /tmp/wasmtime-build/Cargo.toml --release --locked --no-default-features -p wasmtime-c-api --features wat,cranelift,gc,gc-drc
+          CARGO_TARGET_DIR=/tmp/wasmtime-build/target cargo build --manifest-path /tmp/wasmtime-build/Cargo.toml --release --locked --no-default-features -p wasmtime-cli --features wast,cranelift,gc,gc-drc
           cp /tmp/wasmtime-build/target/release/libwasmtime.so /opt/wasmtime/libwasmtime.so
           cp /tmp/wasmtime-build/target/release/wasmtime /opt/wasmtime/wasmtime
           /opt/wasmtime/wasmtime --version
+          tmpwast=$(mktemp /tmp/wasmtime-smoke.XXXXXX.wast)
+          printf '(module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))\n(assert_return (invoke "add" (i32.const 2) (i32.const 3)) (i32.const 5))\n' > "$tmpwast"
+          /opt/wasmtime/wasmtime wast "$tmpwast"
+          rm -f "$tmpwast"
+          JULIA_CPU_TARGET=generic /opt/julia/bin/julia -C generic --startup-file=no -e 'using Libdl; h = Libdl.dlopen("/opt/wasmtime/libwasmtime.so"); e = ccall(Libdl.dlsym(h, :wasm_engine_new), Ptr{Cvoid}, ()); @assert e != C_NULL; ccall(Libdl.dlsym(h, :wasm_engine_delete), Cvoid, (Ptr{Cvoid},), e); Libdl.dlclose(h); println("Wasmtime C API smoke ok")'
           rm -rf /tmp/wasmtime-build /root/.cargo/registry /root/.cargo/git
           REMOTE
             mkdir -p "$(dirname "$ARCHIVE")"
@@ -510,7 +515,7 @@ jobs:
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ~/.vellum-freebsd-cache/wasmtime
-          key: freebsd-14.4-aarch64-wasmtime-823d1b8f-v1
+          key: freebsd-14.4-aarch64-wasmtime-823d1b8f-gc-v2
       - name: Run Vellum tests inside FreeBSD aarch64
         if: matrix.os == 'FreeBSD' && matrix.arch == 'aarch64'
         run: |

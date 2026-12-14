@@ -25,8 +25,8 @@ function freebsd_wasmtime()
     target = joinpath(dir,"target")
     cd(dir) do
         withenv("CARGO_TARGET_DIR"=>target) do
-            run(`cargo build --release --locked --no-default-features -p wasmtime-c-api --features wat,cranelift`)
-            run(`cargo build --release --locked --no-default-features -p wasmtime-cli --features wast,cranelift`)
+            run(`cargo build --release --locked --no-default-features -p wasmtime-c-api --features wat,cranelift,gc,gc-drc`)
+            run(`cargo build --release --locked --no-default-features -p wasmtime-cli --features wast,cranelift,gc,gc-drc`)
         end
     end
     library = joinpath(target,"release","libwasmtime.so")

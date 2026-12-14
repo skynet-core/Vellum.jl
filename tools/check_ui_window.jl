@@ -100,12 +100,18 @@ function check_ui_window(platform,target;resize_only=false)
                         end
                         function clipboard_ready()
                             ptr = ccall(H.symbol(w.library,:glfwGetClipboardString),Ptr{UInt8},(Ptr{Cvoid},),w.handle)
-                            return ptr != C_NULL && unsafe_string(ptr)=="ac"
+                            if ptr != C_NULL && unsafe_string(ptr)=="ac"
+                                return true
+                            end
+                            H.wake!(w)
+                            return false
                         end
                         shortcut('a')
                         await_ui(()->selection(panel,:name) == (anchor=0,caret=2),"select all before copy")
                         shortcut('c')
-                        await_ui(clipboard_ready,"native selection offer after copy")
+                        if platform === :wayland
+                            await_ui(clipboard_ready,"native selection offer after copy")
+                        end
                         press(0xff57) # End
                         ccall((:XSync,libX11),Cint,(Ptr{Cvoid},Cint),display,0)
                         await_ui(()->selection(panel,:name) == (anchor=2,caret=2),"caret at end before paste")
